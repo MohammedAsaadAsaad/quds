@@ -32,6 +32,13 @@ typedef struct QudsDriverOptions {
     size_t include_dir_count;
     const char *c_sources[16];
     size_t c_source_count;
+    const char *asm_sources[16];
+    size_t asm_source_count;
+    const char *extra_cflags[16];
+    size_t extra_cflag_count;
+    const char *extra_ldflags[16];
+    size_t extra_ldflag_count;
+    const char *linker_script;
     QudsDepSpec deps[32];
     size_t dep_count;
     bool release;
@@ -46,6 +53,9 @@ typedef struct QudsDriverOptions {
     bool no_cache;
     bool fmt_write;
     bool init_lib;
+    bool freestanding;
+    bool emit_obj;
+    bool no_main;
 } QudsDriverOptions;
 
 int quds_driver_run(const QudsDriverOptions *opts);

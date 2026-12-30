@@ -216,12 +216,28 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
                     out->has_cycle_check = true;
                     out->cycle_check = true;
                 }
+            } else if (quds_sv_eq_cstr(key, "freestanding")) {
+                if (i + 5 <= len && memcmp(lv.data + i, "false", 5) == 0) {
+                    out->has_freestanding = true;
+                    out->freestanding = false;
+                } else if (i + 4 <= len && memcmp(lv.data + i, "true", 4) == 0) {
+                    out->has_freestanding = true;
+                    out->freestanding = true;
+                }
+            } else if (quds_sv_eq_cstr(key, "linker_script")) {
+                parse_quoted_str(lv.data, len, &i, out->linker_script, sizeof(out->linker_script));
             } else if (quds_sv_eq_cstr(key, "links")) {
                 parse_string_array(lv.data, len, i, &out->links[0][0], sizeof(out->links[0]), 16, &out->link_count);
             } else if (quds_sv_eq_cstr(key, "include_dirs")) {
                 parse_string_array(lv.data, len, i, &out->include_dirs[0][0], sizeof(out->include_dirs[0]), 16, &out->include_dir_count);
             } else if (quds_sv_eq_cstr(key, "c_sources")) {
                 parse_string_array(lv.data, len, i, &out->c_sources[0][0], sizeof(out->c_sources[0]), 16, &out->c_source_count);
+            } else if (quds_sv_eq_cstr(key, "asm_sources")) {
+                parse_string_array(lv.data, len, i, &out->asm_sources[0][0], sizeof(out->asm_sources[0]), 16, &out->asm_source_count);
+            } else if (quds_sv_eq_cstr(key, "cflags")) {
+                parse_string_array(lv.data, len, i, &out->cflags[0][0], sizeof(out->cflags[0]), 16, &out->cflag_count);
+            } else if (quds_sv_eq_cstr(key, "ldflags")) {
+                parse_string_array(lv.data, len, i, &out->ldflags[0][0], sizeof(out->ldflags[0]), 16, &out->ldflag_count);
             }
         } else if (sec == SEC_DEPS && out->dep_count < 32) {
             char dep_path[512] = {0};

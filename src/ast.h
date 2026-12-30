@@ -263,7 +263,16 @@ typedef enum QudsBuiltinMethod {
     BM_RES_UNWRAP_OR,
     BM_OPT_UNWRAP_OR,
     BM_WEAK_UPGRADE,
-    BM_ORC_COLLECT
+    BM_ORC_COLLECT,
+    BM_PTR_READ,
+    BM_PTR_WRITE,
+    BM_PTR_VOLATILE_READ,
+    BM_PTR_VOLATILE_WRITE,
+    BM_PTR_OFFSET,
+    BM_PTR_IS_NULL,
+    BM_ADDR_OF,
+    BM_SIZE_OF,
+    BM_ALIGN_OF
 } QudsBuiltinMethod;
 
 typedef enum QudsBuiltinProp {
@@ -350,6 +359,7 @@ struct QudsExpr {
             QudsBuiltinMethod builtin_method;
             bool is_method_call;
             QudsExpr *method_receiver;
+            QudsType resolved_sizeof_type;
             int *arg_order;
             size_t param_count;
         } call;
@@ -573,6 +583,8 @@ struct QudsFuncDecl {
     bool is_noalloc;
     bool is_async;
     bool is_extern;
+    bool is_export;
+    QudsStrView export_name;
     bool is_signature_only;
     bool is_checked;
     QudsExpr *expr_body;
@@ -592,6 +604,8 @@ struct QudsValueClassDecl {
     size_t field_count;
     QudsFuncDecl **methods;
     size_t method_count;
+    bool is_packed;
+    uint32_t align_bytes;
     QudsSpan span;
 };
 

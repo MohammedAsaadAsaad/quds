@@ -157,9 +157,11 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     }
     QudsCodegenOptions cg_opts;
     cg_opts.emit_line_directives = opts->emit_line_directives;
-    cg_opts.leak_check = opts->leak_check || opts->sanitize;
-    cg_opts.profile = opts->profile;
+    cg_opts.leak_check = (opts->leak_check || opts->sanitize) && !opts->freestanding;
+    cg_opts.profile = opts->profile && !opts->freestanding;
     cg_opts.cycle_check_off = opts->cycle_check_off;
+    cg_opts.freestanding = opts->freestanding;
+    cg_opts.no_main = opts->no_main || opts->emit_obj;
     quds_codegen_c(&prog, &src, cg_opts, &c_out);
 
     int exit_code = 0;
@@ -183,6 +185,9 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         if (opts->command == CMD_BUILD && opts->output_path) {
             snprintf(bin_path, sizeof(bin_path), "%s", opts->output_path);
             snprintf(c_path, sizeof(c_path), "%s.gen.c", opts->output_path);
+        } else if (opts->command == CMD_BUILD && opts->emit_obj) {
+            snprintf(bin_path, sizeof(bin_path), "a.o");
+            snprintf(c_path, sizeof(c_path), "a.o.gen.c");
         } else if (opts->command == CMD_BUILD) {
             snprintf(bin_path, sizeof(bin_path), "a.out");
             snprintf(c_path, sizeof(c_path), "a.out.gen.c");
@@ -193,11 +198,21 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         const char *opt_flags = opts->release ? "-O3 -DNDEBUG" :
                                 opts->debug ? "-g -O0" : "-O2";
-        const char *san_flags = opts->sanitize ? "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
+        const char *san_flags = (opts->sanitize && !opts->freestanding) ?
+                                "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
+        const char *mode_cflags = opts->freestanding ?
+                                  "-ffreestanding -fno-builtin -DQUDS_FREESTANDING" : "-pthread";
+
         QudsBuf target_flag;
         quds_buf_init(&target_flag);
         if (opts->target_triple) {
             quds_buf_appendf(&target_flag, "-target '%s'", opts->target_triple);
+        }
+
+        QudsBuf extra_cf;
+        quds_buf_init(&extra_cf);
+        for (size_t i = 0; i < opts->extra_cflag_count; i++) {
+            quds_buf_appendf(&extra_cf, " %s", opts->extra_cflags[i]);
         }
 
         QudsBuf inc_flags;
@@ -208,136 +223,207 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         QudsBuf link_flags;
         quds_buf_init(&link_flags);
-        quds_buf_append(&link_flags, " -pthread");
+        if (opts->freestanding) {
+            quds_buf_append(&link_flags, " -ffreestanding -nostdlib");
+        } else {
+            quds_buf_append(&link_flags, " -pthread");
+        }
+        if (opts->linker_script && opts->linker_script[0]) {
+            quds_buf_appendf(&link_flags, " -T '%s'", opts->linker_script);
+        }
+        for (size_t i = 0; i < opts->extra_ldflag_count; i++) {
+            quds_buf_appendf(&link_flags, " %s", opts->extra_ldflags[i]);
+        }
         bool has_m = false;
         for (size_t i = 0; i < opts->link_lib_count; i++) {
             if (strcmp(opts->link_libs[i], "m") == 0) has_m = true;
             quds_buf_appendf(&link_flags, " -l%s", opts->link_libs[i]);
         }
-        if (!has_m && c_uses_math(&c_out)) {
+        if (!opts->freestanding && !has_m && c_uses_math(&c_out)) {
             quds_buf_append(&link_flags, " -lm");
         }
 
-        bool use_cache = !opts->no_cache && ensure_dir(".quds_cache");
-        if (use_cache) {
-            char rt_h_path[640], rt_c_path[640];
-            snprintf(rt_h_path, sizeof(rt_h_path), "%s/quds_rt.h", rt_dir);
-            snprintf(rt_c_path, sizeof(rt_c_path), "%s/quds_rt.c", rt_dir);
-
-            uint64_t base_h = 14695981039346656037ULL;
-            base_h = fnv1a_str(base_h, cc);
-            base_h = fnv1a_str(base_h, opt_flags);
-            base_h = fnv1a_str(base_h, san_flags);
-            if (opts->target_triple) base_h = fnv1a_str(base_h, opts->target_triple);
-            if (inc_flags.data) base_h = fnv1a_str(base_h, inc_flags.data);
-            fnv1a_file(&base_h, rt_h_path);
-
-            uint64_t rt_h = base_h;
-            fnv1a_file(&rt_h, rt_c_path);
-
-            uint64_t mod_h = base_h;
-            mod_h = fnv1a_update(mod_h, c_out.data, c_out.len);
-
-            char rt_obj[128], mod_obj[128];
-            snprintf(rt_obj, sizeof(rt_obj), ".quds_cache/rt_%016llx.o", (unsigned long long)rt_h);
-            snprintf(mod_obj, sizeof(mod_obj), ".quds_cache/mod_%016llx.o", (unsigned long long)mod_h);
-
-            if (!file_exists(rt_obj)) {
-                QudsBuf cmd;
-                quds_buf_init(&cmd);
-                quds_buf_appendf(&cmd,
-                                 "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s' -c '%s' -o '%s'",
-                                 cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                 rt_dir, rt_c_path, rt_obj);
-                exit_code = run_shell_exit_code(cmd.data);
-                quds_buf_free(&cmd);
-            }
-
-            if (exit_code == 0 && (opts->keep_c || !file_exists(mod_obj))) {
-                if (!write_text_file(c_path, c_out.data, c_out.len)) {
-                    fprintf(stderr, "quds: failed to write generated C file '%s'\n", c_path);
-                    exit_code = 1;
-                } else if (!file_exists(mod_obj)) {
-                    QudsBuf cmd;
-                    quds_buf_init(&cmd);
-                    quds_buf_appendf(&cmd,
-                                     "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s'%s -c '%s' -o '%s'",
-                                     cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                     rt_dir, inc_flags.data ? inc_flags.data : "", c_path, mod_obj);
-                    exit_code = run_shell_exit_code(cmd.data);
-                    quds_buf_free(&cmd);
-                }
-                if (!opts->keep_c) remove(c_path);
-            }
-
-            QudsBuf extra_objs;
-            quds_buf_init(&extra_objs);
-            for (size_t i = 0; i < opts->c_source_count && exit_code == 0; i++) {
-                uint64_t ch = base_h;
-                ch = fnv1a_str(ch, opts->c_sources[i]);
-                if (!fnv1a_file(&ch, opts->c_sources[i])) {
-                    fprintf(stderr, "quds: failed to read C source '%s'\n", opts->c_sources[i]);
-                    exit_code = 1;
-                    break;
-                }
-                char c_obj[128];
-                snprintf(c_obj, sizeof(c_obj), ".quds_cache/csrc_%016llx.o", (unsigned long long)ch);
-                if (!file_exists(c_obj)) {
-                    QudsBuf cmd;
-                    quds_buf_init(&cmd);
-                    quds_buf_appendf(&cmd,
-                                     "%s -std=c11 -pthread -Wall -Wextra %s %s %s -I'%s'%s -c '%s' -o '%s'",
-                                     cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                     rt_dir, inc_flags.data ? inc_flags.data : "",
-                                     opts->c_sources[i], c_obj);
-                    exit_code = run_shell_exit_code(cmd.data);
-                    quds_buf_free(&cmd);
-                }
-                quds_buf_appendf(&extra_objs, " '%s'", c_obj);
-            }
-
-            if (exit_code == 0) {
-                QudsBuf cmd;
-                quds_buf_init(&cmd);
-                quds_buf_appendf(&cmd,
-                                 "%s %s %s %s '%s' '%s'%s -o '%s'%s",
-                                 cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                 mod_obj, rt_obj,
-                                 extra_objs.data ? extra_objs.data : "",
-                                 bin_path,
-                                 link_flags.data ? link_flags.data : "");
-                exit_code = run_shell_exit_code(cmd.data);
-                quds_buf_free(&cmd);
-            }
-            quds_buf_free(&extra_objs);
-        } else {
+        if (opts->command == CMD_BUILD && opts->emit_obj) {
             if (!write_text_file(c_path, c_out.data, c_out.len)) {
                 fprintf(stderr, "quds: failed to write generated C file '%s'\n", c_path);
                 exit_code = 1;
             } else {
-                QudsBuf extra_srcs;
-                quds_buf_init(&extra_srcs);
-                for (size_t i = 0; i < opts->c_source_count; i++) {
-                    quds_buf_appendf(&extra_srcs, " '%s'", opts->c_sources[i]);
-                }
-                const char *werr = opts->c_source_count == 0 ? " -Werror" : "";
                 QudsBuf cmd;
                 quds_buf_init(&cmd);
                 quds_buf_appendf(&cmd,
-                                 "%s -std=c11 -pthread -Wall -Wextra%s %s %s %s -I'%s'%s '%s' '%s/quds_rt.c'%s -o '%s'%s",
-                                 cc, werr, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
+                                 "%s -std=c11 %s -Wall -Wextra -Werror %s %s %s%s -I'%s'%s -c '%s' -o '%s'",
+                                 cc, mode_cflags, opt_flags, san_flags,
+                                 target_flag.data ? target_flag.data : "",
+                                 extra_cf.data ? extra_cf.data : "",
                                  rt_dir, inc_flags.data ? inc_flags.data : "",
-                                 c_path, rt_dir,
-                                 extra_srcs.data ? extra_srcs.data : "",
-                                 bin_path,
-                                 link_flags.data ? link_flags.data : "");
+                                 c_path, bin_path);
                 exit_code = run_shell_exit_code(cmd.data);
                 quds_buf_free(&cmd);
-                quds_buf_free(&extra_srcs);
                 if (!opts->keep_c) remove(c_path);
+            }
+        } else {
+            bool use_cache = !opts->no_cache && ensure_dir(".quds_cache");
+            if (use_cache) {
+                char rt_h_path[640], rt_c_path[640];
+                snprintf(rt_h_path, sizeof(rt_h_path), "%s/quds_rt.h", rt_dir);
+                snprintf(rt_c_path, sizeof(rt_c_path), "%s/quds_rt.c", rt_dir);
+
+                uint64_t base_h = 14695981039346656037ULL;
+                base_h = fnv1a_str(base_h, cc);
+                base_h = fnv1a_str(base_h, mode_cflags);
+                base_h = fnv1a_str(base_h, opt_flags);
+                base_h = fnv1a_str(base_h, san_flags);
+                if (opts->target_triple) base_h = fnv1a_str(base_h, opts->target_triple);
+                if (extra_cf.data) base_h = fnv1a_str(base_h, extra_cf.data);
+                if (inc_flags.data) base_h = fnv1a_str(base_h, inc_flags.data);
+                fnv1a_file(&base_h, rt_h_path);
+
+                uint64_t rt_h = base_h;
+                fnv1a_file(&rt_h, rt_c_path);
+
+                uint64_t mod_h = base_h;
+                mod_h = fnv1a_update(mod_h, c_out.data, c_out.len);
+
+                char rt_obj[128], mod_obj[128];
+                snprintf(rt_obj, sizeof(rt_obj), ".quds_cache/rt_%016llx.o", (unsigned long long)rt_h);
+                snprintf(mod_obj, sizeof(mod_obj), ".quds_cache/mod_%016llx.o", (unsigned long long)mod_h);
+
+                if (!file_exists(rt_obj)) {
+                    QudsBuf cmd;
+                    quds_buf_init(&cmd);
+                    quds_buf_appendf(&cmd,
+                                     "%s -std=c11 %s -Wall -Wextra -Werror %s %s %s%s -I'%s' -c '%s' -o '%s'",
+                                     cc, mode_cflags, opt_flags, san_flags,
+                                     target_flag.data ? target_flag.data : "",
+                                     extra_cf.data ? extra_cf.data : "",
+                                     rt_dir, rt_c_path, rt_obj);
+                    exit_code = run_shell_exit_code(cmd.data);
+                    quds_buf_free(&cmd);
+                }
+
+                if (exit_code == 0 && (opts->keep_c || !file_exists(mod_obj))) {
+                    if (!write_text_file(c_path, c_out.data, c_out.len)) {
+                        fprintf(stderr, "quds: failed to write generated C file '%s'\n", c_path);
+                        exit_code = 1;
+                    } else if (!file_exists(mod_obj)) {
+                        QudsBuf cmd;
+                        quds_buf_init(&cmd);
+                        quds_buf_appendf(&cmd,
+                                         "%s -std=c11 %s -Wall -Wextra -Werror %s %s %s%s -I'%s'%s -c '%s' -o '%s'",
+                                         cc, mode_cflags, opt_flags, san_flags,
+                                         target_flag.data ? target_flag.data : "",
+                                         extra_cf.data ? extra_cf.data : "",
+                                         rt_dir, inc_flags.data ? inc_flags.data : "", c_path, mod_obj);
+                        exit_code = run_shell_exit_code(cmd.data);
+                        quds_buf_free(&cmd);
+                    }
+                    if (!opts->keep_c) remove(c_path);
+                }
+
+                QudsBuf extra_objs;
+                quds_buf_init(&extra_objs);
+                for (size_t i = 0; i < opts->c_source_count && exit_code == 0; i++) {
+                    uint64_t ch = base_h;
+                    ch = fnv1a_str(ch, opts->c_sources[i]);
+                    if (!fnv1a_file(&ch, opts->c_sources[i])) {
+                        fprintf(stderr, "quds: failed to read C source '%s'\n", opts->c_sources[i]);
+                        exit_code = 1;
+                        break;
+                    }
+                    char c_obj[128];
+                    snprintf(c_obj, sizeof(c_obj), ".quds_cache/csrc_%016llx.o", (unsigned long long)ch);
+                    if (!file_exists(c_obj)) {
+                        QudsBuf cmd;
+                        quds_buf_init(&cmd);
+                        quds_buf_appendf(&cmd,
+                                         "%s -std=c11 %s -Wall -Wextra %s %s %s%s -I'%s'%s -c '%s' -o '%s'",
+                                         cc, mode_cflags, opt_flags, san_flags,
+                                         target_flag.data ? target_flag.data : "",
+                                         extra_cf.data ? extra_cf.data : "",
+                                         rt_dir, inc_flags.data ? inc_flags.data : "",
+                                         opts->c_sources[i], c_obj);
+                        exit_code = run_shell_exit_code(cmd.data);
+                        quds_buf_free(&cmd);
+                    }
+                    quds_buf_appendf(&extra_objs, " '%s'", c_obj);
+                }
+                for (size_t i = 0; i < opts->asm_source_count && exit_code == 0; i++) {
+                    uint64_t ah = base_h;
+                    ah = fnv1a_str(ah, opts->asm_sources[i]);
+                    if (!fnv1a_file(&ah, opts->asm_sources[i])) {
+                        fprintf(stderr, "quds: failed to read assembly source '%s'\n", opts->asm_sources[i]);
+                        exit_code = 1;
+                        break;
+                    }
+                    char a_obj[128];
+                    snprintf(a_obj, sizeof(a_obj), ".quds_cache/asm_%016llx.o", (unsigned long long)ah);
+                    if (!file_exists(a_obj)) {
+                        QudsBuf cmd;
+                        quds_buf_init(&cmd);
+                        quds_buf_appendf(&cmd,
+                                         "%s %s %s %s%s -I'%s'%s -c '%s' -o '%s'",
+                                         cc, mode_cflags, opt_flags,
+                                         target_flag.data ? target_flag.data : "",
+                                         extra_cf.data ? extra_cf.data : "",
+                                         rt_dir, inc_flags.data ? inc_flags.data : "",
+                                         opts->asm_sources[i], a_obj);
+                        exit_code = run_shell_exit_code(cmd.data);
+                        quds_buf_free(&cmd);
+                    }
+                    quds_buf_appendf(&extra_objs, " '%s'", a_obj);
+                }
+
+                if (exit_code == 0) {
+                    QudsBuf cmd;
+                    quds_buf_init(&cmd);
+                    quds_buf_appendf(&cmd,
+                                     "%s %s %s %s%s '%s' '%s'%s -o '%s'%s",
+                                     cc, opt_flags, san_flags,
+                                     target_flag.data ? target_flag.data : "",
+                                     extra_cf.data ? extra_cf.data : "",
+                                     mod_obj, rt_obj,
+                                     extra_objs.data ? extra_objs.data : "",
+                                     bin_path,
+                                     link_flags.data ? link_flags.data : "");
+                    exit_code = run_shell_exit_code(cmd.data);
+                    quds_buf_free(&cmd);
+                }
+                quds_buf_free(&extra_objs);
+            } else {
+                if (!write_text_file(c_path, c_out.data, c_out.len)) {
+                    fprintf(stderr, "quds: failed to write generated C file '%s'\n", c_path);
+                    exit_code = 1;
+                } else {
+                    QudsBuf extra_srcs;
+                    quds_buf_init(&extra_srcs);
+                    for (size_t i = 0; i < opts->c_source_count; i++) {
+                        quds_buf_appendf(&extra_srcs, " '%s'", opts->c_sources[i]);
+                    }
+                    for (size_t i = 0; i < opts->asm_source_count; i++) {
+                        quds_buf_appendf(&extra_srcs, " '%s'", opts->asm_sources[i]);
+                    }
+                    const char *werr = (opts->c_source_count == 0 && opts->asm_source_count == 0) ? " -Werror" : "";
+                    QudsBuf cmd;
+                    quds_buf_init(&cmd);
+                    quds_buf_appendf(&cmd,
+                                     "%s -std=c11 %s -Wall -Wextra%s %s %s %s%s -I'%s'%s '%s' '%s/quds_rt.c'%s -o '%s'%s",
+                                     cc, mode_cflags, werr, opt_flags, san_flags,
+                                     target_flag.data ? target_flag.data : "",
+                                     extra_cf.data ? extra_cf.data : "",
+                                     rt_dir, inc_flags.data ? inc_flags.data : "",
+                                     c_path, rt_dir,
+                                     extra_srcs.data ? extra_srcs.data : "",
+                                     bin_path,
+                                     link_flags.data ? link_flags.data : "");
+                    exit_code = run_shell_exit_code(cmd.data);
+                    quds_buf_free(&cmd);
+                    quds_buf_free(&extra_srcs);
+                    if (!opts->keep_c) remove(c_path);
+                }
             }
         }
 
+        quds_buf_free(&extra_cf);
         quds_buf_free(&inc_flags);
         quds_buf_free(&target_flag);
         quds_buf_free(&link_flags);

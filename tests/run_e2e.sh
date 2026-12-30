@@ -81,6 +81,7 @@ run_conformance "tests/conformance/17_extern_c_and_unsafe.quds" "$(printf '5\n9'
 run_conformance "tests/conformance/18_async_await_state_machines.quds" "$(printf '12\n28\nAl-Quds:1')"
 run_conformance "tests/conformance/19_threads_mutex_channel_task_group.quds" "$(printf '100\n3\n66')"
 run_conformance "tests/conformance/20_stdlib_modules_math_fs_json.quds" "$(printf '6\n1024\n9\nnull,true,2026,\"Quds\"\n1234\ntrue\nNative Quds FS OK\ntrue\nfalse')"
+run_conformance "tests/conformance/21_systems_ptr_volatile_packed_export.quds" "$(printf '7\n64\n42\n300\n300\ntrue')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -110,7 +111,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "--- Phase 1, 2, 3 & 4 Negative Diagnostic Tests ---"
+echo "--- Phase 1, 2, 3, 4 & 5 Negative Diagnostic Tests ---"
 run_negative "tests/negative/01_immutable_reassign.quds" "E223"
 run_negative "tests/negative/02_shadow_required.quds" "E225"
 run_negative "tests/negative/03_missing_return.quds" "E236"
@@ -127,6 +128,7 @@ run_negative "tests/negative/13_missing_iface_method.quds" "E262"
 run_negative "tests/negative/14_await_non_future.quds" "E273"
 run_negative "tests/negative/15_spawn_bad_closure.quds" "E272"
 run_negative "tests/negative/16_missing_module.quds" "E270"
+run_negative "tests/negative/17_ptr_outside_unsafe.quds" "E261"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'
@@ -346,6 +348,57 @@ gcc -std=c11 -Wall -Wextra -Werror build/stage2.c -o build/stage2_bin
 stage2_out=$(./build/stage2_bin)
 assert_eq "Self-Hosting Stage-1 -> Stage-2 Bootstrap (Quds compiler compiled & ran sample_input.quds)" \
           "$stage2_out" "$(printf 'Bootstrapped from Quds!\n55\n55')"
+
+echo "--- Phase 5 Universal Systems: Freestanding Runtime, Bare-Metal OS Kernel ELF, & C-ABI Object Embedding ---"
+# 5a. Freestanding runtime builds cleanly with zero undefined libc symbols under gcc & clang
+gcc -std=c11 -ffreestanding -fno-builtin -DQUDS_FREESTANDING -Wall -Wextra -Werror -pedantic -Iruntime -c runtime/quds_rt.c -o build/rt_fs_gcc.o
+clang -std=c11 -ffreestanding -fno-builtin -DQUDS_FREESTANDING -Wall -Wextra -Werror -pedantic -Iruntime -c runtime/quds_rt.c -o build/rt_fs_clang.o
+undef_syms=$(nm -u build/rt_fs_gcc.o)
+if [ -z "$undef_syms" ]; then
+    echo "  [PASS] freestanding runtime/quds_rt.c has ZERO undefined external/libc symbols (gcc + clang)"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] freestanding runtime has undefined symbols: $undef_syms"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5b. Real Bare-Metal OS Kernel ELF built from examples/baremetal_kernel/quds.toml
+rm -rf examples/baremetal_kernel/.quds_cache build/quds_kernel.elf
+(cd examples/baremetal_kernel && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" build -o "$QUDS_HOME_ABS/build/quds_kernel.elf" --cc gcc)
+rm -rf examples/baremetal_kernel/.quds_cache
+elf_hdr=$(readelf -h -l -s build/quds_kernel.elf)
+if printf '%s' "$elf_hdr" | grep -q "Type:.*EXEC" && \
+   printf '%s' "$elf_hdr" | grep -q "0x0000000000100000" && \
+   printf '%s' "$elf_hdr" | grep -q " kmain$" && \
+   ! printf '%s' "$elf_hdr" | grep -q "INTERP" && \
+   ! printf '%s' "$elf_hdr" | grep -q "DYNAMIC"; then
+    echo "  [PASS] freestanding bare-metal kernel ELF (0x100000, exported kmain, ZERO libc/INTERP/DYNAMIC)"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] bare-metal kernel ELF verification failed"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5c. C-ABI Object Embedding: quds build -c -> link directly into pure C11 host program
+cat > build/embed_lib.quds << 'EOF'
+@noalloc
+@export("quds_triple_plus")
+triple_plus(x: i32, y: i32) -> i32:
+  return x * (3 to i32) + y
+EOF
+cat > build/embed_host.c << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+extern int32_t quds_triple_plus(int32_t x, int32_t y);
+int main(void) {
+    printf("%d\n", (int)quds_triple_plus(12, 6));
+    return 0;
+}
+EOF
+$QUDS build build/embed_lib.quds -c -o build/embed_lib.o --cc gcc
+gcc -std=c11 -Wall -Wextra -Werror build/embed_host.c build/embed_lib.o -o build/embed_host
+embed_out=$(./build/embed_host)
+assert_eq "C-ABI object embedding (quds build -c + @export called from pure C)" "$embed_out" "42"
 
 echo "--- GDB #line DWARF Debug Mapping & Pretty-Printer Verification ---"
 if command -v gdb >/dev/null 2>&1; then

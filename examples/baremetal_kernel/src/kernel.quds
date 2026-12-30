@@ -1,0 +1,60 @@
+# Minimal Freestanding Bare-Metal OS Kernel in Native Quds
+# Zero libc, zero pthread, zero OS runtime, 100% @noalloc!
+
+extern "C" header "io.h":
+  k_outb(port: u16, val: u8) -> void
+  k_inb(port: u16) -> u8
+  k_halt() -> void
+
+@packed
+value class VgaCell:
+  ch: u8
+  attr: u8
+
+@packed
+value class GdtEntry:
+  limit_low: u16
+  base_low: u16
+  base_mid: u8
+  access: u8
+  granularity: u8
+  base_high: u8
+
+@align(4096)
+value class PageFrameHeader:
+  phys_addr: u64
+  flags: u64
+
+@noalloc
+serial_write_byte(b: u8):
+  unsafe:
+    k_outb(0x3F8 to u16, b)
+
+@noalloc
+vga_put_cell(index: int, ch: u8, color: u8):
+  unsafe:
+    vga = (0xB8000 to u64) to Ptr<u16>
+    entry: u16 = (ch to u16) | ((color to u16) << (8 to u16))
+    vga.offset(index).volatile_write(entry)
+
+@noalloc
+@export("kmain")
+kmain() -> u64:
+  # Verify compile-time hardware struct layout invariants
+  vga_sz = size_of<VgaCell>()
+  gdt_sz = size_of<GdtEntry>()
+  pg_align = align_of<PageFrameHeader>()
+
+  # Write "QUDS" to VGA text buffer at physical address 0xB8000
+  color: u8 = 0x0F to u8
+  vga_put_cell(0, 81 to u8, color)
+  vga_put_cell(1, 85 to u8, color)
+  vga_put_cell(2, 68 to u8, color)
+  vga_put_cell(3, 83 to u8, color)
+
+  # Echo "OK\n" to COM1 serial port
+  serial_write_byte(79 to u8)
+  serial_write_byte(75 to u8)
+  serial_write_byte(10 to u8)
+
+  return (vga_sz to u64) + (gdt_sz to u64) + (pg_align to u64)

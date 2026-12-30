@@ -1,10 +1,132 @@
+#ifndef QUDS_FREESTANDING
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "quds_rt.h"
+
+static QudsMemStats g_mem_stats = {0, 0, 0, 0, 0, 0};
+
+#ifdef QUDS_FREESTANDING
+
+QUDS_WEAK void *memcpy(void *dst, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+QUDS_WEAK void *memmove(void *dst, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+
+QUDS_WEAK void *memset(void *dst, int c, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    unsigned char v = (unsigned char)c;
+    for (size_t i = 0; i < n; i++) d[i] = v;
+    return dst;
+}
+
+QUDS_WEAK int memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *pa = (const unsigned char *)a;
+    const unsigned char *pb = (const unsigned char *)b;
+    for (size_t i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) return (int)pa[i] - (int)pb[i];
+    }
+    return 0;
+}
+
+QUDS_WEAK size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+QUDS_WEAK _Noreturn void quds_kpanic(const char *file, uint32_t line, const char *msg, size_t len) {
+    (void)file;
+    (void)line;
+    (void)msg;
+    (void)len;
+    for (;;) {
+    }
+}
+
+QUDS_WEAK void *quds_kalloc(size_t size) {
+    (void)size;
+    quds_kpanic("quds_rt", 0, "no kernel allocator registered", 30);
+}
+
+QUDS_WEAK void quds_kfree(void *ptr, size_t size) {
+    (void)ptr;
+    (void)size;
+}
+
+QUDS_WEAK void quds_kprint(const char *data, size_t len) {
+    (void)data;
+    (void)len;
+}
+
+void *quds_rt_alloc(size_t size) {
+    if (size == 0) size = 1;
+    void *p = quds_kalloc(size);
+    if (!p) {
+        quds_kpanic("quds_rt", 0, "kernel out of memory", 20);
+    }
+    g_mem_stats.total_allocs++;
+    g_mem_stats.live_allocs++;
+    g_mem_stats.live_bytes += size;
+    if (g_mem_stats.live_bytes > g_mem_stats.peak_bytes) {
+        g_mem_stats.peak_bytes = g_mem_stats.live_bytes;
+    }
+    return p;
+}
+
+void *quds_rt_realloc(void *ptr, size_t old_size, size_t new_size) {
+    if (!ptr) return quds_rt_alloc(new_size);
+    if (new_size == 0) new_size = 1;
+    void *p = quds_rt_alloc(new_size);
+    size_t copy_n = old_size < new_size ? old_size : new_size;
+    if (copy_n > 0) memcpy(p, ptr, copy_n);
+    quds_rt_free(ptr, old_size);
+    return p;
+}
+
+void quds_rt_free(void *ptr, size_t size) {
+    if (!ptr) return;
+    quds_kfree(ptr, size);
+    g_mem_stats.total_frees++;
+    if (g_mem_stats.live_allocs > 0) g_mem_stats.live_allocs--;
+    if (g_mem_stats.live_bytes >= size) {
+        g_mem_stats.live_bytes -= size;
+    } else {
+        g_mem_stats.live_bytes = 0;
+    }
+}
+
+QudsMemStats quds_rt_mem_stats(void) {
+    return g_mem_stats;
+}
+
+void quds_rt_record_reuse(void) {
+    g_mem_stats.in_place_reuses++;
+}
+
+void quds_rt_assert_no_leaks(void) {
+    if (g_mem_stats.live_allocs != 0) {
+        quds_kpanic("quds_rt", 0, "memory leak detected", 20);
+    }
+}
+
+#else /* Hosted OS runtime */
 
 #include <pthread.h>
 #include <sys/stat.h>
 
-static QudsMemStats g_mem_stats = {0, 0, 0, 0, 0, 0};
 static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void *quds_rt_alloc(size_t size) {
@@ -84,6 +206,8 @@ void quds_rt_assert_no_leaks(void) {
         exit(2);
     }
 }
+
+#endif /* QUDS_FREESTANDING */
 
 /* =========================================================================
  * Scoped Linear Arena Allocator
@@ -379,6 +503,89 @@ bool quds_str_ends_with(QudsString s, QudsString suffix) {
     return memcmp(quds_str_data(&s) + (ls - lf), quds_str_data(&suffix), (size_t)lf) == 0;
 }
 
+#ifdef QUDS_FREESTANDING
+
+static int fs_fmt_u64(char *buf, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) {
+        buf[0] = '0';
+        return 1;
+    }
+    while (v > 0) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    for (int i = 0; i < n; i++) buf[i] = tmp[n - 1 - i];
+    return n;
+}
+
+static int fs_fmt_i64(char *buf, int64_t v) {
+    if (v < 0) {
+        buf[0] = '-';
+        uint64_t uv = (uint64_t)(-(v + 1)) + 1;
+        return 1 + fs_fmt_u64(buf + 1, uv);
+    }
+    return fs_fmt_u64(buf, (uint64_t)v);
+}
+
+QudsString quds_i64_to_str(int64_t v) {
+    char buf[32];
+    int n = fs_fmt_i64(buf, v);
+    return quds_str_from_utf8(buf, n);
+}
+
+QudsString quds_u64_to_str(uint64_t v) {
+    char buf[32];
+    int n = fs_fmt_u64(buf, v);
+    return quds_str_from_utf8(buf, n);
+}
+
+QudsString quds_f64_to_str(double v) {
+    return quds_i64_to_str((int64_t)v);
+}
+
+QudsString quds_bool_to_str(bool v) {
+    return v ? quds_str_lit("true", 4) : quds_str_lit("false", 5);
+}
+
+void quds_write_i64(int64_t v) {
+    char buf[32];
+    int n = fs_fmt_i64(buf, v);
+    quds_kprint(buf, (size_t)n);
+}
+
+void quds_write_u64(uint64_t v) {
+    char buf[32];
+    int n = fs_fmt_u64(buf, v);
+    quds_kprint(buf, (size_t)n);
+}
+
+void quds_write_f64(double v) {
+    quds_write_i64((int64_t)v);
+}
+
+void quds_write_bool(bool v) {
+    quds_kprint(v ? "true" : "false", v ? 4 : 5);
+}
+
+void quds_write_str(QudsString v) {
+    int64_t len = quds_str_len(v);
+    if (len > 0) quds_kprint(quds_str_data(&v), (size_t)len);
+}
+
+void quds_print_i64(int64_t v) { quds_write_i64(v); quds_kprint("\n", 1); }
+void quds_print_u64(uint64_t v) { quds_write_u64(v); quds_kprint("\n", 1); }
+void quds_print_f64(double v) { quds_write_f64(v); quds_kprint("\n", 1); }
+void quds_print_bool(bool v) { quds_write_bool(v); quds_kprint("\n", 1); }
+void quds_print_str(QudsString v) { quds_write_str(v); quds_kprint("\n", 1); }
+
+_Noreturn void quds_panic(const char *file, uint32_t line, QudsString msg) {
+    quds_kpanic(file, line, quds_str_data(&msg), (size_t)quds_str_len(msg));
+}
+
+#else
+
 QudsString quds_i64_to_str(int64_t v) {
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%" PRId64, v);
@@ -462,6 +669,8 @@ _Noreturn void quds_panic(const char *file, uint32_t line, QudsString msg) {
     exit(1);
 }
 
+#endif /* QUDS_FREESTANDING */
+
 void quds_check_step(const char *file, uint32_t line, int64_t step) {
     if (step == 0) {
         quds_panic(file, line, quds_str_lit("range step cannot be 0", 22));
@@ -476,10 +685,14 @@ void quds_check_repeat(const char *file, uint32_t line, int64_t count) {
 
 void quds_check_bounds(const char *file, uint32_t line, int64_t idx, int64_t len) {
     if (idx < 0 || idx >= len) {
+#ifdef QUDS_FREESTANDING
+        quds_panic(file, line, quds_str_lit("index out of bounds", 19));
+#else
         char buf[96];
         int n = snprintf(buf, sizeof(buf),
                          "index %" PRId64 " out of bounds for length %" PRId64, idx, len);
         quds_panic(file, line, quds_str_lit(buf, n > 0 ? n : 0));
+#endif
     }
 }
 
@@ -521,6 +734,31 @@ uint64_t quds_orc_cycles_freed(void) {
     return g_orc_cycles_freed;
 }
 
+static void *orc_realloc(void *ptr, size_t old_bytes, size_t new_bytes) {
+#ifdef QUDS_FREESTANDING
+    void *np = quds_kalloc(new_bytes);
+    if (ptr && old_bytes > 0) {
+        size_t cp = old_bytes < new_bytes ? old_bytes : new_bytes;
+        memcpy(np, ptr, cp);
+        quds_kfree(ptr, old_bytes);
+    }
+    return np;
+#else
+    (void)old_bytes;
+    return realloc(ptr, new_bytes);
+#endif
+}
+
+static void orc_free(void *ptr, size_t bytes) {
+    if (!ptr) return;
+#ifdef QUDS_FREESTANDING
+    quds_kfree(ptr, bytes);
+#else
+    (void)bytes;
+    free(ptr);
+#endif
+}
+
 static void orc_push_root(QudsRcHeader *hdr) {
     if (!g_orc_enabled || !hdr || !hdr->type_info || !hdr->type_info->is_cyclic || hdr->buffered) {
         return;
@@ -528,8 +766,9 @@ static void orc_push_root(QudsRcHeader *hdr) {
     hdr->buffered = 1;
     hdr->color = QUDS_COLOR_PURPLE;
     if (g_orc_root_count >= g_orc_root_cap) {
-        size_t nc = g_orc_root_cap ? g_orc_root_cap * 2 : 64;
-        g_orc_roots = (QudsRcHeader **)realloc(g_orc_roots, sizeof(QudsRcHeader *) * nc);
+        size_t oc = g_orc_root_cap;
+        size_t nc = oc ? oc * 2 : 64;
+        g_orc_roots = (QudsRcHeader **)orc_realloc(g_orc_roots, sizeof(QudsRcHeader *) * oc, sizeof(QudsRcHeader *) * nc);
         g_orc_root_cap = nc;
     }
     g_orc_roots[g_orc_root_count++] = hdr;
@@ -671,8 +910,9 @@ static void orc_collect_white(QudsRcHeader *s, QudsRcHeader ***whites, size_t *w
     s->buffered = 0;
     s->destroyed = 1;
     if (*wcount >= *wcap) {
-        size_t nc = *wcap ? (*wcap) * 2 : 32;
-        *whites = (QudsRcHeader **)realloc(*whites, sizeof(QudsRcHeader *) * nc);
+        size_t oc = *wcap;
+        size_t nc = oc ? oc * 2 : 32;
+        *whites = (QudsRcHeader **)orc_realloc(*whites, sizeof(QudsRcHeader *) * oc, sizeof(QudsRcHeader *) * nc);
         *wcap = nc;
     }
     (*whites)[(*wcount)++] = s;
@@ -687,6 +927,7 @@ void quds_orc_collect(void) {
     g_orc_collecting = true;
 
     size_t count = g_orc_root_count;
+    size_t root_cap = g_orc_root_cap;
     QudsRcHeader **roots = g_orc_roots;
     g_orc_roots = NULL;
     g_orc_root_count = 0;
@@ -738,14 +979,19 @@ void quds_orc_collect(void) {
         rc_free_memory_if_unreferenced(whites[i]);
     }
 
-    free(whites);
-    free(roots);
+    orc_free(whites, sizeof(QudsRcHeader *) * wcap);
+    orc_free(roots, sizeof(QudsRcHeader *) * root_cap);
     g_orc_collecting = false;
 }
 
 /* =========================================================================
  * Phase 3: Built-in Lightweight Profiler Instrumentation (--profile)
  * ========================================================================= */
+#ifdef QUDS_FREESTANDING
+uint64_t quds_prof_now_ns(void) { return 0; }
+void quds_prof_record(const char *fn_name, uint64_t elapsed_ns) { (void)fn_name; (void)elapsed_ns; }
+void quds_prof_dump(void) {}
+#else
 #include <time.h>
 
 typedef struct ProfEntry {
@@ -799,6 +1045,7 @@ void quds_prof_dump(void) {
             g_mem_stats.live_allocs, g_mem_stats.peak_bytes,
             g_mem_stats.in_place_reuses, g_orc_cycles_freed);
 }
+#endif /* QUDS_FREESTANDING */
 
 /* =========================================================================
  * Phase 4: Stackless Async Coroutine Executor
@@ -852,6 +1099,7 @@ QudsFuture quds_async_yield_new(void) {
     return fut;
 }
 
+#ifndef QUDS_FREESTANDING
 void quds_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
     struct timespec ts;
@@ -1121,6 +1369,7 @@ void quds_task_group_wait_all(QudsTaskGroup *g) {
     g->count = 0;
     g->cap = 0;
 }
+#endif /* !QUDS_FREESTANDING */
 
 /* =========================================================================
  * Phase 4: CLI Arguments, Extended String Helpers & File System I/O
@@ -1245,6 +1494,7 @@ bool quds_str_parse_i64(QudsString s, int64_t *out_val) {
     return true;
 }
 
+#ifndef QUDS_FREESTANDING
 QudsString quds_fs_read_file(QudsString path, bool *out_ok) {
     const char *p = quds_str_cstr(&path);
     FILE *fp = fopen(p, "rb");
@@ -1292,3 +1542,4 @@ bool quds_fs_exists(QudsString path) {
 bool quds_fs_remove(QudsString path) {
     return remove(quds_str_cstr(&path)) == 0;
 }
+#endif /* !QUDS_FREESTANDING */

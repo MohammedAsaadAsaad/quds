@@ -1,0 +1,45 @@
+# Phase 5 Conformance: Systems / Bare-Metal Primitives
+# @packed, @align, @export, Ptr<T>, addr_of, read/write, volatile_read/volatile_write, offset, size_of, align_of
+
+@packed
+value class PackedHdr:
+  tag: u8
+  flags: u16
+  addr: u32
+
+@align(64)
+value class CacheLine:
+  val: u64
+
+@noalloc
+@export("quds_exported_add")
+exported_add(a: i32, b: i32) -> i32:
+  return a + b
+
+main():
+  print size_of<PackedHdr>()
+  print align_of<CacheLine>()
+  print exported_add(19 to i32, 23 to i32)
+
+  var x: u64 = 100 to u64
+  var y: u64 = 0 to u64
+  var null_ok = false
+  unsafe:
+    p = addr_of(x)
+    null_ok = p.is_null()
+    p.write(250 to u64)
+    p.volatile_write((p.volatile_read()) + (50 to u64))
+    y = p.read()
+
+    # Round-trip pointer <-> usize cast
+    raw_addr = p to usize
+    p2 = raw_addr to Ptr<u64>
+    y = p2.offset(0).read()
+
+    # Null pointer check
+    np = (0 to usize) to Ptr<u8>
+    null_ok = np.is_null()
+
+  print x
+  print y
+  print null_ok

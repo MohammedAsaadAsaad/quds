@@ -20,12 +20,21 @@ typedef struct QudsManifest {
     char opt[32]; /* "debug" | "release" | "" */
     bool has_cycle_check;
     bool cycle_check;
+    bool has_freestanding;
+    bool freestanding;
+    char linker_script[256];
     char links[16][128];
     size_t link_count;
     char include_dirs[16][256];
     size_t include_dir_count;
     char c_sources[16][256];
     size_t c_source_count;
+    char asm_sources[16][256];
+    size_t asm_source_count;
+    char cflags[16][128];
+    size_t cflag_count;
+    char ldflags[16][128];
+    size_t ldflag_count;
     QudsManifestDep deps[32];
     size_t dep_count;
 } QudsManifest;

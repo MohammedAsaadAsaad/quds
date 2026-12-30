@@ -1885,12 +1885,49 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         }
 
         bool is_noalloc = false;
+        bool is_export = false;
+        QudsStrView export_name = {NULL, 0};
+        bool is_packed = false;
+        uint32_t align_bytes = 0;
         while (match(&p, TOK_AT)) {
             if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "noalloc")) {
                 advance(&p);
                 is_noalloc = true;
             } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "test")) {
                 advance(&p);
+            } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "packed")) {
+                advance(&p);
+                is_packed = true;
+            } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "align")) {
+                advance(&p);
+                if (match(&p, TOK_LPAREN)) {
+                    if (check(&p, TOK_INT_LIT)) {
+                        int64_t av = cur(&p)->int_val;
+                        advance(&p);
+                        if (av > 0 && (av & (av - 1)) == 0 && av <= 65536) {
+                            align_bytes = (uint32_t)av;
+                        } else {
+                            quds_diag_errorf(diags, cur(&p)->span, "E115", "@align value must be a power of two (1..65536)");
+                        }
+                    } else {
+                        quds_diag_errorf(diags, cur(&p)->span, "E115", "expected integer alignment in @align(...)");
+                    }
+                    expect(&p, TOK_RPAREN, "expected ')' after @align argument");
+                } else {
+                    quds_diag_errorf(diags, cur(&p)->span, "E115", "expected '(' after @align");
+                }
+            } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "export")) {
+                advance(&p);
+                is_export = true;
+                if (match(&p, TOK_LPAREN)) {
+                    if (check(&p, TOK_STRING_LIT)) {
+                        export_name = quds_sv_from_parts(cur(&p)->str_val, cur(&p)->str_len);
+                        advance(&p);
+                    } else {
+                        quds_diag_errorf(diags, cur(&p)->span, "E115", "expected string symbol name in @export(...)");
+                    }
+                    expect(&p, TOK_RPAREN, "expected ')' after @export name");
+                }
             } else {
                 quds_diag_errorf(diags, cur(&p)->span, "E114", "unknown annotation");
                 if (check(&p, TOK_IDENT)) advance(&p);
@@ -1903,6 +1940,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         if (check(&p, TOK_KW_VALUE)) {
             QudsValueClassDecl *vc = parse_value_class(&p);
             if (vc) {
+                vc->is_packed = is_packed;
+                vc->align_bytes = align_bytes;
                 if (vcount >= vcap) {
                     size_t nc = vcap ? vcap * 2 : 4;
                     QudsValueClassDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsValueClassDecl *, nc);
@@ -1969,6 +2008,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         } else if (is_top_func_start(&p)) {
             QudsFuncDecl *fn = parse_func_decl(&p, NULL, NULL, is_noalloc, false, false);
             fn->is_async = is_async;
+            fn->is_export = is_export;
+            fn->export_name = export_name;
             if (fcount >= fcap) {
                 size_t nc = fcap ? fcap * 2 : 8;
                 QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsFuncDecl *, nc);

@@ -1,18 +1,36 @@
 #ifndef QUDS_RT_H
 #define QUDS_RT_H
 
-#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifndef QUDS_FREESTANDING
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#else
+/* C11 freestanding mode: zero libc/OS dependency. */
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
+
+/* Optional kernel hooks (weak defaults provided in quds_rt.c). */
+void *quds_kalloc(size_t size);
+void quds_kfree(void *ptr, size_t size);
+_Noreturn void quds_kpanic(const char *file, uint32_t line, const char *msg, size_t len);
+void quds_kprint(const char *data, size_t len);
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define QUDS_UNUSED __attribute__((unused))
+#define QUDS_WEAK __attribute__((weak))
 #else
 #define QUDS_UNUSED
+#define QUDS_WEAK
 #endif
 
 /* =========================================================================
@@ -217,6 +235,31 @@ void quds_write_f64(double v);
 void quds_write_bool(bool v);
 void quds_write_str(QudsString v);
 
+static inline QUDS_UNUSED void quds_write_cstr(const char *s) {
+#ifdef QUDS_FREESTANDING
+    if (s) quds_kprint(s, strlen(s));
+#else
+    if (s) fputs(s, stdout);
+#endif
+}
+
+static inline QUDS_UNUSED void quds_write_ch(char c) {
+#ifdef QUDS_FREESTANDING
+    quds_kprint(&c, 1);
+#else
+    fputc(c, stdout);
+#endif
+}
+
+static inline QUDS_UNUSED void quds_write_ptr(const char *tag, const void *p) {
+#ifdef QUDS_FREESTANDING
+    (void)p;
+    if (tag) quds_kprint(tag, strlen(tag));
+#else
+    printf("%s@%p", tag ? tag : "ptr", p);
+#endif
+}
+
 _Noreturn void quds_panic(const char *file, uint32_t line, QudsString msg);
 void quds_check_step(const char *file, uint32_t line, int64_t step);
 void quds_check_repeat(const char *file, uint32_t line, int64_t count);
@@ -305,6 +348,7 @@ void quds_block_on(QudsFuture fut, void *out_val);
 void quds_future_drop(QudsFuture fut);
 QudsFuture quds_async_yield_new(void);
 uint64_t quds_async_polls_total(void);
+#ifndef QUDS_FREESTANDING
 void quds_sleep_ms(int64_t ms);
 
 typedef struct QudsMutexData QudsMutexData;
@@ -353,6 +397,7 @@ typedef struct QudsTaskGroup {
 QudsTaskGroup quds_task_group_new(void);
 void quds_task_group_spawn(QudsTaskGroup *g, QudsTaskEntryFn fn, void *env, QudsTaskDropEnvFn drop_env);
 void quds_task_group_wait_all(QudsTaskGroup *g);
+#endif /* !QUDS_FREESTANDING */
 
 /* =========================================================================
  * Phase 4: CLI Arguments, Extended String Helpers & File System I/O
@@ -369,9 +414,11 @@ QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s);
 QudsString quds_str_trim(QudsString s);
 bool quds_str_parse_i64(QudsString s, int64_t *out_val);
 
+#ifndef QUDS_FREESTANDING
 QudsString quds_fs_read_file(QudsString path, bool *out_ok);
 bool quds_fs_write_file(QudsString path, QudsString content);
 bool quds_fs_exists(QudsString path);
 bool quds_fs_remove(QudsString path);
+#endif
 
 #endif /* QUDS_RT_H */

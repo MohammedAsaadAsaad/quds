@@ -1465,6 +1465,19 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             QudsType src_t = check_expr(s, e->as.cast.expr, quds_type_primitive(TY_UNKNOWN));
             QudsType dst_t = resolve_type_ref(s, &e->as.cast.target);
             if (src_t.kind == TY_ERROR || dst_t.kind == TY_ERROR) { e->type = quds_type_primitive(TY_ERROR); return e->type; }
+            bool is_ptr_cast = (src_t.kind == TY_PTR || dst_t.kind == TY_PTR) &&
+                               ((src_t.kind == TY_PTR && dst_t.kind == TY_PTR) ||
+                                (quds_type_is_int(src_t) && dst_t.kind == TY_PTR) ||
+                                (src_t.kind == TY_PTR && quds_type_is_int(dst_t)));
+            if (is_ptr_cast) {
+                if (s->unsafe_depth == 0) {
+                    quds_diag_errorf(s->diags, e->span, "E261",
+                                     "pointer conversion '%s' to '%s' requires an 'unsafe:' block",
+                                     quds_type_name(src_t), quds_type_name(dst_t));
+                }
+                e->type = dst_t;
+                return e->type;
+            }
             bool ok = quds_type_eq(src_t, dst_t) ||
                       (quds_type_is_numeric(src_t) && quds_type_is_numeric(dst_t)) ||
                       (src_t.kind == TY_BOOL && quds_type_is_int(dst_t)) ||
@@ -1786,6 +1799,81 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             return e->type;
                         }
                     }
+                } else if (recv_t.kind == TY_PTR && recv_t.elem) {
+                    if (quds_sv_eq_cstr(mname, "is_null") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_PTR_IS_NULL;
+                        e->type = quds_type_primitive(TY_BOOL);
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "read") && e->as.call.arg_count == 0) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.read() requires an 'unsafe:' block");
+                        }
+                        if (recv_t.elem->kind == TY_VOID) {
+                            quds_diag_errorf(s->diags, e->span, "E209", "cannot dereference Ptr<void>");
+                        }
+                        e->as.call.builtin_method = BM_PTR_READ;
+                        e->type = *recv_t.elem;
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "write") && e->as.call.arg_count == 1) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.write() requires an 'unsafe:' block");
+                        }
+                        if (recv_t.elem->kind == TY_VOID) {
+                            quds_diag_errorf(s->diags, e->span, "E209", "cannot write through Ptr<void>");
+                        }
+                        QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "Ptr.write type mismatch: expected '%s', got '%s'",
+                                             quds_type_name(*recv_t.elem), quds_type_name(vt));
+                        }
+                        e->as.call.builtin_method = BM_PTR_WRITE;
+                        e->type = quds_type_primitive(TY_VOID);
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "volatile_read") && e->as.call.arg_count == 0) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.volatile_read() requires an 'unsafe:' block");
+                        }
+                        if (recv_t.elem->kind == TY_VOID) {
+                            quds_diag_errorf(s->diags, e->span, "E209", "cannot dereference Ptr<void>");
+                        }
+                        e->as.call.builtin_method = BM_PTR_VOLATILE_READ;
+                        e->type = *recv_t.elem;
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "volatile_write") && e->as.call.arg_count == 1) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.volatile_write() requires an 'unsafe:' block");
+                        }
+                        if (recv_t.elem->kind == TY_VOID) {
+                            quds_diag_errorf(s->diags, e->span, "E209", "cannot write through Ptr<void>");
+                        }
+                        QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "Ptr.volatile_write type mismatch: expected '%s', got '%s'",
+                                             quds_type_name(*recv_t.elem), quds_type_name(vt));
+                        }
+                        e->as.call.builtin_method = BM_PTR_VOLATILE_WRITE;
+                        e->type = quds_type_primitive(TY_VOID);
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "offset") && e->as.call.arg_count == 1) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.offset() requires an 'unsafe:' block");
+                        }
+                        QudsType nt = check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        if (!quds_type_is_int(nt)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E206",
+                                             "Ptr.offset() requires an integer offset");
+                        }
+                        e->as.call.builtin_method = BM_PTR_OFFSET;
+                        e->type = recv_t;
+                        return e->type;
+                    }
                 }
 
                 quds_diag_errorf(s->diags, callee->span, "E209",
@@ -1796,6 +1884,36 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             }
 
             if (callee->kind == EXPR_IDENT) {
+                /* Systems / Bare-Metal builtins: addr_of(x), size_of<T>(), align_of<T>() */
+                if (quds_sv_eq_cstr(callee->as.ident.name, "addr_of") && e->as.call.arg_count == 1) {
+                    if (s->unsafe_depth == 0) {
+                        quds_diag_errorf(s->diags, e->span, "E261", "addr_of() requires an 'unsafe:' block");
+                    }
+                    QudsExpr *arg = e->as.call.args[0].value;
+                    QudsType at = check_expr(s, arg, quds_type_primitive(TY_UNKNOWN));
+                    if (arg->kind != EXPR_IDENT && arg->kind != EXPR_FIELD) {
+                        quds_diag_errorf(s->diags, arg->span, "E261", "addr_of() requires an addressable variable or field");
+                    }
+                    e->as.call.builtin_method = BM_ADDR_OF;
+                    e->type = quds_type_ptr(s->arena, at);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "size_of") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "sizeof")) &&
+                    e->as.call.arg_count == 0 && e->as.call.type_arg_count == 1) {
+                    e->as.call.resolved_sizeof_type = resolve_type_ref(s, &e->as.call.type_args[0]);
+                    e->as.call.builtin_method = BM_SIZE_OF;
+                    e->type = quds_type_primitive(TY_USIZE);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "align_of") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "alignof")) &&
+                    e->as.call.arg_count == 0 && e->as.call.type_arg_count == 1) {
+                    e->as.call.resolved_sizeof_type = resolve_type_ref(s, &e->as.call.type_args[0]);
+                    e->as.call.builtin_method = BM_ALIGN_OF;
+                    e->type = quds_type_primitive(TY_USIZE);
+                    return e->type;
+                }
                 /* Built-in orcCollect() / orc_collect() */
                 if ((quds_sv_eq_cstr(callee->as.ident.name, "orcCollect") ||
                      quds_sv_eq_cstr(callee->as.ident.name, "orc_collect")) &&

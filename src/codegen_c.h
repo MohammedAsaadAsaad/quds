@@ -12,6 +12,8 @@ typedef struct QudsCodegenOptions {
     bool leak_check;
     bool profile;
     bool cycle_check_off;
+    bool freestanding;
+    bool no_main;
 } QudsCodegenOptions;
 
 bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,

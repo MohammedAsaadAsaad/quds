@@ -686,9 +686,14 @@ static int test_manifest_toml_parser(void) {
         "cc = \"clang\"\n"
         "opt = \"release\" # inline comment\n"
         "cycle_check = false\n"
+        "freestanding = true\n"
+        "linker_script = \"native/linker.ld\"\n"
         "links = [\"m\", \"sqlite3\"]\n"
         "include_dirs = [\"native\", \"vendor/inc\"]\n"
         "c_sources = [\"native/helper.c\", \"native/extra.c\"]\n"
+        "asm_sources = [\"native/boot.S\"]\n"
+        "cflags = [\"-fno-stack-protector\"]\n"
+        "ldflags = [\"-no-pie\"]\n"
         "\n"
         "[dependencies]\n"
         "mylib = { path = \"../mylib\" }\n"
@@ -710,6 +715,9 @@ static int test_manifest_toml_parser(void) {
     ASSERT_TRUE(strcmp(m.opt, "release") == 0);
     ASSERT_TRUE(m.has_cycle_check);
     ASSERT_TRUE(!m.cycle_check);
+    ASSERT_TRUE(m.has_freestanding);
+    ASSERT_TRUE(m.freestanding);
+    ASSERT_TRUE(strcmp(m.linker_script, "native/linker.ld") == 0);
 
     ASSERT_EQ_INT(m.link_count, 2);
     ASSERT_TRUE(strcmp(m.links[0], "m") == 0);
@@ -723,11 +731,88 @@ static int test_manifest_toml_parser(void) {
     ASSERT_TRUE(strcmp(m.c_sources[0], "native/helper.c") == 0);
     ASSERT_TRUE(strcmp(m.c_sources[1], "native/extra.c") == 0);
 
+    ASSERT_EQ_INT(m.asm_source_count, 1);
+    ASSERT_TRUE(strcmp(m.asm_sources[0], "native/boot.S") == 0);
+    ASSERT_EQ_INT(m.cflag_count, 1);
+    ASSERT_TRUE(strcmp(m.cflags[0], "-fno-stack-protector") == 0);
+    ASSERT_EQ_INT(m.ldflag_count, 1);
+    ASSERT_TRUE(strcmp(m.ldflags[0], "-no-pie") == 0);
+
     ASSERT_EQ_INT(m.dep_count, 2);
     ASSERT_TRUE(strcmp(m.deps[0].name, "mylib") == 0);
     ASSERT_TRUE(strcmp(m.deps[0].path, "../mylib") == 0);
     ASSERT_TRUE(strcmp(m.deps[1].name, "utils") == 0);
     ASSERT_TRUE(strcmp(m.deps[1].path, "../utils") == 0);
+    return 1;
+}
+
+static int test_phase5_systems_and_freestanding_codegen(void) {
+    const char *code =
+        "@packed\n"
+        "value class IdtGate:\n"
+        "  off_lo: u16\n"
+        "  sel: u16\n"
+        "  attr: u8\n"
+        "\n"
+        "@align(4096)\n"
+        "value class Page:\n"
+        "  paddr: u64\n"
+        "\n"
+        "@noalloc\n"
+        "@export(\"kmain\")\n"
+        "kmain() -> u64:\n"
+        "  unsafe:\n"
+        "    vga = (0xB8000 to u64) to Ptr<u16>\n"
+        "    vga.volatile_write(0x0F41 to u16)\n"
+        "  return (size_of<IdtGate>() to u64) + (align_of<Page>() to u64)\n";
+
+    QudsSource src;
+    quds_source_from_string(&src, "kernel.quds", code, strlen(code));
+    QudsArena arena;
+    quds_arena_init(&arena, 32768);
+    QudsDiagList diags;
+    quds_diag_init(&diags);
+    QudsTokenList toks;
+    ASSERT_TRUE(quds_lex(&src, &arena, &diags, &toks));
+    QudsProgram prog;
+    memset(&prog, 0, sizeof(prog));
+    ASSERT_TRUE(quds_parse(&toks, &arena, &diags, &prog));
+    ASSERT_TRUE(quds_sema_check(&prog, &arena, &diags));
+    ASSERT_TRUE(!quds_diag_has_errors(&diags));
+
+    QudsBuf c_out;
+    quds_buf_init(&c_out);
+    QudsCodegenOptions cg;
+    memset(&cg, 0, sizeof(cg));
+    cg.freestanding = true;
+    quds_codegen_c(&prog, &src, cg, &c_out);
+
+    ASSERT_TRUE(strstr(c_out.data, "#define QUDS_FREESTANDING 1") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "__attribute__((packed))") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "__attribute__((aligned(4096)))") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "uint64_t kmain(void)") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "volatile uint16_t *") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "int main(") == NULL);
+
+    quds_buf_free(&c_out);
+    quds_token_list_free(&toks);
+    quds_diag_free(&diags);
+    quds_arena_free(&arena);
+    quds_source_free(&src);
+
+    /* Reject raw pointer dereference outside unsafe: */
+    {
+        const char *bad =
+            "main():\n"
+            "  var x: u64 = 1 to u64\n"
+            "  p = addr_of(x)\n"
+            "  print p.read()\n";
+        QudsDiagList d2;
+        quds_diag_init(&d2);
+        ASSERT_TRUE(!compile_snippet(bad, &d2, NULL));
+        ASSERT_TRUE(has_diag_code(&d2, "E261"));
+        quds_diag_free(&d2);
+    }
     return 1;
 }
 
@@ -747,6 +832,7 @@ int main(void) {
     RUN_TEST(test_phase4_runtime_concurrency_and_async);
     RUN_TEST(test_phase4_sema_async_and_spawn_errors);
     RUN_TEST(test_manifest_toml_parser);
+    RUN_TEST(test_phase5_systems_and_freestanding_codegen);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

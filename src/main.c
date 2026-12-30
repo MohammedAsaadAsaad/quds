@@ -6,11 +6,11 @@
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Quds Native Compiler (v0.4 — Phase 4)\n"
+            "Quds Native Compiler (v0.5 — Universal Systems & Bare-Metal)\n"
             "Usage:\n"
             "  quds check   [file.quds] [--memory-report]\n"
-            "  quds emit-c  [file.quds] [-o out.c] [--no-line-directives] [--leak-check] [--profile] [--cycle-check=off] [--target <triple>]\n"
-            "  quds build   [file.quds] [-o out] [--debug | --release] [--sanitize] [--leak-check] [--memory-report] [--profile] [--cycle-check=off|on] [--keep-c] [--no-cache] [--link <lib>] [--include-dir <dir>] [--c-src <file.c>] [--target <triple>] [--cc <cc>] [--runtime-dir <dir>]\n"
+            "  quds emit-c  [file.quds] [-o out.c] [--freestanding] [--no-main] [--no-line-directives] [--leak-check] [--profile] [--cycle-check=off] [--target <triple>]\n"
+            "  quds build   [file.quds] [-o out] [--debug | --release] [--freestanding] [-c | --emit-obj] [--no-main] [-T | --linker-script <file.ld>] [--sanitize] [--leak-check] [--memory-report] [--profile] [--cycle-check=off|on] [--keep-c] [--no-cache] [--link <lib>] [--include-dir <dir>] [--c-src <file.c>] [--asm-src <file.S>] [--cflag <flag>] [--ldflag <flag>] [--target <triple>] [--cc <cc>] [--runtime-dir <dir>]\n"
             "  quds run     [file.quds] [--debug | --release] [--sanitize] [--leak-check] [--memory-report] [--profile] [--cycle-check=off|on] [--no-cache] [--link <lib>] [--include-dir <dir>] [--c-src <file.c>] [--cc <cc>] [--runtime-dir <dir>]\n"
             "  quds test    [file_or_dir] [--cc <cc>] [--sanitize] [--runtime-dir <dir>]\n"
             "  quds fmt     <file.quds> [--write]\n"
@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0) {
-        printf("quds 0.4.0-phase4 (native C11 backend)\n");
+        printf("quds 0.5.0 (native C11 + freestanding bare-metal backend)\n");
         return 0;
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
     bool cli_cc = false;
     bool cli_opt = false;
     bool cli_cycle = false;
+    bool cli_freestanding = false;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -82,6 +83,17 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--c-src") == 0 && i + 1 < argc) {
             if (opts.c_source_count < 16) opts.c_sources[opts.c_source_count++] = argv[++i];
             else ++i;
+        } else if (strcmp(argv[i], "--asm-src") == 0 && i + 1 < argc) {
+            if (opts.asm_source_count < 16) opts.asm_sources[opts.asm_source_count++] = argv[++i];
+            else ++i;
+        } else if (strcmp(argv[i], "--cflag") == 0 && i + 1 < argc) {
+            if (opts.extra_cflag_count < 16) opts.extra_cflags[opts.extra_cflag_count++] = argv[++i];
+            else ++i;
+        } else if (strcmp(argv[i], "--ldflag") == 0 && i + 1 < argc) {
+            if (opts.extra_ldflag_count < 16) opts.extra_ldflags[opts.extra_ldflag_count++] = argv[++i];
+            else ++i;
+        } else if ((strcmp(argv[i], "--linker-script") == 0 || strcmp(argv[i], "-T") == 0) && i + 1 < argc) {
+            opts.linker_script = argv[++i];
         } else if (strcmp(argv[i], "--link") == 0 && i + 1 < argc) {
             if (opts.link_lib_count < 16) opts.link_libs[opts.link_lib_count++] = argv[++i];
             else ++i;
@@ -93,6 +105,13 @@ int main(int argc, char **argv) {
             opts.debug = true;
             opts.release = false;
             cli_opt = true;
+        } else if (strcmp(argv[i], "--freestanding") == 0) {
+            opts.freestanding = true;
+            cli_freestanding = true;
+        } else if (strcmp(argv[i], "--emit-obj") == 0 || strcmp(argv[i], "-c") == 0) {
+            opts.emit_obj = true;
+        } else if (strcmp(argv[i], "--no-main") == 0) {
+            opts.no_main = true;
         } else if (strcmp(argv[i], "--sanitize") == 0) {
             opts.sanitize = true;
         } else if (strcmp(argv[i], "--leak-check") == 0) {
@@ -156,6 +175,12 @@ int main(int argc, char **argv) {
         if (!cli_cycle && manifest.has_cycle_check) {
             opts.cycle_check_off = !manifest.cycle_check;
         }
+        if (!cli_freestanding && manifest.has_freestanding) {
+            opts.freestanding = manifest.freestanding;
+        }
+        if (!opts.linker_script && manifest.linker_script[0]) {
+            opts.linker_script = manifest.linker_script;
+        }
         for (size_t i = 0; i < manifest.link_count && opts.link_lib_count < 16; i++) {
             if (!str_list_contains(opts.link_libs, opts.link_lib_count, manifest.links[i])) {
                 opts.link_libs[opts.link_lib_count++] = manifest.links[i];
@@ -169,6 +194,21 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < manifest.c_source_count && opts.c_source_count < 16; i++) {
             if (!str_list_contains(opts.c_sources, opts.c_source_count, manifest.c_sources[i])) {
                 opts.c_sources[opts.c_source_count++] = manifest.c_sources[i];
+            }
+        }
+        for (size_t i = 0; i < manifest.asm_source_count && opts.asm_source_count < 16; i++) {
+            if (!str_list_contains(opts.asm_sources, opts.asm_source_count, manifest.asm_sources[i])) {
+                opts.asm_sources[opts.asm_source_count++] = manifest.asm_sources[i];
+            }
+        }
+        for (size_t i = 0; i < manifest.cflag_count && opts.extra_cflag_count < 16; i++) {
+            if (!str_list_contains(opts.extra_cflags, opts.extra_cflag_count, manifest.cflags[i])) {
+                opts.extra_cflags[opts.extra_cflag_count++] = manifest.cflags[i];
+            }
+        }
+        for (size_t i = 0; i < manifest.ldflag_count && opts.extra_ldflag_count < 16; i++) {
+            if (!str_list_contains(opts.extra_ldflags, opts.extra_ldflag_count, manifest.ldflags[i])) {
+                opts.extra_ldflags[opts.extra_ldflag_count++] = manifest.ldflags[i];
             }
         }
         for (size_t i = 0; i < manifest.dep_count && opts.dep_count < 32; i++) {

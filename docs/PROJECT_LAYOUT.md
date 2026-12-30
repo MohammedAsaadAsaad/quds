@@ -43,12 +43,17 @@ version = "0.1.0"
 entry = "src/main.quds"       # Use `lib = "src/lib.quds"` for libraries
 
 [build]
-cc = "clang"                  # Optional C11 compiler override (overridden by --cc)
-opt = "release"               # "debug" | "release" (overridden by --debug/--release)
-cycle_check = true            # ORC cycle collector (overridden by --cycle-check=off|on)
-links = ["m"]                 # System libraries (-l<name>)
-include_dirs = ["native"]     # Header search paths (-I<dir>)
-c_sources = ["native/glue.c"] # C11 sources compiled and cached in .quds_cache/
+cc = "clang"                      # Optional C11 compiler override (overridden by --cc)
+opt = "release"                   # "debug" | "release" (overridden by --debug/--release)
+cycle_check = true                # ORC cycle collector (overridden by --cycle-check=off|on)
+freestanding = false              # true for bare-metal OS kernels / firmware (-ffreestanding -nostdlib)
+linker_script = "native/linker.ld"# Optional custom linker script (-T)
+links = ["m"]                     # System libraries (-l<name>)
+include_dirs = ["native"]         # Header search paths (-I<dir>)
+c_sources = ["native/glue.c"]     # C11 sources compiled and cached in .quds_cache/
+asm_sources = ["native/boot.S"]   # Assembly sources (.S/.s) assembled and linked
+cflags = ["-fno-stack-protector"] # Extra compiler flags
+ldflags = ["-no-pie"]             # Extra linker flags
 
 [dependencies]
 my_lib = { path = "../my_lib" } # Local path dependency (shorthand: my_lib = "../my_lib")
