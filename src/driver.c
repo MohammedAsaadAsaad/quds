@@ -201,7 +201,8 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         const char *san_flags = (opts->sanitize && !opts->freestanding) ?
                                 "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
         const char *mode_cflags = opts->freestanding ?
-                                  "-ffreestanding -fno-builtin -DQUDS_FREESTANDING" : "-pthread";
+                                  "-ffreestanding -fno-builtin -ffunction-sections -fdata-sections -DQUDS_FREESTANDING" :
+                                  "-pthread -ffunction-sections -fdata-sections";
 
         QudsBuf target_flag;
         quds_buf_init(&target_flag);
@@ -228,6 +229,19 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         } else {
             quds_buf_append(&link_flags, " -pthread");
         }
+#if defined(__APPLE__)
+        if (!opts->freestanding) quds_buf_append(&link_flags, " -Wl,-dead_strip");
+        if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
+            quds_buf_append(&link_flags, " -Wl,-x");
+        }
+#else
+        if (!opts->sanitize) {
+            quds_buf_append(&link_flags, " -Wl,--gc-sections");
+        }
+        if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
+            quds_buf_append(&link_flags, " -s");
+        }
+#endif
         if (opts->linker_script && opts->linker_script[0]) {
             quds_buf_appendf(&link_flags, " -T '%s'", opts->linker_script);
         }

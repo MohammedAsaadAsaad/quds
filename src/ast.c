@@ -73,6 +73,16 @@ QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, 
     return t;
 }
 
+QudsType quds_type_array(QudsArena *arena, QudsType elem, int64_t len) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_ARRAY;
+    t.elem = QUDS_ARENA_NEW(arena, QudsType);
+    *t.elem = elem;
+    t.array_len = len;
+    return t;
+}
+
 QudsType quds_type_list(QudsArena *arena, QudsType elem) {
     QudsType t;
     memset(&t, 0, sizeof(t));
@@ -168,6 +178,8 @@ bool quds_type_needs_drop(QudsType t) {
         case TY_TASK:
         case TY_TASK_GROUP:
             return true;
+        case TY_ARRAY:
+            return t.elem && quds_type_needs_drop(*t.elem);
         case TY_OPTIONAL:
             return t.elem && quds_type_needs_drop(*t.elem);
         case TY_RESULT:
@@ -202,6 +214,8 @@ bool quds_type_eq(QudsType a, QudsType b) {
         case TY_WEAK: return a.cls == b.cls;
         case TY_INTERFACE: return a.iface == b.iface;
         case TY_SEALED: return a.sealed == b.sealed;
+        case TY_ARRAY:
+            return a.array_len == b.array_len && a.elem && b.elem && quds_type_eq(*a.elem, *b.elem);
         case TY_PTR:
         case TY_LIST:
         case TY_OPTIONAL:
@@ -252,6 +266,7 @@ const char *quds_type_name(QudsType t) {
         case TY_CHANNEL: return "Channel";
         case TY_TASK: return "Task";
         case TY_TASK_GROUP: return "TaskGroup";
+        case TY_ARRAY: return "[...; N]";
         case TY_LIST: return "List<...>";
         case TY_MAP: return "Map<..., ...>";
         case TY_OPTIONAL: return "Optional<...>";
@@ -270,6 +285,11 @@ const char *quds_type_name(QudsType t) {
 
 void quds_type_format(QudsType t, QudsBuf *out) {
     switch (t.kind) {
+        case TY_ARRAY:
+            quds_buf_push_char(out, '[');
+            if (t.elem) quds_type_format(*t.elem, out);
+            quds_buf_appendf(out, "; %lld]", (long long)t.array_len);
+            break;
         case TY_LIST:
             quds_buf_append(out, "List<");
             if (t.elem) quds_type_format(*t.elem, out);
@@ -374,6 +394,11 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
         case TY_PTR:
             quds_buf_append(out, "ptr_");
             if (t.elem) quds_type_mangle(*t.elem, out);
+            break;
+        case TY_ARRAY:
+            quds_buf_append(out, "arr_");
+            if (t.elem) quds_type_mangle(*t.elem, out);
+            quds_buf_appendf(out, "_%lld", (long long)t.array_len);
             break;
         case TY_FUNC:
             quds_buf_append(out, "fn_");

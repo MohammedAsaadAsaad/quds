@@ -1,0 +1,117 @@
+# Conformance Test 25:
+# - Fixed-size zero-alloc arrays [T; N], nested [[T; M]; N], repeat [v; N], literals [a, b, c]
+# - Module-level mutable static storage (static var), zero-init .bss, @align(4096), cross-module pub static var
+# - Value classes containing fixed arrays and fixed arrays of value classes
+# - @noalloc functions mutating static var and mut [T; N] parameters (including 2D rows)
+# - size_of<[T; N]>(), .length, for-in over fixed arrays, unsafe .asPtr(), equality, and drop-safe [String; N]
+
+use mod_static_helper as sh
+
+const COLS: int = 64
+const ROWS: int = 32
+
+value class TaskSlot:
+  ticks: int
+  name: [u8; 16]
+
+static var g_counter: int = 0
+static var g_sector: [u8; sh.SECTOR_SIZE] = [0; sh.SECTOR_SIZE]
+static var g_lines: [[u8; COLS]; ROWS] = [[0; COLS]; ROWS]
+static var g_sevens: [u8; 8] = [7; 8]
+static var g_tasks: [TaskSlot; 4] = [TaskSlot(0, [0; 16]); 4]
+
+@align(4096)
+static var g_page: [u8; 4096] = [0; 4096]
+
+@noalloc
+write_row(mut row: [u8; COLS], a: u8, b: u8):
+  row[0] = a
+  row[1] = b
+
+@noalloc
+fill_sector(mut sec: [u8; sh.SECTOR_SIZE], tag: u8):
+  sec[0] = tag
+  sec[511] = tag
+
+@noalloc
+noalloc_work() -> int:
+  g_counter = 5
+  g_counter += 7
+  fill_sector(g_sector, 0x5A)
+  write_row(g_lines[3], 65, 66)
+  g_tasks[2].ticks += 41
+  g_tasks[2].name[0] = 81
+  g_tasks[2].name[1] = 85
+
+  var sum: int = 0
+  for b in g_sevens:
+    sum += b to int
+
+  var local_arr: [u8; 4] = [10, 20, 30, 40]
+  local_arr[2] = 35
+  for x in local_arr:
+    sum += x to int
+
+  sh.bump_shared(5)
+  sh.g_shared_counter += 2
+  sh.g_shared_table[2] = 99
+
+  return sum + g_counter + g_tasks[2].ticks
+
+main() -> int:
+  # 1. @noalloc execution on static var + [T; N] + 2D arrays + vclass arrays + cross-module static var
+  total = noalloc_work()
+  # sum = 8*7 (56) + (10+20+35+40=105) = 161; g_counter = 12; g_tasks[2].ticks = 41 -> 214
+  if total != 214:
+    return 1
+
+  if g_sector[0] != 0x5A or g_sector[511] != 0x5A or g_sector[100] != 0:
+    return 2
+  if g_lines[3][0] != 65 or g_lines[3][1] != 66 or g_lines[0][0] != 0:
+    return 3
+  if g_tasks[2].name[0] != 81 or g_tasks[2].name[1] != 85 or g_tasks[1].ticks != 0:
+    return 4
+  if sh.g_shared_counter != 17 or sh.g_shared_table[2] != 99 or sh.g_shared_table[0] != 1:
+    return 5
+
+  # 2. size_of, align_of, .length, and @align(4096)
+  if size_of<[u8; 512]>() != 512:
+    return 6
+  if size_of<[[u8; COLS]; ROWS]>() != 2048:
+    return 7
+  if g_sector.length != 512 or g_lines.length != 32 or g_lines[0].length != 64:
+    return 8
+
+  unsafe:
+    p_page = addr_of(g_page) to usize
+    if (p_page % 4096) != 0:
+      return 9
+    p_row = g_lines[3].asPtr()
+    if p_row.read() != 65 or p_row.offset(1).read() != 66:
+      return 10
+    g_page[4095] = 0xAA
+    p_end = addr_of(g_page[4095])
+    if p_end.read() != 0xAA:
+      return 11
+
+  # 3. Fixed-size array equality & value semantics (copy on assign)
+  var a1: [int; 4] = [1, 2, 3, 4]
+  var a2: [int; 4] = a1
+  if a1 != a2:
+    return 12
+  a2[0] = 99
+  if a1 == a2 or a1[0] != 1 or a2[0] != 99:
+    return 13
+
+  # 4. Drop-managed elements in stack fixed array (verified 0 leaks under ASan+LeakCheck)
+  var labels: [String; 3] = ["Long Quds Native Dynamic " + "Label"; 3]
+  labels[1] = "Updated Long Quds Native Dynamic Label!"
+  if labels[0] != "Long Quds Native Dynamic Label":
+    return 14
+  if labels[1] != "Updated Long Quds Native Dynamic Label!":
+    return 15
+  if labels[2] != "Long Quds Native Dynamic Label":
+    return 16
+
+  print "ok_25"
+  return 0

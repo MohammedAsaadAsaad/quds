@@ -1,6 +1,6 @@
 # Quds Project Layout & `quds.toml` Manifest
 
-Quds uses a clean, Rust/Zig-inspired project layout designed for both single-file scripts and multi-module native applications with C FFI dependencies.
+Quds uses a clean, self-contained project layout designed for single-file scripts, reusable libraries, bare-metal systems, and multi-module native applications.
 
 ## Standard Directory Layout
 
@@ -59,18 +59,23 @@ ldflags = ["-no-pie"]             # Extra linker flags
 my_lib = { path = "../my_lib" } # Local path dependency (shorthand: my_lib = "../my_lib")
 ```
 
-## Module Resolution Order (`use <path>`)
+## Module Resolution, Namespaces & Visibility (`use <path> [as <alias>]`)
 
-When compiling a `.quds` file, `use <path>` resolves in this deterministic order:
+When compiling a `.quds` file, `use <path>` resolves in this deterministic order (and automatically loads transitive `[dependencies]` declared in each imported package's `quds.toml`):
 
-1. **Named local dependencies** from `[dependencies]` in `quds.toml`:
+1. **Named local dependencies** from `[dependencies]` in `quds.toml` (including transitive package manifests):
    - `use my_lib` checks `<dep_path>/quds.toml` (`lib` or `entry`), then `<dep_path>/src/lib.quds`, `<dep_path>/src/<name>.quds`, `<dep_path>/<name>.quds`.
    - `use my_lib/sub` checks `<dep_path>/src/sub.quds`, then `<dep_path>/sub.quds`.
 2. **Relative to the importing file's directory** (`<dir>/<path>.quds`).
 3. **Project `src/` directory** (`src/<path>.quds` and `<dir>/../src/<path>.quds`), allowing tests under `tests/` to import `use lib` or `use core/model`.
-4. **Current working directory** (`<path>.quds`, e.g., `std/math`).
-5. **Local standard library directory** (`std/<path>.quds`).
-6. **`$QUDS_HOME`** (`$QUDS_HOME/<path>.quds` and `$QUDS_HOME/std/<path>.quds`).
+4. **Current working directory** (`<path>.quds`, e.g., `core/math`, `alloc/buf`, `std/net`).
+5. **Tiered standard library directories** (`std/`, `core/`, `alloc/`).
+6. **`$QUDS_HOME`** (`$QUDS_HOME/<path>.quds`, plus `std/`, `core/`, `alloc/`).
+
+### Namespaces (`as <alias>`) & Encapsulation (`pub` / `private`)
+
+- **Aliased imports:** `use pkg_a as a` keeps all symbols from `pkg_a` scoped under `a.*` (`a.parse(...)`, `a.VERSION`), preventing name collisions across packages even when two packages export functions or constants with the exact same name.
+- **Visibility:** Marking public declarations with `pub` (`pub fn(...)`, `pub value class`, `pub const`) keeps all unmarked declarations private to their defining module; attempting to access a private symbol from another module raises compile-time error `E274`.
 
 ## CLI Workflows Inside a Project
 

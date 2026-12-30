@@ -1,0 +1,20 @@
+# Conformance 23: Module Namespaces (`use ... as ...`), `pub` Visibility, & Automatic Temporary Drops
+
+use mod_a as a
+use mod_b as b
+use alloc/buf as buf
+use std/env as env
+
+main():
+  # Same function/const/private-helper names in two aliased modules — zero collisions!
+  print a.TAG
+  print b.TAG
+  print a.compute(5)
+  print b.compute(5)
+
+  # Automatic temporary heap value drops (zero leaks under ASan/UBSan + --leak-check!)
+  print env.cwd().byteLength > 0
+  print buf.join_strings(["ns", "pub", "drops"], ":")
+  n = ("quds-" + "auto-" + "drop").byteLength
+  print n
+  print ["first", "second", "third"][1]

@@ -1,0 +1,6 @@
+# Negative test: static var cannot hold heap-managed (drop) types
+
+static var bad_str: String = "heap"
+
+main():
+  print bad_str

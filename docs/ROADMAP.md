@@ -26,7 +26,7 @@ Every phase ships with **automated unit tests, conformance `.quds` tests, negati
 - [x] **Verification Gate:** 10/10 C11 unit tests (normal + ASan/UBSan), 41/41 E2E tests (gcc+ASan/UBSan+leak-check & clang+leak-check), 10 negative diagnostic tests, `--memory-report`, GDB `#line` check, and CMake/CTest.
 
 ## Phase 3 — Classes, Interfaces, `sealed`/`match`, C FFI & Multi-Platform *(Completed)*
-- [x] Heap `class` with elided non-atomic RC, static acyclicity analysis (`[acyclic (zero cycle cost)]` vs `[cyclic (ORC)]`), `weak` references + `.upgrade()`, and optional localized Bacon-Rajan/Nim-ORC cycle breaker (`--cycle-check=off`).
+- [x] Heap `class` with elided non-atomic RC, static acyclicity analysis (`[acyclic (zero cycle cost)]` vs `[cyclic (ORC)]`), `weak` references + `.upgrade()`, and optional localized ORC cycle breaker (`--cycle-check=off`).
 - [x] `interface` vtable fat pointers, single `class` inheritance (`extends`), `sealed` tagged unions, exhaustive `match` expressions & statements (`E260`), closures + explicit `capture(...)` snapshots, and function types `(T) -> R`.
 - [x] Explicit `extern "C" header "..."` + `unsafe:` blocks (`E261`) + `quds bindgen` C header parser + automatic `-lm` / `--link <lib>`.
 - [x] Content-hashed incremental `.quds_cache/` `.o` compilation cache (`--no-cache`).

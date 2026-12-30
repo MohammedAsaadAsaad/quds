@@ -95,10 +95,38 @@ static QudsTypeRef parse_type_ref(Parser *p) {
         return tr;
     }
 
+    /* Fixed-size array type: [T; N] */
+    if (check(p, TOK_LBRACKET)) {
+        QudsSpan start = cur(p)->span;
+        advance(p);
+        QudsTypeRef *elem = QUDS_ARENA_NEW(p->arena, QudsTypeRef);
+        *elem = parse_type_ref(p);
+        expect(p, TOK_SEMICOLON, "expected ';' in fixed-size array type '[T; N]'");
+        QudsExpr *len_expr = parse_expr(p);
+        const QudsToken *rb = cur(p);
+        expect(p, TOK_RBRACKET, "expected ']' closing fixed-size array type");
+        tr.is_array_type = true;
+        tr.array_elem = elem;
+        tr.array_len_expr = len_expr;
+        tr.span = quds_span_merge(start, rb->span);
+        if (match(p, TOK_QUESTION)) {
+            tr.is_optional_suffix = true;
+        }
+        return tr;
+    }
+
     if (check(p, TOK_IDENT) || check(p, TOK_KW_VOID)) {
         const QudsToken *tok = advance(p);
         tr.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, tok->lexeme.data, tok->lexeme.len));
         tr.span = tok->span;
+        if (tok->kind == TOK_IDENT && match(p, TOK_DOT)) {
+            const QudsToken *t2 = cur(p);
+            if (expect(p, TOK_IDENT, "expected type name after '.'")) {
+                tr.module_alias = tr.name;
+                tr.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, t2->lexeme.data, t2->lexeme.len));
+                tr.span = quds_span_merge(tr.span, t2->span);
+            }
+        }
         if (match(p, TOK_LT)) {
             QudsTypeRef *args = NULL;
             size_t count = 0, cap = 0;
@@ -136,16 +164,27 @@ static bool looks_like_generic_call_args(const Parser *p) {
     if (!check(p, TOK_LT)) return false;
     size_t i = p->pos + 1;
     int depth = 1;
+    int bdepth = 0;
     while (i < p->count && depth > 0) {
         QudsTokenKind k = p->tokens[i].kind;
-        if (k == TOK_LT) depth++;
+        if (k == TOK_LBRACKET) bdepth++;
+        else if (k == TOK_RBRACKET) {
+            if (bdepth == 0) return false;
+            bdepth--;
+        } else if (bdepth > 0) {
+            if (k == TOK_IDENT || k == TOK_DOT || k == TOK_SEMICOLON || k == TOK_INT_LIT ||
+                k == TOK_PLUS || k == TOK_MINUS || k == TOK_STAR || k == TOK_SLASH ||
+                k == TOK_LPAREN || k == TOK_RPAREN || k == TOK_LT || k == TOK_GT ||
+                k == TOK_RSHIFT || k == TOK_COMMA || k == TOK_QUESTION || k == TOK_KW_VOID) {}
+            else return false;
+        } else if (k == TOK_LT) depth++;
         else if (k == TOK_GT) depth--;
         else if (k == TOK_RSHIFT) depth -= 2;
-        else if (k == TOK_IDENT || k == TOK_COMMA || k == TOK_QUESTION || k == TOK_KW_VOID) {}
+        else if (k == TOK_IDENT || k == TOK_DOT || k == TOK_COMMA || k == TOK_QUESTION || k == TOK_KW_VOID) {}
         else return false;
         i++;
     }
-    if (depth != 0 || i >= p->count) return false;
+    if (depth != 0 || bdepth != 0 || i >= p->count) return false;
     return p->tokens[i].kind == TOK_LPAREN;
 }
 
@@ -540,7 +579,21 @@ static QudsExpr *parse_primary(Parser *p) {
         QudsExpr **items = NULL;
         size_t count = 0, cap = 0;
         if (!check(p, TOK_RBRACKET)) {
-            for (;;) {
+            QudsExpr *first = parse_expr(p);
+            if (match(p, TOK_SEMICOLON)) {
+                QudsExpr *cnt = parse_expr(p);
+                const QudsToken *rb = cur(p);
+                expect(p, TOK_RBRACKET, "expected ']' closing array repeat literal");
+                QudsExpr *e = make_expr(p, EXPR_ARRAY_REPEAT, quds_span_merge(start, rb->span));
+                e->as.array_repeat.value = first;
+                e->as.array_repeat.count_expr = cnt;
+                return e;
+            }
+            items = QUDS_ARENA_NEW_ARRAY(p->arena, QudsExpr *, 4);
+            cap = 4;
+            items[count++] = first;
+            while (match(p, TOK_COMMA)) {
+                if (check(p, TOK_RBRACKET)) break;
                 QudsExpr *it = parse_expr(p);
                 if (count >= cap) {
                     size_t nc = cap ? cap * 2 : 4;
@@ -550,8 +603,6 @@ static QudsExpr *parse_primary(Parser *p) {
                     cap = nc;
                 }
                 items[count++] = it;
-                if (!match(p, TOK_COMMA)) break;
-                if (check(p, TOK_RBRACKET)) break;
             }
         }
         const QudsToken *rb = cur(p);
@@ -1788,23 +1839,27 @@ static QudsExternBlock *parse_extern_block(Parser *p) {
     return eb;
 }
 
-static QudsConstDecl *parse_top_const(Parser *p) {
+static QudsConstDecl *parse_top_const(Parser *p, bool is_static_var) {
     QudsSpan start = cur(p)->span;
     advance(p);
     if (!check(p, TOK_IDENT)) {
-        quds_diag_errorf(p->diags, cur(p)->span, "E111", "expected constant name after 'const'");
+        quds_diag_errorf(p->diags, cur(p)->span, "E111",
+                         is_static_var ? "expected variable name after 'static var'"
+                                       : "expected constant name after 'const'");
         sync_to_newline(p);
         return NULL;
     }
     const QudsToken *ntok = advance(p);
     QudsConstDecl *cd = QUDS_ARENA_NEW(p->arena, QudsConstDecl);
     cd->name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+    cd->is_static_var = is_static_var;
     cd->resolved_type = quds_type_primitive(TY_UNKNOWN);
     if (match(p, TOK_COLON)) {
         cd->has_type = true;
         cd->type_ref = parse_type_ref(p);
     }
-    expect(p, TOK_ASSIGN, "expected '=' in const declaration");
+    expect(p, TOK_ASSIGN, is_static_var ? "expected '=' in static var declaration"
+                                        : "expected '=' in const declaration");
     cd->init = parse_expr(p);
     cd->span = quds_span_merge(start, cd->init->span);
     if (check(p, TOK_NEWLINE)) advance(p);
@@ -1871,6 +1926,16 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
                 sync_to_newline(&p);
                 continue;
             }
+            QudsStrView ualias = quds_sv_from_parts("", 0);
+            if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "as")) {
+                advance(&p);
+                if (check(&p, TOK_IDENT)) {
+                    const QudsToken *at = advance(&p);
+                    ualias = quds_sv_from_cstr(quds_arena_strdup(arena, at->lexeme.data, at->lexeme.len));
+                } else {
+                    quds_diag_errorf(diags, cur(&p)->span, "E117", "expected module alias identifier after 'as'");
+                }
+            }
             if (check(&p, TOK_NEWLINE)) advance(&p);
             if (ucount >= ucap) {
                 size_t nc = ucap ? ucap * 2 : 4;
@@ -1879,6 +1944,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
                 uses = next; ucap = nc;
             }
             uses[ucount].path = upath;
+            uses[ucount].alias = ualias;
+            uses[ucount].target_mod_id = 0;
             uses[ucount].span = ustart;
             ucount++;
             continue;
@@ -1935,6 +2002,22 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             skip_newlines(&p);
         }
 
+        bool is_pub = false;
+        bool is_private = false;
+        if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "pub")) {
+            QudsTokenKind nk = peek(&p, 1)->kind;
+            if (nk != TOK_LPAREN && nk != TOK_EQ && nk != TOK_COLON && nk != TOK_LT) {
+                advance(&p);
+                is_pub = true;
+            }
+        } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "private")) {
+            QudsTokenKind nk = peek(&p, 1)->kind;
+            if (nk != TOK_LPAREN && nk != TOK_EQ && nk != TOK_COLON && nk != TOK_LT) {
+                advance(&p);
+                is_private = true;
+            }
+        }
+
         bool is_async = match(&p, TOK_KW_ASYNC);
 
         if (check(&p, TOK_KW_VALUE)) {
@@ -1942,6 +2025,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             if (vc) {
                 vc->is_packed = is_packed;
                 vc->align_bytes = align_bytes;
+                vc->is_pub = is_pub;
+                vc->is_private = is_private;
                 if (vcount >= vcap) {
                     size_t nc = vcap ? vcap * 2 : 4;
                     QudsValueClassDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsValueClassDecl *, nc);
@@ -1953,6 +2038,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         } else if (check(&p, TOK_KW_INTERFACE)) {
             QudsInterfaceDecl *ifc = parse_interface(&p);
             if (ifc) {
+                ifc->is_pub = is_pub;
+                ifc->is_private = is_private;
                 if (icount >= icap) {
                     size_t nc = icap ? icap * 2 : 4;
                     QudsInterfaceDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsInterfaceDecl *, nc);
@@ -1964,6 +2051,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         } else if (check(&p, TOK_KW_CLASS)) {
             QudsClassDecl *cls = parse_heap_class(&p);
             if (cls) {
+                cls->is_pub = is_pub;
+                cls->is_private = is_private;
                 if (clcount >= clcap) {
                     size_t nc = clcap ? clcap * 2 : 4;
                     QudsClassDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsClassDecl *, nc);
@@ -1975,6 +2064,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         } else if (check(&p, TOK_KW_SEALED)) {
             QudsSealedDecl *sd = parse_sealed(&p);
             if (sd) {
+                sd->is_pub = is_pub;
+                sd->is_private = is_private;
                 if (scount >= scap) {
                     size_t nc = scap ? scap * 2 : 4;
                     QudsSealedDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsSealedDecl *, nc);
@@ -1994,9 +2085,21 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
                 }
                 externs[ecount++] = eb;
             }
-        } else if (check(&p, TOK_KW_CONST)) {
-            QudsConstDecl *cd = parse_top_const(&p);
+        } else if (check(&p, TOK_KW_CONST) ||
+                   (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "static") &&
+                    peek(&p, 1)->kind == TOK_KW_VAR)) {
+            bool is_static_var = false;
+            QudsSpan sstart = cur(&p)->span;
+            if (!check(&p, TOK_KW_CONST)) {
+                is_static_var = true;
+                advance(&p);
+            }
+            QudsConstDecl *cd = parse_top_const(&p, is_static_var);
             if (cd) {
+                if (is_static_var) cd->span = quds_span_merge(sstart, cd->span);
+                cd->align_bytes = align_bytes;
+                cd->is_pub = is_pub;
+                cd->is_private = is_private;
                 if (ccount >= ccap) {
                     size_t nc = ccap ? ccap * 2 : 4;
                     QudsConstDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsConstDecl *, nc);
@@ -2010,6 +2113,8 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             fn->is_async = is_async;
             fn->is_export = is_export;
             fn->export_name = export_name;
+            fn->is_pub = is_pub;
+            fn->is_private = is_private;
             if (fcount >= fcap) {
                 size_t nc = fcap ? fcap * 2 : 8;
                 QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsFuncDecl *, nc);

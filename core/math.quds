@@ -1,0 +1,52 @@
+# Quds Tier 1 Core Library — core/math
+# Zero OS dependencies, zero heap allocations (@noalloc), freestanding-safe.
+
+@noalloc
+core_abs(x: int) -> int:
+  return if x < 0: 0 - x else: x
+
+@noalloc
+core_min(a: int, b: int) -> int:
+  return if a < b: a else: b
+
+@noalloc
+core_max(a: int, b: int) -> int:
+  return if a > b: a else: b
+
+@noalloc
+core_clamp(x: int, lo: int, hi: int) -> int:
+  if x < lo:
+    return lo
+  if x > hi:
+    return hi
+  return x
+
+@noalloc
+core_abs_f64(x: double) -> double:
+  return if x < 0.0: 0.0 - x else: x
+
+@noalloc
+core_lerp(a: double, b: double, t: double) -> double:
+  return a + (b - a) * t
+
+@noalloc
+core_gcd(a: int, b: int) -> int:
+  var x = core_abs(a)
+  var y = core_abs(b)
+  while y != 0:
+    r = x % y
+    x = y
+    y = r
+  return x
+
+@noalloc
+core_pow_int(base: int, exp: int) -> int:
+  var res = 1
+  var b = base
+  var e = exp
+  while e > 0:
+    if (e % 2) == 1:
+      res *= b
+    b *= b
+    e = e ~/ 2
+  return res

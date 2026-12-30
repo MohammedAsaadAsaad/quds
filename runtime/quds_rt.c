@@ -124,10 +124,46 @@ void quds_rt_assert_no_leaks(void) {
 
 #else /* Hosted OS runtime */
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <sys/stat.h>
+
+typedef SRWLOCK QudsOsMutex;
+typedef CONDITION_VARIABLE QudsOsCond;
+typedef HANDLE QudsOsThread;
+#define QUDS_OS_MUTEX_INIT SRWLOCK_INIT
+static inline void quds_os_mutex_init(QudsOsMutex *m) { InitializeSRWLock(m); }
+static inline void quds_os_mutex_destroy(QudsOsMutex *m) { (void)m; }
+static inline void quds_os_mutex_lock(QudsOsMutex *m) { AcquireSRWLockExclusive(m); }
+static inline void quds_os_mutex_unlock(QudsOsMutex *m) { ReleaseSRWLockExclusive(m); }
+static inline void quds_os_cond_init(QudsOsCond *c) { InitializeConditionVariable(c); }
+static inline void quds_os_cond_destroy(QudsOsCond *c) { (void)c; }
+static inline void quds_os_cond_wait(QudsOsCond *c, QudsOsMutex *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static inline void quds_os_cond_signal(QudsOsCond *c) { WakeConditionVariable(c); }
+static inline void quds_os_cond_broadcast(QudsOsCond *c) { WakeAllConditionVariable(c); }
+#else
 #include <pthread.h>
 #include <sys/stat.h>
 
-static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
+typedef pthread_mutex_t QudsOsMutex;
+typedef pthread_cond_t QudsOsCond;
+typedef pthread_t QudsOsThread;
+#define QUDS_OS_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+static inline void quds_os_mutex_init(QudsOsMutex *m) { pthread_mutex_init(m, NULL); }
+static inline void quds_os_mutex_destroy(QudsOsMutex *m) { pthread_mutex_destroy(m); }
+static inline void quds_os_mutex_lock(QudsOsMutex *m) { pthread_mutex_lock(m); }
+static inline void quds_os_mutex_unlock(QudsOsMutex *m) { pthread_mutex_unlock(m); }
+static inline void quds_os_cond_init(QudsOsCond *c) { pthread_cond_init(c, NULL); }
+static inline void quds_os_cond_destroy(QudsOsCond *c) { pthread_cond_destroy(c); }
+static inline void quds_os_cond_wait(QudsOsCond *c, QudsOsMutex *m) { pthread_cond_wait(c, m); }
+static inline void quds_os_cond_signal(QudsOsCond *c) { pthread_cond_signal(c); }
+static inline void quds_os_cond_broadcast(QudsOsCond *c) { pthread_cond_broadcast(c); }
+#endif
+
+static QudsOsMutex g_mem_mtx = QUDS_OS_MUTEX_INIT;
 
 void *quds_rt_alloc(size_t size) {
     if (size == 0) size = 1;
@@ -136,14 +172,14 @@ void *quds_rt_alloc(size_t size) {
         fprintf(stderr, "quds_rt: out of memory allocating %zu bytes\n", size);
         abort();
     }
-    pthread_mutex_lock(&g_mem_mtx);
+    quds_os_mutex_lock(&g_mem_mtx);
     g_mem_stats.total_allocs++;
     g_mem_stats.live_allocs++;
     g_mem_stats.live_bytes += size;
     if (g_mem_stats.live_bytes > g_mem_stats.peak_bytes) {
         g_mem_stats.peak_bytes = g_mem_stats.live_bytes;
     }
-    pthread_mutex_unlock(&g_mem_mtx);
+    quds_os_mutex_unlock(&g_mem_mtx);
     return p;
 }
 
@@ -157,7 +193,7 @@ void *quds_rt_realloc(void *ptr, size_t old_size, size_t new_size) {
         fprintf(stderr, "quds_rt: out of memory reallocating %zu bytes\n", new_size);
         abort();
     }
-    pthread_mutex_lock(&g_mem_mtx);
+    quds_os_mutex_lock(&g_mem_mtx);
     if (new_size >= old_size) {
         g_mem_stats.live_bytes += (new_size - old_size);
     } else if (g_mem_stats.live_bytes >= (old_size - new_size)) {
@@ -166,14 +202,14 @@ void *quds_rt_realloc(void *ptr, size_t old_size, size_t new_size) {
     if (g_mem_stats.live_bytes > g_mem_stats.peak_bytes) {
         g_mem_stats.peak_bytes = g_mem_stats.live_bytes;
     }
-    pthread_mutex_unlock(&g_mem_mtx);
+    quds_os_mutex_unlock(&g_mem_mtx);
     return p;
 }
 
 void quds_rt_free(void *ptr, size_t size) {
     if (!ptr) return;
     free(ptr);
-    pthread_mutex_lock(&g_mem_mtx);
+    quds_os_mutex_lock(&g_mem_mtx);
     g_mem_stats.total_frees++;
     if (g_mem_stats.live_allocs > 0) g_mem_stats.live_allocs--;
     if (g_mem_stats.live_bytes >= size) {
@@ -181,20 +217,20 @@ void quds_rt_free(void *ptr, size_t size) {
     } else {
         g_mem_stats.live_bytes = 0;
     }
-    pthread_mutex_unlock(&g_mem_mtx);
+    quds_os_mutex_unlock(&g_mem_mtx);
 }
 
 QudsMemStats quds_rt_mem_stats(void) {
-    pthread_mutex_lock(&g_mem_mtx);
+    quds_os_mutex_lock(&g_mem_mtx);
     QudsMemStats s = g_mem_stats;
-    pthread_mutex_unlock(&g_mem_mtx);
+    quds_os_mutex_unlock(&g_mem_mtx);
     return s;
 }
 
 void quds_rt_record_reuse(void) {
-    pthread_mutex_lock(&g_mem_mtx);
+    quds_os_mutex_lock(&g_mem_mtx);
     g_mem_stats.in_place_reuses++;
-    pthread_mutex_unlock(&g_mem_mtx);
+    quds_os_mutex_unlock(&g_mem_mtx);
 }
 
 void quds_rt_assert_no_leaks(void) {
@@ -1004,7 +1040,12 @@ static ProfEntry g_prof_entries[256];
 static size_t g_prof_count = 0;
 
 uint64_t quds_prof_now_ns(void) {
-#if defined(CLOCK_MONOTONIC)
+#if defined(_WIN32)
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    return (uint64_t)((cnt.QuadPart * 1000000000LL) / (freq.QuadPart ? freq.QuadPart : 1));
+#elif defined(CLOCK_MONOTONIC)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
@@ -1102,24 +1143,28 @@ QudsFuture quds_async_yield_new(void) {
 #ifndef QUDS_FREESTANDING
 void quds_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
     struct timespec ts;
     ts.tv_sec = (time_t)(ms / 1000);
     ts.tv_nsec = (long)((ms % 1000) * 1000000);
     nanosleep(&ts, NULL);
+#endif
 }
 
 /* =========================================================================
- * Phase 4: Mutex<int> (POSIX thread-safe RC wrapper)
+ * Phase 4: Mutex<int> (Cross-platform thread-safe RC wrapper)
  * ========================================================================= */
 struct QudsMutexData {
-    pthread_mutex_t mtx;
+    QudsOsMutex mtx;
     uint32_t rc;
     int64_t value;
 };
 
 QudsMutex quds_mutex_new(int64_t init) {
     QudsMutexData *d = (QudsMutexData *)quds_rt_alloc(sizeof(QudsMutexData));
-    pthread_mutex_init(&d->mtx, NULL);
+    quds_os_mutex_init(&d->mtx);
     d->rc = 1;
     d->value = init;
     QudsMutex m = { d };
@@ -1128,41 +1173,41 @@ QudsMutex quds_mutex_new(int64_t init) {
 
 QudsMutex quds_mutex_retain(QudsMutex m) {
     if (!m.ptr) return m;
-    pthread_mutex_lock(&m.ptr->mtx);
+    quds_os_mutex_lock(&m.ptr->mtx);
     m.ptr->rc++;
-    pthread_mutex_unlock(&m.ptr->mtx);
+    quds_os_mutex_unlock(&m.ptr->mtx);
     return m;
 }
 
 void quds_mutex_release(QudsMutex m) {
     if (!m.ptr) return;
-    pthread_mutex_lock(&m.ptr->mtx);
+    quds_os_mutex_lock(&m.ptr->mtx);
     uint32_t rem = --m.ptr->rc;
-    pthread_mutex_unlock(&m.ptr->mtx);
+    quds_os_mutex_unlock(&m.ptr->mtx);
     if (rem == 0) {
-        pthread_mutex_destroy(&m.ptr->mtx);
+        quds_os_mutex_destroy(&m.ptr->mtx);
         quds_rt_free(m.ptr, sizeof(QudsMutexData));
     }
 }
 
 int64_t quds_mutex_get(QudsMutex m) {
-    pthread_mutex_lock(&m.ptr->mtx);
+    quds_os_mutex_lock(&m.ptr->mtx);
     int64_t v = m.ptr->value;
-    pthread_mutex_unlock(&m.ptr->mtx);
+    quds_os_mutex_unlock(&m.ptr->mtx);
     return v;
 }
 
 void quds_mutex_set(QudsMutex m, int64_t val) {
-    pthread_mutex_lock(&m.ptr->mtx);
+    quds_os_mutex_lock(&m.ptr->mtx);
     m.ptr->value = val;
-    pthread_mutex_unlock(&m.ptr->mtx);
+    quds_os_mutex_unlock(&m.ptr->mtx);
 }
 
 int64_t quds_mutex_add(QudsMutex m, int64_t delta) {
-    pthread_mutex_lock(&m.ptr->mtx);
+    quds_os_mutex_lock(&m.ptr->mtx);
     m.ptr->value += delta;
     int64_t v = m.ptr->value;
-    pthread_mutex_unlock(&m.ptr->mtx);
+    quds_os_mutex_unlock(&m.ptr->mtx);
     return v;
 }
 
@@ -1170,9 +1215,9 @@ int64_t quds_mutex_add(QudsMutex m, int64_t delta) {
  * Phase 4: Bounded Thread-Safe Channel<int>
  * ========================================================================= */
 struct QudsChannelData {
-    pthread_mutex_t mtx;
-    pthread_cond_t not_empty;
-    pthread_cond_t not_full;
+    QudsOsMutex mtx;
+    QudsOsCond not_empty;
+    QudsOsCond not_full;
     uint32_t rc;
     int64_t *buf;
     int64_t cap;
@@ -1185,9 +1230,9 @@ struct QudsChannelData {
 QudsChannel quds_chan_new(int64_t capacity) {
     if (capacity < 1) capacity = 1;
     QudsChannelData *d = (QudsChannelData *)quds_rt_alloc(sizeof(QudsChannelData));
-    pthread_mutex_init(&d->mtx, NULL);
-    pthread_cond_init(&d->not_empty, NULL);
-    pthread_cond_init(&d->not_full, NULL);
+    quds_os_mutex_init(&d->mtx);
+    quds_os_cond_init(&d->not_empty);
+    quds_os_cond_init(&d->not_full);
     d->rc = 1;
     d->cap = capacity;
     d->head = 0;
@@ -1201,21 +1246,21 @@ QudsChannel quds_chan_new(int64_t capacity) {
 
 QudsChannel quds_chan_retain(QudsChannel ch) {
     if (!ch.ptr) return ch;
-    pthread_mutex_lock(&ch.ptr->mtx);
+    quds_os_mutex_lock(&ch.ptr->mtx);
     ch.ptr->rc++;
-    pthread_mutex_unlock(&ch.ptr->mtx);
+    quds_os_mutex_unlock(&ch.ptr->mtx);
     return ch;
 }
 
 void quds_chan_release(QudsChannel ch) {
     if (!ch.ptr) return;
-    pthread_mutex_lock(&ch.ptr->mtx);
+    quds_os_mutex_lock(&ch.ptr->mtx);
     uint32_t rem = --ch.ptr->rc;
-    pthread_mutex_unlock(&ch.ptr->mtx);
+    quds_os_mutex_unlock(&ch.ptr->mtx);
     if (rem == 0) {
-        pthread_cond_destroy(&ch.ptr->not_empty);
-        pthread_cond_destroy(&ch.ptr->not_full);
-        pthread_mutex_destroy(&ch.ptr->mtx);
+        quds_os_cond_destroy(&ch.ptr->not_empty);
+        quds_os_cond_destroy(&ch.ptr->not_full);
+        quds_os_mutex_destroy(&ch.ptr->mtx);
         quds_rt_free(ch.ptr->buf, sizeof(int64_t) * (size_t)ch.ptr->cap);
         quds_rt_free(ch.ptr, sizeof(QudsChannelData));
     }
@@ -1223,56 +1268,56 @@ void quds_chan_release(QudsChannel ch) {
 
 bool quds_chan_send(QudsChannel ch, int64_t val) {
     QudsChannelData *d = ch.ptr;
-    pthread_mutex_lock(&d->mtx);
+    quds_os_mutex_lock(&d->mtx);
     while (d->count == d->cap && !d->closed) {
-        pthread_cond_wait(&d->not_full, &d->mtx);
+        quds_os_cond_wait(&d->not_full, &d->mtx);
     }
     if (d->closed) {
-        pthread_mutex_unlock(&d->mtx);
+        quds_os_mutex_unlock(&d->mtx);
         return false;
     }
     d->buf[d->tail] = val;
     d->tail = (d->tail + 1) % d->cap;
     d->count++;
-    pthread_cond_signal(&d->not_empty);
-    pthread_mutex_unlock(&d->mtx);
+    quds_os_cond_signal(&d->not_empty);
+    quds_os_mutex_unlock(&d->mtx);
     return true;
 }
 
 bool quds_chan_recv(QudsChannel ch, int64_t *out_val) {
     QudsChannelData *d = ch.ptr;
-    pthread_mutex_lock(&d->mtx);
+    quds_os_mutex_lock(&d->mtx);
     while (d->count == 0 && !d->closed) {
-        pthread_cond_wait(&d->not_empty, &d->mtx);
+        quds_os_cond_wait(&d->not_empty, &d->mtx);
     }
     if (d->count == 0 && d->closed) {
-        pthread_mutex_unlock(&d->mtx);
+        quds_os_mutex_unlock(&d->mtx);
         return false;
     }
     int64_t v = d->buf[d->head];
     d->head = (d->head + 1) % d->cap;
     d->count--;
-    pthread_cond_signal(&d->not_full);
-    pthread_mutex_unlock(&d->mtx);
+    quds_os_cond_signal(&d->not_full);
+    quds_os_mutex_unlock(&d->mtx);
     if (out_val) *out_val = v;
     return true;
 }
 
 void quds_chan_close(QudsChannel ch) {
     QudsChannelData *d = ch.ptr;
-    pthread_mutex_lock(&d->mtx);
+    quds_os_mutex_lock(&d->mtx);
     d->closed = true;
-    pthread_cond_broadcast(&d->not_empty);
-    pthread_cond_broadcast(&d->not_full);
-    pthread_mutex_unlock(&d->mtx);
+    quds_os_cond_broadcast(&d->not_empty);
+    quds_os_cond_broadcast(&d->not_full);
+    quds_os_mutex_unlock(&d->mtx);
 }
 
 /* =========================================================================
  * Phase 4: OS Thread Tasks & Structured TaskGroup
  * ========================================================================= */
 struct QudsTaskData {
-    pthread_t thread;
-    pthread_mutex_t mtx;
+    QudsOsThread thread;
+    QudsOsMutex mtx;
     uint32_t rc;
     bool joined;
     QudsTaskEntryFn fn;
@@ -1281,6 +1326,17 @@ struct QudsTaskData {
     int64_t result;
 };
 
+#ifdef _WIN32
+static DWORD WINAPI quds_task_trampoline(LPVOID arg) {
+    QudsTaskData *d = (QudsTaskData *)arg;
+    d->result = d->fn(d->env);
+    if (d->env && d->drop_env) {
+        d->drop_env(d->env);
+        d->env = NULL;
+    }
+    return 0;
+}
+#else
 static void *quds_task_trampoline(void *arg) {
     QudsTaskData *d = (QudsTaskData *)arg;
     d->result = d->fn(d->env);
@@ -1290,54 +1346,75 @@ static void *quds_task_trampoline(void *arg) {
     }
     return NULL;
 }
+#endif
 
 QudsTask quds_task_spawn(QudsTaskEntryFn fn, void *env, QudsTaskDropEnvFn drop_env) {
     QudsTaskData *d = (QudsTaskData *)quds_rt_alloc(sizeof(QudsTaskData));
-    pthread_mutex_init(&d->mtx, NULL);
+    quds_os_mutex_init(&d->mtx);
     d->rc = 1;
     d->joined = false;
     d->fn = fn;
     d->env = env;
     d->drop_env = drop_env;
     d->result = 0;
+#ifdef _WIN32
+    d->thread = CreateThread(NULL, 0, quds_task_trampoline, d, 0, NULL);
+    if (!d->thread) {
+        fprintf(stderr, "quds_rt: CreateThread failed\n");
+        abort();
+    }
+#else
     if (pthread_create(&d->thread, NULL, quds_task_trampoline, d) != 0) {
         fprintf(stderr, "quds_rt: pthread_create failed\n");
         abort();
     }
+#endif
     QudsTask t = { d };
     return t;
 }
 
 QudsTask quds_task_retain(QudsTask t) {
     if (!t.ptr) return t;
-    pthread_mutex_lock(&t.ptr->mtx);
+    quds_os_mutex_lock(&t.ptr->mtx);
     t.ptr->rc++;
-    pthread_mutex_unlock(&t.ptr->mtx);
+    quds_os_mutex_unlock(&t.ptr->mtx);
     return t;
 }
 
 int64_t quds_task_join(QudsTask t) {
     if (!t.ptr) return 0;
-    pthread_mutex_lock(&t.ptr->mtx);
+    quds_os_mutex_lock(&t.ptr->mtx);
     bool do_join = !t.ptr->joined;
     if (do_join) t.ptr->joined = true;
-    pthread_mutex_unlock(&t.ptr->mtx);
+    quds_os_mutex_unlock(&t.ptr->mtx);
     if (do_join) {
+#ifdef _WIN32
+        WaitForSingleObject(t.ptr->thread, INFINITE);
+        CloseHandle(t.ptr->thread);
+#else
         pthread_join(t.ptr->thread, NULL);
+#endif
     }
     return t.ptr->result;
 }
 
 void quds_task_release(QudsTask t) {
     if (!t.ptr) return;
-    pthread_mutex_lock(&t.ptr->mtx);
+    quds_os_mutex_lock(&t.ptr->mtx);
     uint32_t rem = --t.ptr->rc;
     bool need_join = (rem == 0 && !t.ptr->joined);
     if (need_join) t.ptr->joined = true;
-    pthread_mutex_unlock(&t.ptr->mtx);
+    quds_os_mutex_unlock(&t.ptr->mtx);
     if (rem == 0) {
-        if (need_join) pthread_join(t.ptr->thread, NULL);
-        pthread_mutex_destroy(&t.ptr->mtx);
+        if (need_join) {
+#ifdef _WIN32
+            WaitForSingleObject(t.ptr->thread, INFINITE);
+            CloseHandle(t.ptr->thread);
+#else
+            pthread_join(t.ptr->thread, NULL);
+#endif
+        }
+        quds_os_mutex_destroy(&t.ptr->mtx);
         quds_rt_free(t.ptr, sizeof(QudsTaskData));
     }
 }
@@ -1473,6 +1550,36 @@ QudsString quds_str_trim(QudsString s) {
     return quds_str_from_utf8(d + start, end - start);
 }
 
+QudsString quds_str_to_lower(QudsString s) {
+    int64_t len = quds_str_len(s);
+    if (len <= 0) return quds_str_lit("", 0);
+    const char *d = quds_str_data(&s);
+    char stack_buf[64];
+    char *buf = (len < (int64_t)sizeof(stack_buf)) ? stack_buf : (char *)quds_rt_alloc((size_t)len);
+    for (int64_t i = 0; i < len; i++) {
+        char c = d[i];
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+    }
+    QudsString res = quds_str_from_utf8(buf, len);
+    if (buf != stack_buf) quds_rt_free(buf, (size_t)len);
+    return res;
+}
+
+QudsString quds_str_to_upper(QudsString s) {
+    int64_t len = quds_str_len(s);
+    if (len <= 0) return quds_str_lit("", 0);
+    const char *d = quds_str_data(&s);
+    char stack_buf[64];
+    char *buf = (len < (int64_t)sizeof(stack_buf)) ? stack_buf : (char *)quds_rt_alloc((size_t)len);
+    for (int64_t i = 0; i < len; i++) {
+        char c = d[i];
+        buf[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+    }
+    QudsString res = quds_str_from_utf8(buf, len);
+    if (buf != stack_buf) quds_rt_free(buf, (size_t)len);
+    return res;
+}
+
 bool quds_str_parse_i64(QudsString s, int64_t *out_val) {
     int64_t len = quds_str_len(s);
     const char *d = quds_str_data(&s);
@@ -1535,11 +1642,472 @@ bool quds_fs_write_file(QudsString path, QudsString content) {
 }
 
 bool quds_fs_exists(QudsString path) {
+#ifdef _WIN32
+    struct _stat st;
+    return _stat(quds_str_cstr(&path), &st) == 0;
+#else
     struct stat st;
     return stat(quds_str_cstr(&path), &st) == 0;
+#endif
 }
 
 bool quds_fs_remove(QudsString path) {
     return remove(quds_str_cstr(&path)) == 0;
 }
+
+/* =========================================================================
+ * Hosted OS Essentials: Time, Environment, Console I/O, TCP/UDP Networking
+ * ========================================================================= */
+int64_t quds_time_monotonic_ns(void) {
+    return (int64_t)quds_prof_now_ns();
+}
+
+int64_t quds_time_monotonic_ms(void) {
+    return (int64_t)(quds_prof_now_ns() / UINT64_C(1000000));
+}
+
+int64_t quds_time_unix_sec(void) {
+    return (int64_t)time(NULL);
+}
+
+bool quds_env_has(QudsString key) {
+    return getenv(quds_str_cstr(&key)) != NULL;
+}
+
+QudsString quds_env_get(QudsString key) {
+    const char *v = getenv(quds_str_cstr(&key));
+    if (!v) return quds_str_lit("", 0);
+    return quds_str_from_utf8(v, (int64_t)strlen(v));
+}
+
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+QudsString quds_env_cwd(void) {
+    char buf[1024];
+#ifdef _WIN32
+    if (!_getcwd(buf, (int)sizeof(buf))) return quds_str_lit("", 0);
+#else
+    if (!getcwd(buf, sizeof(buf))) return quds_str_lit("", 0);
+#endif
+    return quds_str_from_utf8(buf, (int64_t)strlen(buf));
+}
+
+QudsString quds_env_os(void) {
+#if defined(_WIN32)
+    const char *s = "windows";
+#elif defined(__APPLE__)
+    const char *s = "macos";
+#elif defined(__linux__)
+    const char *s = "linux";
+#else
+    const char *s = "unix";
+#endif
+    return quds_str_from_utf8(s, (int64_t)strlen(s));
+}
+
+QudsString quds_env_arch(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const char *s = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const char *s = "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    const char *s = "x86";
+#elif defined(__riscv)
+    const char *s = "riscv";
+#else
+    const char *s = "unknown";
+#endif
+    return quds_str_from_utf8(s, (int64_t)strlen(s));
+}
+
+void quds_io_eprint(QudsString s) {
+    int64_t len = quds_str_len(s);
+    if (len > 0) fwrite(quds_str_data(&s), 1, (size_t)len, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+void quds_io_write_stdout(QudsString s) {
+    int64_t len = quds_str_len(s);
+    if (len > 0) fwrite(quds_str_data(&s), 1, (size_t)len, stdout);
+    fflush(stdout);
+}
+
+QudsString quds_io_read_line(void) {
+    size_t cap = 128;
+    size_t len = 0;
+    char *buf = (char *)quds_rt_alloc(cap);
+    int ch;
+    while ((ch = fgetc(stdin)) != EOF) {
+        if (ch == '\n') break;
+        if (len + 1 >= cap) {
+            size_t nc = cap * 2;
+            buf = (char *)quds_rt_realloc(buf, cap, nc);
+            cap = nc;
+        }
+        buf[len++] = (char)ch;
+    }
+    if (len > 0 && buf[len - 1] == '\r') len--;
+    QudsString res = quds_str_from_utf8(buf, (int64_t)len);
+    quds_rt_free(buf, cap);
+    return res;
+}
+
+/* ---- Cross-Platform TCP & UDP Sockets (POSIX + dynamic WinSock2) ---- */
+static bool quds_parse_ipv4_be(const char *host, uint32_t *out_be) {
+    if (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) {
+        *out_be = 0;
+        return true;
+    }
+    if (strcmp(host, "localhost") == 0) host = "127.0.0.1";
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(host, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    uint8_t bytes[4] = { (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+    memcpy(out_be, bytes, 4);
+    return true;
+}
+
+static uint16_t quds_htons_u16(uint16_t v) {
+    uint8_t b[2] = { (uint8_t)((v >> 8) & 0xFF), (uint8_t)(v & 0xFF) };
+    uint16_t r;
+    memcpy(&r, b, 2);
+    return r;
+}
+
+static uint16_t quds_ntohs_u16(uint16_t v) {
+    uint8_t b[2];
+    memcpy(b, &v, 2);
+    return (uint16_t)(((uint16_t)b[0] << 8) | (uint16_t)b[1]);
+}
+
+#ifdef _WIN32
+
+typedef uintptr_t QudsSockHandle;
+#define QUDS_SOCK_INVALID ((QudsSockHandle)(~(uintptr_t)0))
+
+typedef struct QudsSockAddrIn {
+    uint16_t sin_family;
+    uint16_t sin_port;
+    uint32_t sin_addr;
+    char sin_zero[8];
+} QudsSockAddrIn;
+
+typedef struct QudsWsaData {
+    uint16_t wVersion;
+    uint16_t wHighVersion;
+    char padding[512];
+} QudsWsaData;
+
+typedef int (WINAPI *FnWSAStartup)(uint16_t, QudsWsaData *);
+typedef QudsSockHandle (WINAPI *FnSocket)(int, int, int);
+typedef int (WINAPI *FnSetsockopt)(QudsSockHandle, int, int, const char *, int);
+typedef int (WINAPI *FnBind)(QudsSockHandle, const void *, int);
+typedef int (WINAPI *FnListen)(QudsSockHandle, int);
+typedef QudsSockHandle (WINAPI *FnAccept)(QudsSockHandle, void *, int *);
+typedef int (WINAPI *FnConnect)(QudsSockHandle, const void *, int);
+typedef int (WINAPI *FnSend)(QudsSockHandle, const char *, int, int);
+typedef int (WINAPI *FnRecv)(QudsSockHandle, char *, int, int);
+typedef int (WINAPI *FnSendto)(QudsSockHandle, const char *, int, int, const void *, int);
+typedef int (WINAPI *FnRecvfrom)(QudsSockHandle, char *, int, int, void *, int *);
+typedef int (WINAPI *FnGetsockname)(QudsSockHandle, void *, int *);
+typedef int (WINAPI *FnClosesocket)(QudsSockHandle);
+
+typedef struct QudsWs2 {
+    bool initialized;
+    bool ok;
+    FnWSAStartup pWSAStartup;
+    FnSocket psocket;
+    FnSetsockopt psetsockopt;
+    FnBind pbind;
+    FnListen plisten;
+    FnAccept paccept;
+    FnConnect pconnect;
+    FnSend psend;
+    FnRecv precv;
+    FnSendto psendto;
+    FnRecvfrom precvfrom;
+    FnGetsockname pgetsockname;
+    FnClosesocket pclosesocket;
+} QudsWs2;
+
+static QudsWs2 g_ws2;
+
+static bool quds_ws2_load_sym(HMODULE mod, const char *name, void *dst_fn) {
+    FARPROC p = GetProcAddress(mod, name);
+    if (!p) return false;
+    memcpy(dst_fn, &p, sizeof(p));
+    return true;
+}
+
+static bool quds_ws2_ensure(void) {
+    if (g_ws2.initialized) return g_ws2.ok;
+    g_ws2.initialized = true;
+    HMODULE mod = LoadLibraryA("ws2_32.dll");
+    if (!mod) return false;
+    bool ok = quds_ws2_load_sym(mod, "WSAStartup", &g_ws2.pWSAStartup) &&
+              quds_ws2_load_sym(mod, "socket", &g_ws2.psocket) &&
+              quds_ws2_load_sym(mod, "setsockopt", &g_ws2.psetsockopt) &&
+              quds_ws2_load_sym(mod, "bind", &g_ws2.pbind) &&
+              quds_ws2_load_sym(mod, "listen", &g_ws2.plisten) &&
+              quds_ws2_load_sym(mod, "accept", &g_ws2.paccept) &&
+              quds_ws2_load_sym(mod, "connect", &g_ws2.pconnect) &&
+              quds_ws2_load_sym(mod, "send", &g_ws2.psend) &&
+              quds_ws2_load_sym(mod, "recv", &g_ws2.precv) &&
+              quds_ws2_load_sym(mod, "sendto", &g_ws2.psendto) &&
+              quds_ws2_load_sym(mod, "recvfrom", &g_ws2.precvfrom) &&
+              quds_ws2_load_sym(mod, "getsockname", &g_ws2.pgetsockname) &&
+              quds_ws2_load_sym(mod, "closesocket", &g_ws2.pclosesocket);
+    if (!ok) return false;
+    QudsWsaData wsa;
+    memset(&wsa, 0, sizeof(wsa));
+    if (g_ws2.pWSAStartup(0x0202, &wsa) != 0) return false;
+    g_ws2.ok = true;
+    return true;
+}
+
+int64_t quds_net_tcp_listen(QudsString host, int64_t port) {
+    if (!quds_ws2_ensure() || port < 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    QudsSockHandle s = g_ws2.psocket(2 /* AF_INET */, 1 /* SOCK_STREAM */, 6 /* IPPROTO_TCP */);
+    if (s == QUDS_SOCK_INVALID) return -1;
+    int yes = 1;
+    g_ws2.psetsockopt(s, 0xFFFF /* SOL_SOCKET */, 0x0004 /* SO_REUSEADDR */, (const char *)&yes, (int)sizeof(yes));
+    QudsSockAddrIn sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = 2;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr = addr_be;
+    if (g_ws2.pbind(s, &sin, (int)sizeof(sin)) != 0 || g_ws2.plisten(s, 16) != 0) {
+        g_ws2.pclosesocket(s);
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+int64_t quds_net_socket_port(int64_t fd) {
+    if (fd < 0 || !quds_ws2_ensure()) return -1;
+    QudsSockAddrIn sin;
+    int len = (int)sizeof(sin);
+    memset(&sin, 0, sizeof(sin));
+    if (g_ws2.pgetsockname((QudsSockHandle)fd, &sin, &len) != 0) return -1;
+    return (int64_t)quds_ntohs_u16(sin.sin_port);
+}
+
+int64_t quds_net_tcp_accept(int64_t listener_fd) {
+    if (listener_fd < 0 || !quds_ws2_ensure()) return -1;
+    QudsSockHandle c = g_ws2.paccept((QudsSockHandle)listener_fd, NULL, NULL);
+    if (c == QUDS_SOCK_INVALID) return -1;
+    return (int64_t)c;
+}
+
+int64_t quds_net_tcp_connect(QudsString host, int64_t port) {
+    if (!quds_ws2_ensure() || port <= 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    QudsSockHandle s = g_ws2.psocket(2, 1, 6);
+    if (s == QUDS_SOCK_INVALID) return -1;
+    QudsSockAddrIn sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = 2;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr = addr_be;
+    if (g_ws2.pconnect(s, &sin, (int)sizeof(sin)) != 0) {
+        g_ws2.pclosesocket(s);
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+int64_t quds_net_tcp_send(int64_t fd, QudsString data) {
+    if (fd < 0 || !quds_ws2_ensure()) return -1;
+    int64_t len = quds_str_len(data);
+    if (len <= 0) return 0;
+    return (int64_t)g_ws2.psend((QudsSockHandle)fd, quds_str_data(&data), (int)len, 0);
+}
+
+QudsString quds_net_tcp_recv(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0 || !quds_ws2_ensure()) return quds_str_lit("", 0);
+    if (max_bytes > 1048576) max_bytes = 1048576;
+    char *buf = (char *)quds_rt_alloc((size_t)max_bytes);
+    int n = g_ws2.precv((QudsSockHandle)fd, buf, (int)max_bytes, 0);
+    QudsString res = n > 0 ? quds_str_from_utf8(buf, (int64_t)n) : quds_str_lit("", 0);
+    quds_rt_free(buf, (size_t)max_bytes);
+    return res;
+}
+
+int64_t quds_net_udp_bind(QudsString host, int64_t port) {
+    if (!quds_ws2_ensure() || port < 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    QudsSockHandle s = g_ws2.psocket(2, 2 /* SOCK_DGRAM */, 17 /* IPPROTO_UDP */);
+    if (s == QUDS_SOCK_INVALID) return -1;
+    QudsSockAddrIn sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = 2;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr = addr_be;
+    if (g_ws2.pbind(s, &sin, (int)sizeof(sin)) != 0) {
+        g_ws2.pclosesocket(s);
+        return -1;
+    }
+    return (int64_t)s;
+}
+
+int64_t quds_net_udp_send_to(int64_t fd, QudsString host, int64_t port, QudsString data) {
+    if (fd < 0 || port <= 0 || port > 65535 || !quds_ws2_ensure()) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    QudsSockAddrIn sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = 2;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr = addr_be;
+    int64_t len = quds_str_len(data);
+    return (int64_t)g_ws2.psendto((QudsSockHandle)fd, quds_str_data(&data), (int)len, 0, &sin, (int)sizeof(sin));
+}
+
+QudsString quds_net_udp_recv(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0 || !quds_ws2_ensure()) return quds_str_lit("", 0);
+    if (max_bytes > 65536) max_bytes = 65536;
+    char *buf = (char *)quds_rt_alloc((size_t)max_bytes);
+    int n = g_ws2.precvfrom((QudsSockHandle)fd, buf, (int)max_bytes, 0, NULL, NULL);
+    QudsString res = n > 0 ? quds_str_from_utf8(buf, (int64_t)n) : quds_str_lit("", 0);
+    quds_rt_free(buf, (size_t)max_bytes);
+    return res;
+}
+
+void quds_net_close(int64_t fd) {
+    if (fd >= 0 && quds_ws2_ensure()) g_ws2.pclosesocket((QudsSockHandle)fd);
+}
+
+#else /* POSIX sockets */
+
+int64_t quds_net_tcp_listen(QudsString host, int64_t port) {
+    if (port < 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, (socklen_t)sizeof(yes));
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr.s_addr = addr_be;
+    if (bind(fd, (struct sockaddr *)&sin, (socklen_t)sizeof(sin)) != 0 || listen(fd, 16) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t quds_net_socket_port(int64_t fd) {
+    if (fd < 0) return -1;
+    struct sockaddr_in sin;
+    socklen_t len = (socklen_t)sizeof(sin);
+    memset(&sin, 0, sizeof(sin));
+    if (getsockname((int)fd, (struct sockaddr *)&sin, &len) != 0) return -1;
+    return (int64_t)quds_ntohs_u16(sin.sin_port);
+}
+
+int64_t quds_net_tcp_accept(int64_t listener_fd) {
+    if (listener_fd < 0) return -1;
+    int c = accept((int)listener_fd, NULL, NULL);
+    return c < 0 ? -1 : (int64_t)c;
+}
+
+int64_t quds_net_tcp_connect(QudsString host, int64_t port) {
+    if (port <= 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr.s_addr = addr_be;
+    if (connect(fd, (struct sockaddr *)&sin, (socklen_t)sizeof(sin)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t quds_net_tcp_send(int64_t fd, QudsString data) {
+    if (fd < 0) return -1;
+    int64_t len = quds_str_len(data);
+    if (len <= 0) return 0;
+    ssize_t n = send((int)fd, quds_str_data(&data), (size_t)len, 0);
+    return (int64_t)n;
+}
+
+QudsString quds_net_tcp_recv(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0) return quds_str_lit("", 0);
+    if (max_bytes > 1048576) max_bytes = 1048576;
+    char *buf = (char *)quds_rt_alloc((size_t)max_bytes);
+    ssize_t n = recv((int)fd, buf, (size_t)max_bytes, 0);
+    QudsString res = n > 0 ? quds_str_from_utf8(buf, (int64_t)n) : quds_str_lit("", 0);
+    quds_rt_free(buf, (size_t)max_bytes);
+    return res;
+}
+
+int64_t quds_net_udp_bind(QudsString host, int64_t port) {
+    if (port < 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr.s_addr = addr_be;
+    if (bind(fd, (struct sockaddr *)&sin, (socklen_t)sizeof(sin)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t quds_net_udp_send_to(int64_t fd, QudsString host, int64_t port, QudsString data) {
+    if (fd < 0 || port <= 0 || port > 65535) return -1;
+    uint32_t addr_be = 0;
+    if (!quds_parse_ipv4_be(quds_str_cstr(&host), &addr_be)) return -1;
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = quds_htons_u16((uint16_t)port);
+    sin.sin_addr.s_addr = addr_be;
+    int64_t len = quds_str_len(data);
+    ssize_t n = sendto((int)fd, quds_str_data(&data), (size_t)len, 0,
+                       (struct sockaddr *)&sin, (socklen_t)sizeof(sin));
+    return (int64_t)n;
+}
+
+QudsString quds_net_udp_recv(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || max_bytes <= 0) return quds_str_lit("", 0);
+    if (max_bytes > 65536) max_bytes = 65536;
+    char *buf = (char *)quds_rt_alloc((size_t)max_bytes);
+    ssize_t n = recvfrom((int)fd, buf, (size_t)max_bytes, 0, NULL, NULL);
+    QudsString res = n > 0 ? quds_str_from_utf8(buf, (int64_t)n) : quds_str_lit("", 0);
+    quds_rt_free(buf, (size_t)max_bytes);
+    return res;
+}
+
+void quds_net_close(int64_t fd) {
+    if (fd >= 0) close((int)fd);
+}
+
+#endif /* _WIN32 */
 #endif /* !QUDS_FREESTANDING */

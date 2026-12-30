@@ -2,7 +2,7 @@
 
 ## 1. Philosophy: Progressive Disclosure
 
-Native Quds achieves **C-level performance without a stop-the-world garbage collector** and **without mandatory Rust-style lifetime annotations**:
+Quds achieves **native C-level performance without a stop-the-world garbage collector** and **without mandatory lifetime annotations**:
 
 - **Everyday code (90%):** Developers write clean Quds without ownership syntax. The compiler defaults to stack values, borrowed parameters, automatic move-on-last-use, elided non-atomic RC for shared heap objects, and in-place memory reuse.
 - **Systems & library code (10%):** Opt-in modifiers (`mut`, `take`, `weak`, `Arena`, `@noalloc`) provide compile-time zero-copy, zero-allocation, and cycle-breaking contracts.
@@ -14,7 +14,7 @@ Native Quds achieves **C-level performance without a stop-the-world garbage coll
 | **Tier 0: Stack Values** | Primitives (`int`, `double`, `bool`, sized numerics), fixed records, `value class` | **Zero** | Plain C stack `struct` / scalar |
 | **Tier 1: Uniquely Owned Heap** | Heap allocations (`String`, `List<T>`, `class`) proven single-owner by escape analysis | **Zero RC** (`malloc` + deterministic `free`) | Owned C pointer freed at scope exit |
 | **Tier 2: Shared Heap (Elided RC)** | Heap objects shared across multiple non-nested owners | **Non-atomic `rc++`/`rc--`** (elided across borrows & moves) | `QudsRcHeader` + `quds_retain` / `quds_release` |
-| **Tier 3: Perceus In-Place Reuse** | Last-use transformations (`copyWith`, list/string updates) | **Zero alloc when `rc == 1`** | `if (obj->rc == 1) mutate_in_place else clone_and_release` |
+| **Tier 3: In-Place Reuse** | Last-use transformations (`copyWith`, list/string updates) | **Zero alloc when `rc == 1`** | `if (obj->rc == 1) mutate_in_place else clone_and_release` |
 
 ## 3. Parameter Passing & Move Semantics
 
@@ -27,7 +27,7 @@ Native Quds achieves **C-level performance without a stop-the-world garbage coll
 
 1. **Static Acyclicity Analysis:** The compiler computes whether each type's reachability graph can form a mutable cycle. Primitives, `String`, `value class` without cyclic fields, and `List<int>` are **acyclic** and pay **zero** cycle-checking cost.
 2. **`weak` References:** First-class non-owning back-pointers (`weak parent: Node?`) break cycles deterministically with zero collector cost.
-3. **Localized Cycle Breaker (Nim ORC style):** For potentially-cyclic mutable `class` types only, objects whose `rc` decrements while remaining `> 0` are queued for localized trial-deletion—never scanning the entire heap and never touching acyclic data. Can be disabled via `--cycle-check=off` for real-time/embedded targets (with leak diagnostics available in debug builds).
+3. **Localized Cycle Breaker (ORC):** For potentially-cyclic mutable `class` types only, objects whose `rc` decrements while remaining `> 0` are queued for localized trial-deletion—never scanning the entire heap and never touching acyclic data. Can be disabled via `--cycle-check=off` for real-time/embedded targets (with leak diagnostics available in debug builds).
 
 ## 5. Thread Safety & Concurrency
 

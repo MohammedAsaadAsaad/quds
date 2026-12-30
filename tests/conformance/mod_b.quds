@@ -1,0 +1,9 @@
+# Helper module B defining the exact same symbol names (TAG, helper, compute) as mod_a!
+
+pub const TAG = 200
+
+helper(x: int) -> int:
+  return x * 10
+
+pub compute(x: int) -> int:
+  return helper(x) + TAG

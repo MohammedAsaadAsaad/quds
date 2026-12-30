@@ -1,0 +1,21 @@
+# Quds Tier 3 Standard Library — std/io
+# Hosted OS standard input, standard output, and standard error helpers.
+
+extern "C" header "quds_rt.h":
+  quds_io_eprint(msg: String) -> void
+  quds_io_write_stdout(msg: String) -> void
+  quds_io_read_line() -> String
+
+eprint(msg: String):
+  unsafe:
+    quds_io_eprint(msg)
+
+write_stdout(msg: String):
+  unsafe:
+    quds_io_write_stdout(msg)
+
+read_line() -> String:
+  var line = ""
+  unsafe:
+    line = quds_io_read_line()
+  return line

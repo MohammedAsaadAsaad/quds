@@ -20,7 +20,7 @@ Passing `--freestanding` (or setting `freestanding = true` in `quds.toml` `[buil
 
 | Feature | Syntax | Safety | Purpose |
 | :--- | :--- | :--- | :--- |
-| **C-ABI Export** | `@export` / `@export("kmain")` | Safe | Emits external unmangled C symbol (`void kmain(void)`) for bootloaders, ISRs, C/Rust/Swift/JNI/WASM callers |
+| **C-ABI Export** | `@export` / `@export("kmain")` | Safe | Emits external unmangled C symbol (`void kmain(void)`) for bootloaders, ISRs, and native C-ABI callers |
 | **Packed Struct** | `@packed value class GdtEntry:` | Safe | Emits `__attribute__((packed))` for exact hardware/wire layout |
 | **Aligned Struct** | `@align(4096) value class Page:` | Safe | Emits `__attribute__((aligned(4096)))` for page tables, cache lines, DMA |
 | **Compile-Time Layout** | `size_of<T>()`, `align_of<T>()` | Safe | Returns `usize` compile-time `sizeof` / `_Alignof` |
@@ -60,7 +60,7 @@ quds build
 readelf -h -l -s quds_kernel.elf
 ```
 
-## 4. Embedding Quds in C / C++ / Rust / Mobile (`-c` / `--emit-obj`)
+## 4. Embedding Quds via Standard C-ABI (`-c` / `--emit-obj`)
 
 To compile a Quds module into a standard relocatable object file (`.o`) with exported C-ABI symbols and no `main()`:
 

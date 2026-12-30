@@ -59,6 +59,7 @@ typedef enum QudsTypeKind {
     TY_SEALED,
     TY_FUNC,
     TY_PTR,
+    TY_ARRAY,
     TY_LIST,
     TY_MAP,
     TY_OPTIONAL,
@@ -84,7 +85,8 @@ struct QudsType {
     QudsInterfaceDecl *iface;   /* TY_INTERFACE */
     QudsSealedDecl *sealed;     /* TY_SEALED */
     QudsFuncType *fn_type;      /* TY_FUNC */
-    QudsType *elem;             /* TY_LIST, TY_OPTIONAL, TY_PTR */
+    QudsType *elem;             /* TY_ARRAY, TY_LIST, TY_OPTIONAL, TY_PTR */
+    int64_t array_len;          /* TY_ARRAY fixed length N */
     QudsType *key;              /* TY_MAP */
     QudsType *val;              /* TY_MAP */
     QudsType *ok;               /* TY_RESULT */
@@ -93,6 +95,7 @@ struct QudsType {
 };
 
 struct QudsTypeRef {
+    QudsStrView module_alias; /* optional module namespace qualifier (alias.Type) */
     QudsStrView name;
     QudsTypeRef *type_args;
     size_t type_arg_count;
@@ -101,6 +104,9 @@ struct QudsTypeRef {
     QudsTypeRef *fn_params;
     size_t fn_param_count;
     QudsTypeRef *fn_ret;
+    bool is_array_type;      /* [T; N] fixed-size array */
+    QudsTypeRef *array_elem;
+    QudsExpr *array_len_expr;
     QudsSpan span;
     QudsType resolved;
 };
@@ -174,6 +180,7 @@ typedef enum QudsExprKind {
     EXPR_NULL,
     EXPR_INTERP,
     EXPR_LIST_LIT,
+    EXPR_ARRAY_REPEAT,
     EXPR_MAP_LIT,
     EXPR_IDENT,
     EXPR_UNARY,
@@ -234,6 +241,8 @@ typedef enum QudsBuiltinMethod {
     BM_STR_INDEX_OF,
     BM_STR_REPLACE,
     BM_STR_TRIM,
+    BM_STR_TO_LOWER,
+    BM_STR_TO_UPPER,
     BM_STR_TO_INT,
     BM_CHR,
     BM_CLI_ARGC,
@@ -256,6 +265,8 @@ typedef enum QudsBuiltinMethod {
     BM_TG_SPAWN,
     BM_LIST_ADD,
     BM_LIST_POP,
+    BM_LIST_CLEAR,
+    BM_ARR_AS_PTR,
     BM_MAP_SET,
     BM_MAP_CONTAINS,
     BM_MAP_REMOVE,
@@ -281,6 +292,7 @@ typedef enum QudsBuiltinProp {
     BP_STR_CHAR_LEN,
     BP_STR_GRAPHEME_LEN,
     BP_STR_IS_SSO,
+    BP_ARR_LEN,
     BP_LIST_LEN,
     BP_LIST_IS_EMPTY,
     BP_MAP_LEN,
@@ -314,6 +326,11 @@ struct QudsExpr {
             size_t count;
         } list_lit;
         struct {
+            QudsExpr *value;
+            QudsExpr *count_expr;
+            int64_t resolved_count;
+        } array_repeat;
+        struct {
             QudsMapEntry *entries;
             size_t count;
         } map_lit;
@@ -324,6 +341,7 @@ struct QudsExpr {
             bool is_class_field_of_self;
             bool is_mut_param;
             bool is_top_const;
+            QudsConstDecl *resolved_const;
             bool is_unit_variant;
             QudsSealedDecl *unit_sealed;
             int unit_variant_idx;
@@ -369,6 +387,7 @@ struct QudsExpr {
             int field_index;
             bool is_class_field;
             QudsBuiltinProp builtin_prop;
+            QudsConstDecl *resolved_const;
         } field;
         struct {
             QudsExpr *object;
@@ -584,6 +603,9 @@ struct QudsFuncDecl {
     bool is_async;
     bool is_extern;
     bool is_export;
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
     QudsStrView export_name;
     bool is_signature_only;
     bool is_checked;
@@ -605,6 +627,9 @@ struct QudsValueClassDecl {
     QudsFuncDecl **methods;
     size_t method_count;
     bool is_packed;
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
     uint32_t align_bytes;
     QudsSpan span;
 };
@@ -613,6 +638,9 @@ struct QudsInterfaceDecl {
     QudsStrView name;
     QudsFuncDecl **methods;
     size_t method_count;
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
     QudsSpan span;
 };
 
@@ -628,6 +656,9 @@ struct QudsClassDecl {
     QudsFuncDecl **methods;
     size_t method_count;
     bool is_cyclic; /* computed statically by Sema acyclicity pass */
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
     QudsSpan span;
 };
 
@@ -642,6 +673,9 @@ struct QudsSealedDecl {
     QudsStrView name;
     QudsVariantDecl *variants;
     size_t variant_count;
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
     QudsSpan span;
 };
 
@@ -649,17 +683,36 @@ struct QudsExternBlock {
     QudsStrView header; /* e.g. "<math.h>" or "\"mylib.h\"" */
     QudsFuncDecl **funcs;
     size_t func_count;
+    uint32_t mod_id;
     QudsSpan span;
 };
 
 typedef struct QudsUseDecl {
     QudsStrView path;
+    QudsStrView alias;      /* optional: `use foo/bar as bar` */
+    uint32_t target_mod_id; /* populated by module loader */
     QudsSpan span;
 } QudsUseDecl;
+
+typedef struct QudsModuleInfo {
+    uint32_t mod_id;
+    QudsStrView path;
+    bool has_pub_decls;
+} QudsModuleInfo;
+
+typedef struct QudsModuleImport {
+    uint32_t owner_mod_id;
+    uint32_t target_mod_id;
+    QudsStrView alias; /* empty for bare `use`, non-empty for `use ... as alias` */
+} QudsModuleImport;
 
 typedef struct QudsProgram {
     QudsUseDecl *uses;
     size_t use_count;
+    QudsModuleInfo *modules;
+    size_t module_count;
+    QudsModuleImport *mod_imports;
+    size_t mod_import_count;
     QudsValueClassDecl **vclasses;
     size_t vclass_count;
     QudsInterfaceDecl **interfaces;
@@ -689,6 +742,10 @@ typedef struct QudsProgram {
     size_t mono_func_count;
     size_t mono_func_cap;
 
+    QudsType *mono_arrays;
+    size_t mono_array_count;
+    size_t mono_array_cap;
+
     QudsType *mono_lists;
     size_t mono_list_count;
     size_t mono_list_cap;
@@ -717,6 +774,11 @@ struct QudsConstDecl {
     QudsType resolved_type;
     QudsExpr *init;
     uint32_t sym_id;
+    bool is_static_var; /* true for `static var` mutable module storage */
+    size_t align_bytes; /* optional @align(N) */
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
     QudsSpan span;
 };
 
@@ -728,6 +790,7 @@ QudsType quds_type_weak(QudsClassDecl *cls);
 QudsType quds_type_interface(QudsInterfaceDecl *iface);
 QudsType quds_type_sealed(QudsSealedDecl *sd);
 QudsType quds_type_ptr(QudsArena *arena, QudsType elem);
+QudsType quds_type_array(QudsArena *arena, QudsType elem, int64_t len);
 QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, QudsType ret);
 QudsType quds_type_list(QudsArena *arena, QudsType elem);
 QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);

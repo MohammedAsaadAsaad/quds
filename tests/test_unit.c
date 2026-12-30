@@ -816,6 +816,35 @@ static int test_phase5_systems_and_freestanding_codegen(void) {
     return 1;
 }
 
+static int test_tree_shaking_eliminates_dead_functions(void) {
+    const char *code =
+        "unused_dead_helper(x: int) -> int:\n"
+        "  return x * 999\n"
+        "\n"
+        "live_helper(x: int) -> int:\n"
+        "  return x + 1\n"
+        "\n"
+        "@export(\"kept_abi\")\n"
+        "kept_export(x: int) -> int:\n"
+        "  return live_helper(x)\n"
+        "\n"
+        "main():\n"
+        "  print live_helper(41)\n";
+    QudsDiagList diags;
+    QudsBuf c_out;
+    quds_diag_init(&diags);
+    quds_buf_init(&c_out);
+
+    ASSERT_TRUE(compile_snippet(code, &diags, &c_out));
+    ASSERT_TRUE(strstr(c_out.data, "quds_fn_live_helper") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "kept_abi(") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "unused_dead_helper") == NULL);
+
+    quds_buf_free(&c_out);
+    quds_diag_free(&diags);
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -833,6 +862,7 @@ int main(void) {
     RUN_TEST(test_phase4_sema_async_and_spawn_errors);
     RUN_TEST(test_manifest_toml_parser);
     RUN_TEST(test_phase5_systems_and_freestanding_codegen);
+    RUN_TEST(test_tree_shaking_eliminates_dead_functions);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

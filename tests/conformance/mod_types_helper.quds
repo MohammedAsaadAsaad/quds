@@ -1,0 +1,10 @@
+# Helper module for conformance test 24 (qualified module types & borrowed return)
+
+pub value class Metric:
+  label: String
+  score: int
+
+pub identity_borrowed(s: String) -> String:
+  if s.byteLength < 100:
+    return s
+  return s.slice(0, 100)

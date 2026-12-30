@@ -264,6 +264,19 @@ _Noreturn void quds_panic(const char *file, uint32_t line, QudsString msg);
 void quds_check_step(const char *file, uint32_t line, int64_t step);
 void quds_check_repeat(const char *file, uint32_t line, int64_t count);
 void quds_check_bounds(const char *file, uint32_t line, int64_t idx, int64_t len);
+static inline QUDS_UNUSED int64_t quds_arr_idx(const char *file, uint32_t line, int64_t idx, int64_t len) {
+#ifdef QUDS_FREESTANDING
+    (void)file;
+    (void)line;
+    if (idx < 0 || idx >= len) {
+        __builtin_trap();
+    }
+    return idx;
+#else
+    if (idx < 0 || idx >= len) quds_check_bounds(file, line, idx, len);
+    return idx;
+#endif
+}
 int64_t quds_idiv_i64(const char *file, uint32_t line, int64_t a, int64_t b);
 int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b);
 
@@ -412,6 +425,8 @@ QudsString quds_str_from_byte(int64_t b);
 int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from);
 QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s);
 QudsString quds_str_trim(QudsString s);
+QudsString quds_str_to_lower(QudsString s);
+QudsString quds_str_to_upper(QudsString s);
 bool quds_str_parse_i64(QudsString s, int64_t *out_val);
 
 #ifndef QUDS_FREESTANDING
@@ -419,6 +434,32 @@ QudsString quds_fs_read_file(QudsString path, bool *out_ok);
 bool quds_fs_write_file(QudsString path, QudsString content);
 bool quds_fs_exists(QudsString path);
 bool quds_fs_remove(QudsString path);
+
+/* Hosted OS Essentials: Time, Environment, Console I/O, TCP/UDP Networking */
+int64_t quds_time_monotonic_ms(void);
+int64_t quds_time_monotonic_ns(void);
+int64_t quds_time_unix_sec(void);
+
+bool quds_env_has(QudsString key);
+QudsString quds_env_get(QudsString key);
+QudsString quds_env_cwd(void);
+QudsString quds_env_os(void);
+QudsString quds_env_arch(void);
+
+void quds_io_eprint(QudsString s);
+void quds_io_write_stdout(QudsString s);
+QudsString quds_io_read_line(void);
+
+int64_t quds_net_tcp_listen(QudsString host, int64_t port);
+int64_t quds_net_socket_port(int64_t fd);
+int64_t quds_net_tcp_accept(int64_t listener_fd);
+int64_t quds_net_tcp_connect(QudsString host, int64_t port);
+int64_t quds_net_tcp_send(int64_t fd, QudsString data);
+QudsString quds_net_tcp_recv(int64_t fd, int64_t max_bytes);
+int64_t quds_net_udp_bind(QudsString host, int64_t port);
+int64_t quds_net_udp_send_to(int64_t fd, QudsString host, int64_t port, QudsString data);
+QudsString quds_net_udp_recv(int64_t fd, int64_t max_bytes);
+void quds_net_close(int64_t fd);
 #endif
 
 #endif /* QUDS_RT_H */

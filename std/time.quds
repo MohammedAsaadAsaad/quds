@@ -1,0 +1,30 @@
+# Quds Tier 3 Standard Library — std/time
+# Hosted OS monotonic clocks, wall-clock Unix time, and thread sleep.
+
+extern "C" header "quds_rt.h":
+  quds_time_monotonic_ms() -> int
+  quds_time_monotonic_ns() -> int
+  quds_time_unix_sec() -> int
+  quds_sleep_ms(ms: int) -> void
+
+monotonic_ms() -> int:
+  var t = 0
+  unsafe:
+    t = quds_time_monotonic_ms()
+  return t
+
+monotonic_ns() -> int:
+  var t = 0
+  unsafe:
+    t = quds_time_monotonic_ns()
+  return t
+
+unix_seconds() -> int:
+  var t = 0
+  unsafe:
+    t = quds_time_unix_sec()
+  return t
+
+wait_ms(ms: int):
+  unsafe:
+    quds_sleep_ms(ms)

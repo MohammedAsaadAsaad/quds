@@ -1,8 +1,8 @@
-# Native Quds — Specification Delta from Quds 1.2
+# Quds — Core Language & Native Semantics
 
-Native Quds preserves the core syntax, readability, and static soundness of **Quds 1.2** (indentation blocks, immutable-by-default bindings, `var`, `const`, `shadow`, `value class`, unified calls, `to Type` / `to? Type`, `Optional<T>`, `readonly`, `sealed`, `match`, `Result<T, E>`, `?`, `|>`), while replacing Dart-specific runtime assumptions with native C-speed semantics.
+Quds combines indentation-based clarity and static soundness with zero-overhead native execution compiled to portable C11.
 
-## 1. Preserved Core Syntax & Semantics
+## 1. Core Syntax & Semantics
 
 - **QUDS-001:** Indentation blocks with `:`, `INDENT`/`DEDENT`/`NEWLINE`, no required braces or semicolons.
 - **QUDS-002:** `name = expr` (immutable binding), `var name = expr` (mutable), `const name = expr` (compile-time constant), optional `: Type`.
@@ -15,17 +15,16 @@ Native Quds preserves the core syntax, readability, and static soundness of **Qu
 - **QUDS-090:** Lexical scoping with outer mutable assignment and explicit `shadow` keyword for intentional shadowing.
 - **QUDS-111:** Strict left-to-right, exactly-once evaluation order.
 
-## 2. Native Refinements (Removing Dart Dependencies)
+## 2. Native Execution Model
 
-| Area | Dart-Targeted Quds 1.2 | Native Quds (C11 Backend) |
-|---|---|---|
-| **Value vs. Reference** | Dart heap objects | `value class` = inline stack C `struct`; `class` = heap reference type |
-| **Numerics** | `int` (64-bit), `double` (64-bit) | `int` (`i64`) & `double` (`f64`) defaults + `i8..i64`, `u8..u64`, `f32`, `f64`, `usize`, `isize` |
-| **Strings** | UTF-16 Dart `String` | UTF-8 with Small-String Optimization (SSO), trailing `\0` for zero-copy C FFI, `StringView`, `.bytes`/`.chars`/`.graphemes` |
-| **Memory Management** | Dart tracing GC | Ownership + elided RC + Perceus reuse + `mut`/`take`/`weak`/`Arena` |
-| **Error Handling** | Dart exceptions + `Result<T, E>` | Value-based `Result<T, E>` + `?` + lightweight `try`/`catch` sugar lowered to C return values + `panic` |
-| **Generics** | Reified Dart generics | Zero-cost compile-time monomorphization |
-| **Dynamic Features** | `dynamic`, `noSuchMethod` | Removed from core; explicit tagged `Any` / union types when needed |
-| **Concurrency** | Dart Isolates + Event Loop | Stackless `async`/`await` C state machines + OS threads + ownership thread-safety |
-| **FFI & Packages** | `pub.dev`, `dart:ffi`, Flutter | `extern "C"`, `unsafe:` blocks, `quds bindgen`, native `quds.toml` packages |
-| **Build & Debug** | `.quds` → `.dart` | `.quds` → per-module C11 (`.c`/`.h`) + `#line` DWARF/PDB + native profilers |
+| Area | Quds Native Specification (C11 Backend) |
+|---|---|
+| **Value vs. Reference** | `value class` = inline stack C `struct`; `class` = heap reference type |
+| **Numerics** | `int` (`i64`) & `double` (`f64`) defaults + `i8..i64`, `u8..u64`, `f32`, `f64`, `usize`, `isize` |
+| **Strings** | UTF-8 with 22-byte Small-String Optimization (SSO), trailing `\0` for zero-copy C FFI, `StringView`, `.byteLength`/`.charLength`/`.graphemeLength` |
+| **Memory Management** | Ownership + elided RC + in-place reuse + `mut`/`take`/`weak`/`Arena`/`@noalloc` |
+| **Error Handling** | Value-based `Result<T, E>` + `?` + lightweight `try`/`catch` lowered to value returns + `panic` |
+| **Generics** | Zero-cost compile-time monomorphization |
+| **Concurrency** | Stackless `async`/`await` C11 state machines + OS threads + `Mutex`/`Channel`/`task_group` |
+| **Systems & FFI** | `extern "C"`, `unsafe:` blocks, `quds bindgen`, `Ptr<T>`, `@export`, `@packed`, `@align`, `--freestanding` |
+| **Build & Debug** | `.quds` → portable C11 + tree shaking + `#line` DWARF/PDB + native profilers |

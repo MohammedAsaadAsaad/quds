@@ -1,0 +1,6 @@
+# Negative 18: Accessing a private function from another module must fail with E274
+
+use "../conformance/mod_a" as a
+
+main():
+  print a.secret()

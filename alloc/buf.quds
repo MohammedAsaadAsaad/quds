@@ -1,0 +1,43 @@
+# Quds Tier 2 Alloc Library — alloc/buf
+# Heap-backed string & buffer assembly utilities (requires only an allocator).
+
+value class StringBuf:
+  parts: List<String>
+
+  length() -> int:
+    return parts.length
+
+  build(sep: String) -> String:
+    var out = ""
+    var i = 0
+    while i < parts.length:
+      if i > 0 and sep.byteLength > 0:
+        out = out + sep
+      out = out + parts[i]
+      i += 1
+    return out
+
+new_string_buf() -> StringBuf:
+  var items: List<String> = []
+  return StringBuf(items)
+
+buf_append(mut b: StringBuf, s: String):
+  b.parts.add(s)
+
+join_strings(items: List<String>, sep: String) -> String:
+  var out = ""
+  var i = 0
+  while i < items.length:
+    if i > 0 and sep.byteLength > 0:
+      out = out + sep
+    out = out + items[i]
+    i += 1
+  return out
+
+repeat_string(s: String, count: int) -> String:
+  var out = ""
+  var i = 0
+  while i < count:
+    out = out + s
+    i += 1
+  return out

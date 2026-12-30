@@ -1,0 +1,52 @@
+# Conformance Test 24:
+# - Qualified module types (alias.TypeName and List<alias.TypeName>)
+# - String.toLower() and String.toUpper()
+# - List<T>.clear() with heap-owning value class elements
+# - Safe returning of borrowed heap parameters (no double-free / no leak)
+
+use mod_types_helper as mh
+
+summarize(items: List<mh.Metric>) -> String:
+  if items.length == 0:
+    return "empty"
+  first = items[0]
+  return "{first.label}:{first.score}"
+
+main() -> int:
+  # 1. String.toLower() / String.toUpper()
+  mixed = "Al-Quds Native 2026!"
+  lo = mixed.toLower()
+  up = mixed.toUpper()
+  if lo != "al-quds native 2026!":
+    return 1
+  if up != "AL-QUDS NATIVE 2026!":
+    return 2
+
+  # 2. Borrowed heap String (>22 bytes SSO) returned from helper
+  long_name = "Intel(R) Xeon(R) Processor With Long Brand String"
+  kept = mh.identity_borrowed(long_name)
+  kept2 = mh.identity_borrowed("Dynamic " + long_name)
+  if kept != long_name:
+    return 3
+  if not kept2.startsWith("Dynamic Intel"):
+    return 4
+
+  # 3. Qualified module types + List<mh.Metric>.clear()
+  var metrics: List<mh.Metric> = []
+  metrics.add(mh.Metric("CPU Utilization Total Long Label", 242))
+  metrics.add(mh.Metric("Memory Utilization Total Long Label", 410))
+  if summarize(metrics) != "CPU Utilization Total Long Label:242":
+    return 5
+
+  metrics.clear()
+  if metrics.length != 0:
+    return 6
+  if summarize(metrics) != "empty":
+    return 7
+
+  metrics.add(mh.Metric("Recovered", 99))
+  if metrics.length != 1 or metrics[0].score != 99:
+    return 8
+
+  print "ok_24"
+  return 0

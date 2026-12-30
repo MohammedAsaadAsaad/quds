@@ -1,0 +1,38 @@
+# Quds Tier 1 Core Library — core/mem
+# Low-level alignment and bit helpers. Zero OS, zero heap, freestanding-safe.
+
+@noalloc
+is_power_of_two(n: usize) -> bool:
+  if n == (0 to usize):
+    return false
+  return (n & (n - (1 to usize))) == (0 to usize)
+
+@noalloc
+align_up(addr: usize, align: usize) -> usize:
+  if align <= (1 to usize):
+    return addr
+  mask = align - (1 to usize)
+  return (addr + mask) & (~mask)
+
+@noalloc
+align_down(addr: usize, align: usize) -> usize:
+  if align <= (1 to usize):
+    return addr
+  mask = align - (1 to usize)
+  return addr & (~mask)
+
+@noalloc
+bit_is_set(word: u64, bit: u64) -> bool:
+  return ((word >> bit) & (1 to u64)) != (0 to u64)
+
+@noalloc
+bit_set(word: u64, bit: u64) -> u64:
+  return word | ((1 to u64) << bit)
+
+@noalloc
+bit_clear(word: u64, bit: u64) -> u64:
+  return word & (~((1 to u64) << bit))
+
+@noalloc
+bit_toggle(word: u64, bit: u64) -> u64:
+  return word ^ ((1 to u64) << bit)

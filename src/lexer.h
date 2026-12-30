@@ -84,6 +84,7 @@ typedef enum QudsTokenKind {
     TOK_RBRACKET,
     TOK_COMMA,
     TOK_COLON,
+    TOK_SEMICOLON,
     TOK_DOT,
     TOK_DOT_DOT,
     TOK_DOT_DOT_LT,

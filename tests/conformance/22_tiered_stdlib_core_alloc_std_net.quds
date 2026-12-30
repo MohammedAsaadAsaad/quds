@@ -1,0 +1,93 @@
+# Tiered Standard Library Conformance: core/math, core/mem, alloc/buf, std/time, std/env, std/net
+
+use core/math
+use core/mem
+use alloc/buf
+use std/time
+use std/env
+use std/net
+
+tcp_client_worker(port: int) -> int:
+  var out = 0
+  try:
+    c = tcp_connect("127.0.0.1", port)?
+    defer:
+      c.close()
+    _ = c.send("ping-quds")?
+    reply = c.recv(64)
+    if reply == "pong-quds":
+      out = 1
+  catch e:
+    out = -1
+  return out
+
+tcp_roundtrip() -> String:
+  var res = "err"
+  try:
+    srv = tcp_listen("127.0.0.1", 0)?
+    defer:
+      srv.close()
+    port = srv.local_port()
+
+    client_task = spawn capture(port) () => tcp_client_worker(port)
+
+    peer = srv.accept()?
+    defer:
+      peer.close()
+    msg = peer.recv(64)
+    if msg == "ping-quds":
+      _ = peer.send("pong-quds")?
+    ok = client_task.join()
+    if ok == 1:
+      res = msg
+  catch e:
+    res = e
+  return res
+
+udp_roundtrip() -> String:
+  var res = "err"
+  try:
+    rx = udp_bind("127.0.0.1", 0)?
+    defer:
+      rx.close()
+    tx = udp_bind("127.0.0.1", 0)?
+    defer:
+      tx.close()
+    port = rx.local_port()
+    _ = tx.send_to("127.0.0.1", port, "udp-quds-ok")?
+    res = rx.recv(64)
+  catch e:
+    res = e
+  return res
+
+main():
+  # Tier 1: core/math & core/mem (@noalloc, freestanding-safe)
+  print core_gcd(48, 18)
+  print core_pow_int(2, 10)
+  print core_clamp(99, 0, 50)
+  print is_power_of_two(4096 to usize)
+  print align_up(4097 to usize, 4096 to usize)
+  flags = bit_set(0 to u64, 3 to u64)
+  print bit_is_set(flags, 3 to u64)
+  print bit_is_set(bit_clear(flags, 3 to u64), 3 to u64)
+
+  # Tier 2: alloc/buf
+  parts = ["core", "alloc", "std"]
+  print join_strings(parts, "->")
+  print repeat_string("Q", 3)
+
+  # Tier 3: std/time & std/env
+  t0 = monotonic_ms()
+  wait_ms(5)
+  t1 = monotonic_ms()
+  print t1 >= t0
+  print unix_seconds() > 1700000000
+  host_os = os_name()
+  print host_os.byteLength > 0
+  cur_dir = cwd()
+  print cur_dir.byteLength > 0
+  print get_var_or("QUDS_NONEXISTENT_ENV_XYZ", "fallback-ok")
+
+  # Tier 3: std/net (TCP + UDP loopback)
+  print tcp_roundtrip()
+  print udp_roundtrip()

@@ -597,6 +597,7 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
             case ']': single = TOK_RBRACKET; if (lx.paren_depth > 0) lx.paren_depth--; break;
             case ',': single = TOK_COMMA; break;
             case ':': single = TOK_COLON; break;
+            case ';': single = TOK_SEMICOLON; break;
             case '.': single = TOK_DOT; break;
             case '=': single = TOK_ASSIGN; break;
             case '<': single = TOK_LT; break;
@@ -711,6 +712,7 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_RBRACKET: return "]";
         case TOK_COMMA: return ",";
         case TOK_COLON: return ":";
+        case TOK_SEMICOLON: return ";";
         case TOK_DOT: return ".";
         case TOK_DOT_DOT: return "..";
         case TOK_DOT_DOT_LT: return "..<";

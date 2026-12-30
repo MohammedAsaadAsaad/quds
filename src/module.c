@@ -1,3 +1,4 @@
+#define _XOPEN_SOURCE 700
 #include "module.h"
 
 #include "lexer.h"
@@ -5,6 +6,7 @@
 #include "source.h"
 #include "tools.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,12 +90,16 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
     snprintf(out, cap, "%s/../src/%s%s", dir, raw, ext);
     if (path_exists(out)) return true;
 
-    /* 4. Relative to current working directory (e.g. std/math -> std/math.quds) */
+    /* 4. Relative to current working directory (e.g. core/math, alloc/buf, std/net) */
     snprintf(out, cap, "%s%s", raw, ext);
     if (path_exists(out)) return true;
 
-    /* 5. Under ./std/ if user wrote bare name like `use math` */
+    /* 5. Tiered standard library directories (core/, alloc/, std/) */
     snprintf(out, cap, "std/%s%s", raw, ext);
+    if (path_exists(out)) return true;
+    snprintf(out, cap, "core/%s%s", raw, ext);
+    if (path_exists(out)) return true;
+    snprintf(out, cap, "alloc/%s%s", raw, ext);
     if (path_exists(out)) return true;
 
     /* 6. Under $QUDS_HOME */
@@ -103,6 +109,10 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
         if (path_exists(out)) return true;
         snprintf(out, cap, "%s/std/%s%s", qhome, raw, ext);
         if (path_exists(out)) return true;
+        snprintf(out, cap, "%s/core/%s%s", qhome, raw, ext);
+        if (path_exists(out)) return true;
+        snprintf(out, cap, "%s/alloc/%s%s", qhome, raw, ext);
+        if (path_exists(out)) return true;
     }
 
     return false;
@@ -110,32 +120,175 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
 
 typedef struct LoadedSet {
     char **paths;
+    uint32_t *mod_ids;
     size_t count;
     size_t cap;
 } LoadedSet;
 
-static bool loaded_contains(const LoadedSet *set, const char *path) {
-    for (size_t i = 0; i < set->count; i++) {
-        if (strcmp(set->paths[i], path) == 0) return true;
-    }
-    return false;
+static void canonicalize_path(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    char resolved[4096];
+    const char *src = (path && realpath(path, resolved)) ? resolved : (path ? path : "");
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, src, n);
+    out[n] = '\0';
 }
 
-static void loaded_add(LoadedSet *set, const char *path) {
+static int loaded_find(const LoadedSet *set, const char *path) {
+    char canon[1536];
+    canonicalize_path(path, canon, sizeof(canon));
+    for (size_t i = 0; i < set->count; i++) {
+        if (strcmp(set->paths[i], canon) == 0) return (int)set->mod_ids[i];
+    }
+    return -1;
+}
+
+static uint32_t loaded_add(LoadedSet *set, const char *path) {
+    char canon[1536];
+    canonicalize_path(path, canon, sizeof(canon));
     if (set->count >= set->cap) {
         size_t nc = set->cap ? set->cap * 2 : 16;
         set->paths = (char **)realloc(set->paths, sizeof(char *) * nc);
+        set->mod_ids = (uint32_t *)realloc(set->mod_ids, sizeof(uint32_t) * nc);
         set->cap = nc;
     }
-    size_t n = strlen(path);
+    size_t n = strlen(canon);
     char *copy = (char *)malloc(n + 1);
-    memcpy(copy, path, n + 1);
-    set->paths[set->count++] = copy;
+    memcpy(copy, canon, n + 1);
+    uint32_t id = (uint32_t)set->count;
+    set->paths[set->count] = copy;
+    set->mod_ids[set->count] = id;
+    set->count++;
+    return id;
 }
 
 static void loaded_free(LoadedSet *set) {
     for (size_t i = 0; i < set->count; i++) free(set->paths[i]);
     free(set->paths);
+    free(set->mod_ids);
+}
+
+static bool prog_has_pub_decls(const QudsProgram *p) {
+    for (size_t i = 0; i < p->func_count; i++) if (p->funcs[i]->is_pub) return true;
+    for (size_t i = 0; i < p->vclass_count; i++) if (p->vclasses[i]->is_pub) return true;
+    for (size_t i = 0; i < p->class_count; i++) if (p->classes[i]->is_pub) return true;
+    for (size_t i = 0; i < p->iface_count; i++) if (p->interfaces[i]->is_pub) return true;
+    for (size_t i = 0; i < p->sealed_count; i++) if (p->sealeds[i]->is_pub) return true;
+    for (size_t i = 0; i < p->const_count; i++) if (p->consts[i]->is_pub) return true;
+    return false;
+}
+
+static void add_module_info(QudsProgram *root, uint32_t mod_id, const char *path,
+                            bool has_pub, QudsArena *arena) {
+    size_t total = root->module_count + 1;
+    QudsModuleInfo *arr = QUDS_ARENA_NEW_ARRAY(arena, QudsModuleInfo, total);
+    if (root->module_count > 0) memcpy(arr, root->modules, sizeof(QudsModuleInfo) * root->module_count);
+    arr[root->module_count].mod_id = mod_id;
+    arr[root->module_count].path = quds_sv_from_cstr(quds_arena_strdup(arena, path ? path : "", path ? strlen(path) : 0));
+    arr[root->module_count].has_pub_decls = has_pub;
+    root->modules = arr;
+    root->module_count = total;
+}
+
+static void add_module_import(QudsProgram *root, uint32_t owner_mod_id, uint32_t target_mod_id,
+                              QudsStrView alias, QudsArena *arena) {
+    for (size_t i = 0; i < root->mod_import_count; i++) {
+        if (root->mod_imports[i].owner_mod_id == owner_mod_id &&
+            root->mod_imports[i].target_mod_id == target_mod_id &&
+            quds_sv_eq(root->mod_imports[i].alias, alias)) {
+            return;
+        }
+    }
+    size_t total = root->mod_import_count + 1;
+    QudsModuleImport *arr = QUDS_ARENA_NEW_ARRAY(arena, QudsModuleImport, total);
+    if (root->mod_import_count > 0) memcpy(arr, root->mod_imports, sizeof(QudsModuleImport) * root->mod_import_count);
+    arr[root->mod_import_count].owner_mod_id = owner_mod_id;
+    arr[root->mod_import_count].target_mod_id = target_mod_id;
+    arr[root->mod_import_count].alias = alias;
+    root->mod_imports = arr;
+    root->mod_import_count = total;
+}
+
+static void tag_module_decls(QudsProgram *mprog, uint32_t mod_id, QudsArena *arena) {
+    for (size_t i = 0; i < mprog->vclass_count; i++) {
+        mprog->vclasses[i]->mod_id = mod_id;
+        for (size_t m = 0; m < mprog->vclasses[i]->method_count; m++) {
+            mprog->vclasses[i]->methods[m]->mod_id = mod_id;
+        }
+    }
+    for (size_t i = 0; i < mprog->iface_count; i++) mprog->interfaces[i]->mod_id = mod_id;
+    for (size_t i = 0; i < mprog->class_count; i++) {
+        mprog->classes[i]->mod_id = mod_id;
+        for (size_t m = 0; m < mprog->classes[i]->method_count; m++) {
+            mprog->classes[i]->methods[m]->mod_id = mod_id;
+        }
+    }
+    for (size_t i = 0; i < mprog->sealed_count; i++) mprog->sealeds[i]->mod_id = mod_id;
+    for (size_t i = 0; i < mprog->extern_count; i++) {
+        mprog->externs[i]->mod_id = mod_id;
+        for (size_t f = 0; f < mprog->externs[i]->func_count; f++) {
+            mprog->externs[i]->funcs[f]->mod_id = mod_id;
+        }
+    }
+    for (size_t i = 0; i < mprog->const_count; i++) mprog->consts[i]->mod_id = mod_id;
+    for (size_t i = 0; i < mprog->func_count; i++) {
+        QudsFuncDecl *fn = mprog->funcs[i];
+        fn->mod_id = mod_id;
+        if (mod_id > 0 && fn->type_param_count == 0 && !fn->is_extern && !fn->is_export &&
+            !quds_sv_eq_cstr(fn->name, "main") && fn->mangled_name.len == 0) {
+            char mbuf[256];
+            int mn = snprintf(mbuf, sizeof(mbuf), "m%u__%.*s", mod_id, (int)fn->name.len, fn->name.data);
+            if (mn > 0) {
+                fn->mangled_name = quds_sv_from_cstr(quds_arena_strdup(arena, mbuf, (size_t)mn));
+            }
+        }
+    }
+}
+
+/* Load transitive [dependencies] from a package's own quds.toml (if present). */
+static size_t collect_pkg_deps(const char *mod_file_path,
+                               const QudsDepSpec *parent_deps, size_t parent_dep_count,
+                               QudsDepSpec *out_deps, size_t max_deps, QudsArena *arena) {
+    size_t count = 0;
+    char mod_dir[512];
+    get_dirname(mod_file_path, mod_dir, sizeof(mod_dir));
+
+    const char *candidates[2];
+    char c0[600], c1[600];
+    snprintf(c0, sizeof(c0), "%s/quds.toml", mod_dir);
+    snprintf(c1, sizeof(c1), "%s/../quds.toml", mod_dir);
+    candidates[0] = c0;
+    candidates[1] = c1;
+
+    for (int ci = 0; ci < 2; ci++) {
+        QudsManifest dm;
+        if (!quds_manifest_load(candidates[ci], &dm)) continue;
+        char pkg_root[600];
+        get_dirname(candidates[ci], pkg_root, sizeof(pkg_root));
+        for (size_t i = 0; i < dm.dep_count && count < max_deps; i++) {
+            const char *dname = dm.deps[i].name;
+            const char *dpath = dm.deps[i].path;
+            char joined[1024];
+            if (dpath[0] == '/') snprintf(joined, sizeof(joined), "%s", dpath);
+            else snprintf(joined, sizeof(joined), "%s/%s", pkg_root, dpath);
+            out_deps[count].name = quds_arena_strdup(arena, dname, strlen(dname));
+            out_deps[count].path = quds_arena_strdup(arena, joined, strlen(joined));
+            count++;
+        }
+        break;
+    }
+
+    for (size_t i = 0; i < parent_dep_count && count < max_deps; i++) {
+        bool dup = false;
+        for (size_t j = 0; j < count; j++) {
+            if (strcmp(out_deps[j].name, parent_deps[i].name) == 0) { dup = true; break; }
+        }
+        if (!dup) {
+            out_deps[count++] = parent_deps[i];
+        }
+    }
+    return count;
 }
 
 static void merge_program(QudsProgram *dst, const QudsProgram *src, QudsArena *arena) {
@@ -208,7 +361,8 @@ static void merge_program(QudsProgram *dst, const QudsProgram *src, QudsArena *a
     }
 }
 
-static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t use_count,
+static bool load_recursive(QudsProgram *root, uint32_t owner_mod_id,
+                           QudsUseDecl *uses, size_t use_count,
                            const char *importer_path,
                            const QudsDepSpec *deps, size_t dep_count,
                            LoadedSet *loaded, QudsArena *arena, QudsDiagList *diags) {
@@ -221,8 +375,15 @@ static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t us
             ok = false;
             continue;
         }
-        if (loaded_contains(loaded, resolved)) continue;
-        loaded_add(loaded, resolved);
+        int existing_id = loaded_find(loaded, resolved);
+        if (existing_id >= 0) {
+            uses[i].target_mod_id = (uint32_t)existing_id;
+            add_module_import(root, owner_mod_id, (uint32_t)existing_id, uses[i].alias, arena);
+            continue;
+        }
+        uint32_t this_mod_id = loaded_add(loaded, resolved);
+        uses[i].target_mod_id = this_mod_id;
+        add_module_import(root, owner_mod_id, this_mod_id, uses[i].alias, arena);
 
         QudsSource msrc;
         if (!quds_source_from_file(&msrc, resolved)) {
@@ -251,7 +412,13 @@ static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t us
             quds_diag_errorf(diags, uses[i].span, "E271", "errors while loading module '%s'", resolved);
             ok = false;
         } else {
-            if (!load_recursive(root, mprog.uses, mprog.use_count, resolved, deps, dep_count, loaded, arena, diags)) {
+            tag_module_decls(&mprog, this_mod_id, arena);
+            add_module_info(root, this_mod_id, resolved, prog_has_pub_decls(&mprog), arena);
+
+            QudsDepSpec sub_deps[64];
+            size_t sub_dep_count = collect_pkg_deps(resolved, deps, dep_count, sub_deps, 64, arena);
+            if (!load_recursive(root, this_mod_id, mprog.uses, mprog.use_count, resolved,
+                                sub_deps, sub_dep_count, loaded, arena, diags)) {
                 ok = false;
             }
             merge_program(root, &mprog, arena);
@@ -266,11 +433,13 @@ static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t us
 bool quds_load_modules_ex(QudsProgram *prog, const char *entry_path,
                           const QudsDepSpec *deps, size_t dep_count,
                           QudsArena *arena, QudsDiagList *diags) {
-    if (!prog || prog->use_count == 0) return true;
+    if (!prog) return true;
+    add_module_info(prog, 0, entry_path ? entry_path : "<entry>", prog_has_pub_decls(prog), arena);
+    if (prog->use_count == 0) return true;
     LoadedSet loaded;
     memset(&loaded, 0, sizeof(loaded));
-    if (entry_path) loaded_add(&loaded, entry_path);
-    bool ok = load_recursive(prog, prog->uses, prog->use_count, entry_path ? entry_path : ".",
+    loaded_add(&loaded, entry_path ? entry_path : "<entry>");
+    bool ok = load_recursive(prog, 0, prog->uses, prog->use_count, entry_path ? entry_path : ".",
                              deps, dep_count, &loaded, arena, diags);
     loaded_free(&loaded);
     return ok;

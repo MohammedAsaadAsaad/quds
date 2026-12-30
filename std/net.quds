@@ -1,0 +1,107 @@
+# Quds Tier 3 Standard Library — std/net
+# Cross-platform TCP and UDP networking (POSIX sockets + WinSock2).
+
+extern "C" header "quds_rt.h":
+  quds_net_tcp_listen(host: String, port: int) -> int
+  quds_net_socket_port(fd: int) -> int
+  quds_net_tcp_accept(listener_fd: int) -> int
+  quds_net_tcp_connect(host: String, port: int) -> int
+  quds_net_tcp_send(fd: int, data: String) -> int
+  quds_net_tcp_recv(fd: int, max_bytes: int) -> String
+  quds_net_udp_bind(host: String, port: int) -> int
+  quds_net_udp_send_to(fd: int, host: String, port: int, data: String) -> int
+  quds_net_udp_recv(fd: int, max_bytes: int) -> String
+  quds_net_close(fd: int) -> void
+
+value class TcpStream:
+  fd: int
+
+  send(data: String) -> Result<int, String>:
+    var n = -1
+    unsafe:
+      n = quds_net_tcp_send(fd, data)
+    if n < 0:
+      return Error("tcp send failed")
+    return Ok(n)
+
+  recv(max_bytes: int) -> String:
+    var out = ""
+    unsafe:
+      out = quds_net_tcp_recv(fd, max_bytes)
+    return out
+
+  close():
+    unsafe:
+      quds_net_close(fd)
+
+value class TcpListener:
+  fd: int
+
+  local_port() -> int:
+    var p = -1
+    unsafe:
+      p = quds_net_socket_port(fd)
+    return p
+
+  accept() -> Result<TcpStream, String>:
+    var cfd = -1
+    unsafe:
+      cfd = quds_net_tcp_accept(fd)
+    if cfd < 0:
+      return Error("tcp accept failed")
+    return Ok(TcpStream(cfd))
+
+  close():
+    unsafe:
+      quds_net_close(fd)
+
+value class UdpSocket:
+  fd: int
+
+  local_port() -> int:
+    var p = -1
+    unsafe:
+      p = quds_net_socket_port(fd)
+    return p
+
+  send_to(host: String, port: int, data: String) -> Result<int, String>:
+    var n = -1
+    unsafe:
+      n = quds_net_udp_send_to(fd, host, port, data)
+    if n < 0:
+      return Error("udp send_to failed")
+    return Ok(n)
+
+  recv(max_bytes: int) -> String:
+    var out = ""
+    unsafe:
+      out = quds_net_udp_recv(fd, max_bytes)
+    return out
+
+  close():
+    unsafe:
+      quds_net_close(fd)
+
+tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
+  var fd = -1
+  unsafe:
+    fd = quds_net_tcp_listen(host, port)
+  if fd < 0:
+    return Error("failed to listen on {host}:{port}")
+  return Ok(TcpListener(fd))
+
+tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
+  var fd = -1
+  unsafe:
+    fd = quds_net_tcp_connect(host, port)
+  if fd < 0:
+    return Error("failed to connect to {host}:{port}")
+  return Ok(TcpStream(fd))
+
+udp_bind(host: String, port: int) -> Result<UdpSocket, String>:
+  var fd = -1
+  unsafe:
+    fd = quds_net_udp_bind(host, port)
+  if fd < 0:
+    return Error("failed to bind UDP socket on {host}:{port}")
+  return Ok(UdpSocket(fd))

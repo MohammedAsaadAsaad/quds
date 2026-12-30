@@ -25,7 +25,7 @@
        │
        ▼
   [6. Toolchain Driver]   Invokes clang / gcc / msvc / Android NDK / Xcode /
-                          zig cc with incremental .o caching + libquds_rt
+                          cross-compilers with incremental .o caching + tree shaking + libquds_rt
        │
        ▼
   Native executable / static lib (.a) / shared lib (.so/.dylib/.dll/.xcframework)

@@ -1,19 +1,20 @@
-# Quds (Native)
+# Quds
 
-**Quds** is a general-purpose, indentation-based, statically typed native programming language compiled to portable **C11** for C-level runtime performance across **Linux, macOS, Windows, Android, iOS, and WebAssembly** — with zero dependency on Dart or a stop-the-world garbage collector.
+**Quds** is a general-purpose, indentation-based, statically typed native programming language compiled to portable **C11** for native machine-code performance across **Linux, macOS, Windows, Android, iOS, WebAssembly, and bare-metal targets** — with zero stop-the-world garbage collector and zero external runtime dependencies.
 
 ## Design Pillars
 
 1. **Quds Syntax & Ergonomics:** Colon + indentation blocks, immutable bindings by default (`name = ...`, `var`, `const`), `value class`, unified calls, explicit `return` in multiline functions, `to Type` conversions, `shadow` lexical scoping, and clean diagnostics in original `.quds` coordinates.
-2. **C-Level Performance:** `value class` compiles to flat stack C `struct`s, generics are monomorphized, `Result<T, E>` lowers to value returns, and generated C11 compiles through `clang` / `gcc` / `msvc` / Android NDK / Xcode / `zig cc` with `-O2`/`-O3`.
-3. **Progressive-Disclosure Memory Management:** Stack allocation + compile-time ownership & borrowing + automatic move on last use + elided non-atomic RC + Perceus in-place reuse, with opt-in `mut`, `take`, `weak`, `Arena`, and `@noalloc`.
-4. **Production Tooling from Day 1:** Emits `#line` directives for native DWARF/PDB debugging (`gdb`/`lldb`/VS Code), works directly with `perf`, Instruments, Tracy, ASan, UBSan, and TSan.
+2. **Native Performance & Small Binaries:** `value class` compiles to flat stack C `struct`s, generics are monomorphized, `Result<T, E>` lowers to value returns, dead-code tree shaking eliminates unused functions and runtime sections, and generated C11 compiles through `clang` / `gcc` / `msvc` / Android NDK / Xcode with `-O2`/`-O3`.
+3. **Progressive-Disclosure Memory Management:** Stack allocation + compile-time ownership & borrowing + automatic move on last use + elided non-atomic RC + in-place reuse, with opt-in `mut`, `take`, `weak`, `Arena`, and `@noalloc`.
+4. **Production Tooling & Tiered Standard Library:** Emits `#line` directives for native DWARF/PDB debugging (`gdb`/`lldb`/VS Code), provides a minimal three-tier standard library (`core` / `alloc` / `std`), and works directly with `perf`, Instruments, ASan, UBSan, and TSan.
 
 ## Documentation
 
 - [Architecture & Compiler Pipeline](docs/ARCHITECTURE.md)
 - [Memory Management Specification](docs/MEMORY_MODEL.md)
-- [Native Specification Delta (from Quds 1.2)](docs/NATIVE_SPEC_DELTA.md)
+- [Core Language & Native Semantics](docs/NATIVE_SPEC_DELTA.md)
+- [Tiered Standard Library (`core` / `alloc` / `std`)](docs/STANDARD_LIBRARY.md)
 - [Project Layout & `quds.toml` Manifest](docs/PROJECT_LAYOUT.md)
 - [Freestanding, Bare-Metal & Universal Systems Guide](docs/FREESTANDING_AND_SYSTEMS.md)
 - [Implementation Roadmap](docs/ROADMAP.md)
