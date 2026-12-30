@@ -277,8 +277,41 @@ static inline QUDS_UNUSED int64_t quds_arr_idx(const char *file, uint32_t line, 
     return idx;
 #endif
 }
-int64_t quds_idiv_i64(const char *file, uint32_t line, int64_t a, int64_t b);
-int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b);
+static inline QUDS_UNUSED int64_t quds_idiv_i64(const char *file, uint32_t line, int64_t a, int64_t b) {
+    if (b == 0) {
+#ifdef QUDS_FREESTANDING
+        (void)file;
+        (void)line;
+        __builtin_trap();
+#else
+        quds_panic(file, line, quds_str_lit("integer division by zero", 24));
+#endif
+    }
+    if (a == INT64_MIN && b == -1) {
+#ifdef QUDS_FREESTANDING
+        __builtin_trap();
+#else
+        quds_panic(file, line, quds_str_lit("integer division overflow", 25));
+#endif
+    }
+    return a / b;
+}
+
+static inline QUDS_UNUSED int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b) {
+    if (b == 0) {
+#ifdef QUDS_FREESTANDING
+        (void)file;
+        (void)line;
+        __builtin_trap();
+#else
+        quds_panic(file, line, quds_str_lit("integer modulo by zero", 22));
+#endif
+    }
+    if (a == INT64_MIN && b == -1) {
+        return 0;
+    }
+    return a % b;
+}
 
 /* =========================================================================
  * Phase 3: Heap Class RC + Weak References + Localized ORC Cycle Breaker

@@ -732,25 +732,7 @@ void quds_check_bounds(const char *file, uint32_t line, int64_t idx, int64_t len
     }
 }
 
-int64_t quds_idiv_i64(const char *file, uint32_t line, int64_t a, int64_t b) {
-    if (b == 0) {
-        quds_panic(file, line, quds_str_lit("integer division by zero", 24));
-    }
-    if (a == INT64_MIN && b == -1) {
-        quds_panic(file, line, quds_str_lit("integer division overflow", 25));
-    }
-    return a / b;
-}
-
-int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b) {
-    if (b == 0) {
-        quds_panic(file, line, quds_str_lit("integer modulo by zero", 22));
-    }
-    if (a == INT64_MIN && b == -1) {
-        return 0;
-    }
-    return a % b;
-}
+/* quds_idiv_i64 and quds_mod_i64 are static inline in quds_rt.h */
 
 /* =========================================================================
  * Phase 3: Heap Class RC + Weak References + Localized ORC Cycle Breaker

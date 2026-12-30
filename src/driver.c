@@ -196,7 +196,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
             snprintf(c_path, sizeof(c_path), "/tmp/quds_run_%ld.gen.c", (long)pid);
         }
 
-        const char *opt_flags = opts->release ? "-O3 -DNDEBUG" :
+        const char *opt_flags = opts->release ? "-O3 -fno-math-errno -DNDEBUG" :
                                 opts->debug ? "-g -O0" : "-O2";
         const char *san_flags = (opts->sanitize && !opts->freestanding) ?
                                 "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
