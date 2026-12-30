@@ -212,14 +212,21 @@ fmt_out=$($QUDS_ASAN fmt build/messy.quds)
 expected_fmt="$(printf 'add(a: int, b: int) -> int:\n  return a + b\n\nmain():\n  print add(1, 2)')"
 assert_eq "quds fmt normalizes indentation, blank lines, and comma spacing" "$fmt_out" "$expected_fmt"
 
-# 3. quds init & quds.toml manifest build/run/test
-rm -rf build/demo_proj
+# 3. quds init (--lib & app), .gitignore, quds.toml [build] & [dependencies]
+rm -rf build/demo_proj build/demo_lib build/demo_app
 $QUDS_ASAN init build/demo_proj >/dev/null
 QUDS_ABS="$(pwd)/build/quds"
 QUDS_HOME_ABS="$(pwd)"
 proj_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --cc gcc)
 assert_eq "quds init + quds.toml auto-run" "$proj_out" "Hello from Quds project!"
-proj_test_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" test tests/basic_test.quds --cc gcc)
+if [ -f build/demo_proj/.gitignore ] && [ -d build/demo_proj/native ]; then
+    echo "  [PASS] quds init creates .gitignore and native/ directory"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] quds init missing .gitignore or native/"
+    FAIL=$((FAIL + 1))
+fi
+proj_test_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" test --cc gcc)
 if printf '%s' "$proj_test_out" | grep -q "Quds Test Summary: 1 passed, 0 failed"; then
     echo "  [PASS] quds init scaffolded project passes quds test"
     PASS=$((PASS + 1))
@@ -228,6 +235,73 @@ else
     printf '%s\n' "$proj_test_out"
     FAIL=$((FAIL + 1))
 fi
+
+# 3b. Library project (--lib) + App project with [dependencies] + native/ C FFI
+$QUDS_ASAN init build/demo_lib --lib >/dev/null
+cat > build/demo_lib/src/math_extra.quds << 'EOF'
+triple(n: int) -> int:
+  return n * 3
+EOF
+lib_test_out=$(cd build/demo_lib && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" test --cc gcc)
+if printf '%s' "$lib_test_out" | grep -q "Quds Test Summary: 1 passed, 0 failed"; then
+    echo "  [PASS] quds init --lib scaffolded library passes quds test (tests/ -> src/lib.quds)"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] quds init --lib library quds test failed"
+    printf '%s\n' "$lib_test_out"
+    FAIL=$((FAIL + 1))
+fi
+
+$QUDS_ASAN init build/demo_app >/dev/null
+cat > build/demo_app/native/helper.h << 'EOF'
+#ifndef DEMO_HELPER_H
+#define DEMO_HELPER_H
+#include <stdint.h>
+int64_t demo_native_mul(int64_t a, int64_t b);
+#endif
+EOF
+cat > build/demo_app/native/helper.c << 'EOF'
+#include "helper.h"
+int64_t demo_native_mul(int64_t a, int64_t b) {
+    return a * b;
+}
+EOF
+cat > build/demo_app/quds.toml << 'EOF'
+[package]
+name = "demo_app"
+version = "0.1.0"
+entry = "src/main.quds"
+
+[build]
+opt = "debug"
+include_dirs = ["native"]
+c_sources = ["native/helper.c"]
+links = ["m"]
+
+[dependencies]
+demo_lib = { path = "../demo_lib" }
+EOF
+cat > build/demo_app/src/main.quds << 'EOF'
+use demo_lib
+use demo_lib/math_extra
+
+extern "C" header "helper.h":
+  demo_native_mul(a: int, b: int) -> int
+
+main():
+  print greet("Native")
+  var prod = 0
+  unsafe:
+    prod = demo_native_mul(6, 7)
+  print prod
+  print triple(5)
+EOF
+app_run_out=$(cd build/demo_app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --sanitize --leak-check --cc gcc)
+assert_eq "quds.toml [dependencies] + native C FFI (cached + ASan + leak-check)" \
+          "$app_run_out" "$(printf 'Hello, Native!\n42\n15')"
+app_build_out=$(cd build/demo_app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" build --no-cache --cc gcc && ./demo_app)
+assert_eq "quds.toml build --no-cache with native C FFI + [dependencies]" \
+          "$app_build_out" "$(printf 'Hello, Native!\n42\n15')"
 
 # 4. quds lsp JSON-RPC 2.0 verification (initialize + didOpen real E223 diagnostic + hover + shutdown)
 lsp_out=$(python3 - << 'PY'

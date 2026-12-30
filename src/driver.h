@@ -1,6 +1,8 @@
 #ifndef QUDS_DRIVER_H
 #define QUDS_DRIVER_H
 
+#include "module.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -26,6 +28,12 @@ typedef struct QudsDriverOptions {
     const char *bindgen_include;
     const char *link_libs[16];
     size_t link_lib_count;
+    const char *include_dirs[16];
+    size_t include_dir_count;
+    const char *c_sources[16];
+    size_t c_source_count;
+    QudsDepSpec deps[32];
+    size_t dep_count;
     bool release;
     bool debug;
     bool sanitize;
@@ -37,6 +45,7 @@ typedef struct QudsDriverOptions {
     bool cycle_check_off;
     bool no_cache;
     bool fmt_write;
+    bool init_lib;
 } QudsDriverOptions;
 
 int quds_driver_run(const QudsDriverOptions *opts);

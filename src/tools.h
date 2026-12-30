@@ -6,13 +6,40 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+typedef struct QudsManifestDep {
+    char name[128];
+    char path[512];
+} QudsManifestDep;
+
+typedef struct QudsManifest {
+    char name[256];
+    char version[64];
+    char entry[512];
+    char lib[512];
+    char cc[128];
+    char opt[32]; /* "debug" | "release" | "" */
+    bool has_cycle_check;
+    bool cycle_check;
+    char links[16][128];
+    size_t link_count;
+    char include_dirs[16][256];
+    size_t include_dir_count;
+    char c_sources[16][256];
+    size_t c_source_count;
+    QudsManifestDep deps[32];
+    size_t dep_count;
+} QudsManifest;
+
 /* Format a .quds file deterministically (stdout or in-place with write_in_place). */
 int quds_fmt_run(const char *path, bool write_in_place);
 
-/* Initialize a new Quds project with quds.toml and src/main.quds. */
-int quds_init_run(const char *dir_or_name);
+/* Initialize a new Quds project (app or library when is_lib=true) with quds.toml, .gitignore, src/, tests/. */
+int quds_init_run(const char *dir_or_name, bool is_lib);
 
-/* Read `entry` and `name` from quds.toml if present. */
+/* Parse full quds.toml manifest ([package], [build], [dependencies]). */
+bool quds_manifest_load(const char *toml_path, QudsManifest *out);
+
+/* Convenience helper to read `entry` and `name` from quds.toml if present. */
 bool quds_toml_read(const char *toml_path, char *entry_out, size_t entry_cap,
                     char *name_out, size_t name_cap);
 

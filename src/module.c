@@ -3,6 +3,7 @@
 #include "lexer.h"
 #include "parser.h"
 #include "source.h"
+#include "tools.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +36,9 @@ static bool has_quds_ext(const char *p) {
     return n >= 5 && strcmp(p + n - 5, ".quds") == 0;
 }
 
-static bool resolve_module_path(const char *importer_path, QudsStrView mod_path, char *out, size_t cap) {
+static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
+                                const QudsDepSpec *deps, size_t dep_count,
+                                char *out, size_t cap) {
     char raw[512];
     size_t rlen = mod_path.len < sizeof(raw) - 1 ? mod_path.len : sizeof(raw) - 1;
     memcpy(raw, mod_path.data, rlen);
@@ -45,19 +48,55 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
     char dir[512];
     get_dirname(importer_path, dir, sizeof(dir));
 
-    /* 1. Relative to importer's directory */
+    /* 1. Named local dependencies declared in quds.toml [dependencies] */
+    for (size_t i = 0; i < dep_count; i++) {
+        if (!deps[i].name || !deps[i].path) continue;
+        size_t dlen = strlen(deps[i].name);
+        if (strcmp(raw, deps[i].name) == 0) {
+            char dep_toml[1024];
+            snprintf(dep_toml, sizeof(dep_toml), "%s/quds.toml", deps[i].path);
+            QudsManifest dm;
+            if (quds_manifest_load(dep_toml, &dm)) {
+                const char *target = dm.lib[0] ? dm.lib : dm.entry;
+                if (target[0]) {
+                    snprintf(out, cap, "%s/%s", deps[i].path, target);
+                    if (path_exists(out)) return true;
+                }
+            }
+            snprintf(out, cap, "%s/src/lib.quds", deps[i].path);
+            if (path_exists(out)) return true;
+            snprintf(out, cap, "%s/src/%s.quds", deps[i].path, deps[i].name);
+            if (path_exists(out)) return true;
+            snprintf(out, cap, "%s/%s.quds", deps[i].path, deps[i].name);
+            if (path_exists(out)) return true;
+        } else if (strncmp(raw, deps[i].name, dlen) == 0 && raw[dlen] == '/') {
+            const char *sub = raw + dlen + 1;
+            snprintf(out, cap, "%s/src/%s%s", deps[i].path, sub, ext);
+            if (path_exists(out)) return true;
+            snprintf(out, cap, "%s/%s%s", deps[i].path, sub, ext);
+            if (path_exists(out)) return true;
+        }
+    }
+
+    /* 2. Relative to importer's directory */
     snprintf(out, cap, "%s/%s%s", dir, raw, ext);
     if (path_exists(out)) return true;
 
-    /* 2. Relative to current working directory (e.g. std/math -> std/math.quds) */
+    /* 3. Relative to sibling src/ directory (e.g., tests/ importing src/lib.quds) */
+    snprintf(out, cap, "src/%s%s", raw, ext);
+    if (path_exists(out)) return true;
+    snprintf(out, cap, "%s/../src/%s%s", dir, raw, ext);
+    if (path_exists(out)) return true;
+
+    /* 4. Relative to current working directory (e.g. std/math -> std/math.quds) */
     snprintf(out, cap, "%s%s", raw, ext);
     if (path_exists(out)) return true;
 
-    /* 3. Under ./std/ if user wrote bare name like `use math` */
+    /* 5. Under ./std/ if user wrote bare name like `use math` */
     snprintf(out, cap, "std/%s%s", raw, ext);
     if (path_exists(out)) return true;
 
-    /* 4. Under $QUDS_HOME */
+    /* 6. Under $QUDS_HOME */
     const char *qhome = getenv("QUDS_HOME");
     if (qhome) {
         snprintf(out, cap, "%s/%s%s", qhome, raw, ext);
@@ -170,12 +209,13 @@ static void merge_program(QudsProgram *dst, const QudsProgram *src, QudsArena *a
 }
 
 static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t use_count,
-                           const char *importer_path, LoadedSet *loaded,
-                           QudsArena *arena, QudsDiagList *diags) {
+                           const char *importer_path,
+                           const QudsDepSpec *deps, size_t dep_count,
+                           LoadedSet *loaded, QudsArena *arena, QudsDiagList *diags) {
     bool ok = true;
     for (size_t i = 0; i < use_count; i++) {
         char resolved[1536];
-        if (!resolve_module_path(importer_path, uses[i].path, resolved, sizeof(resolved))) {
+        if (!resolve_module_path(importer_path, uses[i].path, deps, dep_count, resolved, sizeof(resolved))) {
             quds_diag_errorf(diags, uses[i].span, "E270", "cannot find imported module '%.*s'",
                              (int)uses[i].path.len, uses[i].path.data);
             ok = false;
@@ -211,7 +251,7 @@ static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t us
             quds_diag_errorf(diags, uses[i].span, "E271", "errors while loading module '%s'", resolved);
             ok = false;
         } else {
-            if (!load_recursive(root, mprog.uses, mprog.use_count, resolved, loaded, arena, diags)) {
+            if (!load_recursive(root, mprog.uses, mprog.use_count, resolved, deps, dep_count, loaded, arena, diags)) {
                 ok = false;
             }
             merge_program(root, &mprog, arena);
@@ -223,12 +263,19 @@ static bool load_recursive(QudsProgram *root, const QudsUseDecl *uses, size_t us
     return ok;
 }
 
-bool quds_load_modules(QudsProgram *prog, const char *entry_path, QudsArena *arena, QudsDiagList *diags) {
+bool quds_load_modules_ex(QudsProgram *prog, const char *entry_path,
+                          const QudsDepSpec *deps, size_t dep_count,
+                          QudsArena *arena, QudsDiagList *diags) {
     if (!prog || prog->use_count == 0) return true;
     LoadedSet loaded;
     memset(&loaded, 0, sizeof(loaded));
     if (entry_path) loaded_add(&loaded, entry_path);
-    bool ok = load_recursive(prog, prog->uses, prog->use_count, entry_path ? entry_path : ".", &loaded, arena, diags);
+    bool ok = load_recursive(prog, prog->uses, prog->use_count, entry_path ? entry_path : ".",
+                             deps, dep_count, &loaded, arena, diags);
     loaded_free(&loaded);
     return ok;
+}
+
+bool quds_load_modules(QudsProgram *prog, const char *entry_path, QudsArena *arena, QudsDiagList *diags) {
+    return quds_load_modules_ex(prog, entry_path, NULL, 0, arena, diags);
 }

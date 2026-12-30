@@ -14,6 +14,7 @@
 - [Architecture & Compiler Pipeline](docs/ARCHITECTURE.md)
 - [Memory Management Specification](docs/MEMORY_MODEL.md)
 - [Native Specification Delta (from Quds 1.2)](docs/NATIVE_SPEC_DELTA.md)
+- [Project Layout & `quds.toml` Manifest](docs/PROJECT_LAYOUT.md)
 - [Implementation Roadmap](docs/ROADMAP.md)
 
 ## Quick Start
@@ -27,6 +28,7 @@ make test
 ./build/quds test tests/stdlib_test.quds
 ./build/quds fmt examples/hello.quds
 ./build/quds init my_app
+./build/quds init my_lib --lib
 ./build/quds lsp
 ```
 
@@ -36,6 +38,6 @@ make test
 - **Phase 1 (Pure C11 Vertical Slice — `qudsc` v0.1):** Complete.
 - **Phase 2 (Ownership Engine, SSO UTF-8 Strings, Monomorphized Generics, `List`/`Map`, `Optional`, `Result`/`?`/`try`/`catch`, `defer`, `Arena`, `@noalloc`, `--memory-report`):** Complete.
 - **Phase 3 (Classes + RC/ORC + `weak`, `interface`, `extends`, `sealed`/`match`, closures + `capture`, `extern "C"` + `unsafe:` + `quds bindgen`, incremental `.quds_cache`, `--profile`, GDB/LLDB pretty-printers):** Complete.
-- **Phase 4 (Stackless `async`/`await` C11 state machines, OS threads/`task_group`/`Mutex`/`Channel`, `use` modules & stdlib `std/{math,fs,json,testing}`, `quds test`/`fmt`/`init`/`quds.toml`/`lsp`, and Stage-1→Stage-2 self-hosting bootstrap in `selfhost/quds_mini.quds`):** Complete and verified (**14/14 unit + ASan/UBSan**, **76/76 E2E** with zero leaks, **CMake/CTest 1/1**).
+- **Phase 4 (Stackless `async`/`await` C11 state machines, OS threads/`task_group`/`Mutex`/`Channel`, `use` modules & stdlib `std/{math,fs,json,testing}`, `quds test`/`fmt`/`init [--lib]`/full `quds.toml` `[package]`+`[build]`+`[dependencies]`/`lsp`, and Stage-1→Stage-2 self-hosting bootstrap in `selfhost/quds_mini.quds`):** Complete and verified (**15/15 unit + ASan/UBSan**, **80/80 E2E** with zero leaks, **CMake/CTest 1/1**).
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the full milestone breakdown and verification gates.

@@ -7,6 +7,7 @@
 #include "quds_rt.h"
 #include "sema.h"
 #include "source.h"
+#include "tools.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -672,6 +673,64 @@ static int test_phase4_sema_async_and_spawn_errors(void) {
     return 1;
 }
 
+static int test_manifest_toml_parser(void) {
+    const char *path = "/tmp/quds_test_manifest.toml";
+    const char *toml =
+        "# Sample Quds project manifest\n"
+        "[package]\n"
+        "name = \"demo_app\"\n"
+        "version = \"0.2.5\"\n"
+        "entry = \"src/main.quds\"\n"
+        "\n"
+        "[build]\n"
+        "cc = \"clang\"\n"
+        "opt = \"release\" # inline comment\n"
+        "cycle_check = false\n"
+        "links = [\"m\", \"sqlite3\"]\n"
+        "include_dirs = [\"native\", \"vendor/inc\"]\n"
+        "c_sources = [\"native/helper.c\", \"native/extra.c\"]\n"
+        "\n"
+        "[dependencies]\n"
+        "mylib = { path = \"../mylib\" }\n"
+        "utils = \"../utils\"\n";
+
+    FILE *fp = fopen(path, "wb");
+    ASSERT_TRUE(fp != NULL);
+    fwrite(toml, 1, strlen(toml), fp);
+    fclose(fp);
+
+    QudsManifest m;
+    ASSERT_TRUE(quds_manifest_load(path, &m));
+    remove(path);
+
+    ASSERT_TRUE(strcmp(m.name, "demo_app") == 0);
+    ASSERT_TRUE(strcmp(m.version, "0.2.5") == 0);
+    ASSERT_TRUE(strcmp(m.entry, "src/main.quds") == 0);
+    ASSERT_TRUE(strcmp(m.cc, "clang") == 0);
+    ASSERT_TRUE(strcmp(m.opt, "release") == 0);
+    ASSERT_TRUE(m.has_cycle_check);
+    ASSERT_TRUE(!m.cycle_check);
+
+    ASSERT_EQ_INT(m.link_count, 2);
+    ASSERT_TRUE(strcmp(m.links[0], "m") == 0);
+    ASSERT_TRUE(strcmp(m.links[1], "sqlite3") == 0);
+
+    ASSERT_EQ_INT(m.include_dir_count, 2);
+    ASSERT_TRUE(strcmp(m.include_dirs[0], "native") == 0);
+    ASSERT_TRUE(strcmp(m.include_dirs[1], "vendor/inc") == 0);
+
+    ASSERT_EQ_INT(m.c_source_count, 2);
+    ASSERT_TRUE(strcmp(m.c_sources[0], "native/helper.c") == 0);
+    ASSERT_TRUE(strcmp(m.c_sources[1], "native/extra.c") == 0);
+
+    ASSERT_EQ_INT(m.dep_count, 2);
+    ASSERT_TRUE(strcmp(m.deps[0].name, "mylib") == 0);
+    ASSERT_TRUE(strcmp(m.deps[0].path, "../mylib") == 0);
+    ASSERT_TRUE(strcmp(m.deps[1].name, "utils") == 0);
+    ASSERT_TRUE(strcmp(m.deps[1].path, "../utils") == 0);
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -687,6 +746,7 @@ int main(void) {
     RUN_TEST(test_phase3_sema_acyclicity_match_unsafe_and_interfaces);
     RUN_TEST(test_phase4_runtime_concurrency_and_async);
     RUN_TEST(test_phase4_sema_async_and_spawn_errors);
+    RUN_TEST(test_manifest_toml_parser);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

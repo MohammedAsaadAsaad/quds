@@ -102,7 +102,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         return quds_lsp_run();
     }
     if (opts->command == CMD_INIT) {
-        return quds_init_run(opts->input_path);
+        return quds_init_run(opts->input_path, opts->init_lib);
     }
     if (opts->command == CMD_TEST) {
         return quds_test_run(opts->input_path, opts);
@@ -126,7 +126,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     QudsProgram prog;
     memset(&prog, 0, sizeof(prog));
     if (ok) ok = quds_parse(&tokens, &arena, &diags, &prog);
-    if (ok) ok = quds_load_modules(&prog, opts->input_path, &arena, &diags);
+    if (ok) ok = quds_load_modules_ex(&prog, opts->input_path, opts->deps, opts->dep_count, &arena, &diags);
     if (ok) ok = quds_sema_check(&prog, &arena, &diags);
 
     if (diags.count > 0) quds_diag_print(&diags, &src, stderr);
@@ -200,6 +200,12 @@ int quds_driver_run(const QudsDriverOptions *opts) {
             quds_buf_appendf(&target_flag, "-target '%s'", opts->target_triple);
         }
 
+        QudsBuf inc_flags;
+        quds_buf_init(&inc_flags);
+        for (size_t i = 0; i < opts->include_dir_count; i++) {
+            quds_buf_appendf(&inc_flags, " -I'%s'", opts->include_dirs[i]);
+        }
+
         QudsBuf link_flags;
         quds_buf_init(&link_flags);
         quds_buf_append(&link_flags, " -pthread");
@@ -223,6 +229,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
             base_h = fnv1a_str(base_h, opt_flags);
             base_h = fnv1a_str(base_h, san_flags);
             if (opts->target_triple) base_h = fnv1a_str(base_h, opts->target_triple);
+            if (inc_flags.data) base_h = fnv1a_str(base_h, inc_flags.data);
             fnv1a_file(&base_h, rt_h_path);
 
             uint64_t rt_h = base_h;
@@ -254,44 +261,84 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                     QudsBuf cmd;
                     quds_buf_init(&cmd);
                     quds_buf_appendf(&cmd,
-                                     "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s' -c '%s' -o '%s'",
+                                     "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s'%s -c '%s' -o '%s'",
                                      cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                     rt_dir, c_path, mod_obj);
+                                     rt_dir, inc_flags.data ? inc_flags.data : "", c_path, mod_obj);
                     exit_code = run_shell_exit_code(cmd.data);
                     quds_buf_free(&cmd);
                 }
                 if (!opts->keep_c) remove(c_path);
             }
 
+            QudsBuf extra_objs;
+            quds_buf_init(&extra_objs);
+            for (size_t i = 0; i < opts->c_source_count && exit_code == 0; i++) {
+                uint64_t ch = base_h;
+                ch = fnv1a_str(ch, opts->c_sources[i]);
+                if (!fnv1a_file(&ch, opts->c_sources[i])) {
+                    fprintf(stderr, "quds: failed to read C source '%s'\n", opts->c_sources[i]);
+                    exit_code = 1;
+                    break;
+                }
+                char c_obj[128];
+                snprintf(c_obj, sizeof(c_obj), ".quds_cache/csrc_%016llx.o", (unsigned long long)ch);
+                if (!file_exists(c_obj)) {
+                    QudsBuf cmd;
+                    quds_buf_init(&cmd);
+                    quds_buf_appendf(&cmd,
+                                     "%s -std=c11 -pthread -Wall -Wextra %s %s %s -I'%s'%s -c '%s' -o '%s'",
+                                     cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
+                                     rt_dir, inc_flags.data ? inc_flags.data : "",
+                                     opts->c_sources[i], c_obj);
+                    exit_code = run_shell_exit_code(cmd.data);
+                    quds_buf_free(&cmd);
+                }
+                quds_buf_appendf(&extra_objs, " '%s'", c_obj);
+            }
+
             if (exit_code == 0) {
                 QudsBuf cmd;
                 quds_buf_init(&cmd);
                 quds_buf_appendf(&cmd,
-                                 "%s %s %s %s '%s' '%s' -o '%s'%s",
+                                 "%s %s %s %s '%s' '%s'%s -o '%s'%s",
                                  cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                 mod_obj, rt_obj, bin_path,
+                                 mod_obj, rt_obj,
+                                 extra_objs.data ? extra_objs.data : "",
+                                 bin_path,
                                  link_flags.data ? link_flags.data : "");
                 exit_code = run_shell_exit_code(cmd.data);
                 quds_buf_free(&cmd);
             }
+            quds_buf_free(&extra_objs);
         } else {
             if (!write_text_file(c_path, c_out.data, c_out.len)) {
                 fprintf(stderr, "quds: failed to write generated C file '%s'\n", c_path);
                 exit_code = 1;
             } else {
+                QudsBuf extra_srcs;
+                quds_buf_init(&extra_srcs);
+                for (size_t i = 0; i < opts->c_source_count; i++) {
+                    quds_buf_appendf(&extra_srcs, " '%s'", opts->c_sources[i]);
+                }
+                const char *werr = opts->c_source_count == 0 ? " -Werror" : "";
                 QudsBuf cmd;
                 quds_buf_init(&cmd);
                 quds_buf_appendf(&cmd,
-                                 "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s' '%s' '%s/quds_rt.c' -o '%s'%s",
-                                 cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
-                                 rt_dir, c_path, rt_dir, bin_path,
+                                 "%s -std=c11 -pthread -Wall -Wextra%s %s %s %s -I'%s'%s '%s' '%s/quds_rt.c'%s -o '%s'%s",
+                                 cc, werr, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
+                                 rt_dir, inc_flags.data ? inc_flags.data : "",
+                                 c_path, rt_dir,
+                                 extra_srcs.data ? extra_srcs.data : "",
+                                 bin_path,
                                  link_flags.data ? link_flags.data : "");
                 exit_code = run_shell_exit_code(cmd.data);
                 quds_buf_free(&cmd);
+                quds_buf_free(&extra_srcs);
                 if (!opts->keep_c) remove(c_path);
             }
         }
 
+        quds_buf_free(&inc_flags);
         quds_buf_free(&target_flag);
         quds_buf_free(&link_flags);
 

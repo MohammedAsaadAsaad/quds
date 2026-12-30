@@ -64,7 +64,6 @@ int quds_fmt_run(const char *path, bool write_in_place) {
 
         for (int k = 0; k < stack_top * 2; k++) quds_buf_push_char(&out, ' ');
 
-        /* Normalize spacing outside strings/comments: trim extra internal spaces after ',' and ':' */
         bool in_str = false;
         for (size_t j = i; j < len; j++) {
             char c = lv.data[j];
@@ -108,44 +107,165 @@ int quds_fmt_run(const char *path, bool write_in_place) {
 }
 
 /* =========================================================================
- * quds.toml Manifest Reader & `quds init`
+ * quds.toml Manifest Parser ([package], [build], [dependencies])
  * ========================================================================= */
-static void parse_toml_kv(const char *line, size_t len, const char *key, char *out, size_t cap) {
-    size_t klen = strlen(key);
-    size_t i = 0;
-    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i + klen > len || memcmp(line + i, key, klen) != 0) return;
-    i += klen;
-    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i >= len || line[i] != '=') return;
+static size_t skip_ws(const char *s, size_t len, size_t i) {
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    return i;
+}
+
+static bool parse_quoted_str(const char *s, size_t len, size_t *pos, char *out, size_t cap) {
+    size_t i = skip_ws(s, len, *pos);
+    if (i >= len || s[i] != '"') return false;
     i++;
-    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i < len && line[i] == '"') {
-        i++;
-        size_t start = i;
-        while (i < len && line[i] != '"') i++;
-        size_t vlen = i - start;
-        if (vlen >= cap) vlen = cap - 1;
-        memcpy(out, line + start, vlen);
-        out[vlen] = '\0';
+    size_t start = i;
+    while (i < len && s[i] != '"') i++;
+    if (i >= len) return false;
+    size_t vlen = i - start;
+    if (vlen >= cap) vlen = cap - 1;
+    memcpy(out, s + start, vlen);
+    out[vlen] = '\0';
+    *pos = i + 1;
+    return true;
+}
+
+static void parse_string_array(const char *s, size_t len, size_t pos,
+                               char *arr_base, size_t stride, size_t max_items, size_t *count) {
+    size_t i = skip_ws(s, len, pos);
+    if (i >= len || s[i] != '[') return;
+    i++;
+    while (i < len) {
+        i = skip_ws(s, len, i);
+        if (i >= len || s[i] == ']') break;
+        char item[256];
+        if (parse_quoted_str(s, len, &i, item, sizeof(item))) {
+            if (*count < max_items) {
+                char *dst = arr_base + (*count) * stride;
+                size_t n = strlen(item);
+                if (n >= stride) n = stride - 1;
+                memcpy(dst, item, n);
+                dst[n] = '\0';
+                (*count)++;
+            }
+        } else {
+            break;
+        }
+        i = skip_ws(s, len, i);
+        if (i < len && s[i] == ',') i++;
     }
+}
+
+bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
+    memset(out, 0, sizeof(*out));
+    out->cycle_check = true;
+
+    QudsSource src;
+    if (!quds_source_from_file(&src, toml_path)) return false;
+
+    enum { SEC_NONE = 0, SEC_PACKAGE, SEC_BUILD, SEC_DEPS } sec = SEC_NONE;
+
+    for (uint32_t ln = 1; ln <= src.line_count; ln++) {
+        QudsStrView lv = quds_source_line(&src, ln);
+        /* Strip trailing comments outside quotes */
+        size_t len = lv.len;
+        bool in_q = false;
+        for (size_t k = 0; k < lv.len; k++) {
+            if (lv.data[k] == '"') in_q = !in_q;
+            else if (!in_q && lv.data[k] == '#') { len = k; break; }
+        }
+        size_t i = skip_ws(lv.data, len, 0);
+        if (i >= len) continue;
+
+        /* Section header: [package], [build], [dependencies] */
+        if (lv.data[i] == '[') {
+            i++;
+            size_t sstart = i;
+            while (i < len && lv.data[i] != ']') i++;
+            QudsStrView sname = quds_sv_from_parts(lv.data + sstart, i - sstart);
+            if (quds_sv_eq_cstr(sname, "package")) sec = SEC_PACKAGE;
+            else if (quds_sv_eq_cstr(sname, "build")) sec = SEC_BUILD;
+            else if (quds_sv_eq_cstr(sname, "dependencies")) sec = SEC_DEPS;
+            else sec = SEC_NONE;
+            continue;
+        }
+
+        /* Key = Value */
+        size_t kstart = i;
+        while (i < len && (isalnum((unsigned char)lv.data[i]) || lv.data[i] == '_' || lv.data[i] == '-')) i++;
+        size_t klen = i - kstart;
+        if (klen == 0) continue;
+        QudsStrView key = quds_sv_from_parts(lv.data + kstart, klen);
+
+        i = skip_ws(lv.data, len, i);
+        if (i >= len || lv.data[i] != '=') continue;
+        i = skip_ws(lv.data, len, i + 1);
+
+        if (sec == SEC_PACKAGE || sec == SEC_NONE) {
+            if (quds_sv_eq_cstr(key, "name")) parse_quoted_str(lv.data, len, &i, out->name, sizeof(out->name));
+            else if (quds_sv_eq_cstr(key, "version")) parse_quoted_str(lv.data, len, &i, out->version, sizeof(out->version));
+            else if (quds_sv_eq_cstr(key, "entry")) parse_quoted_str(lv.data, len, &i, out->entry, sizeof(out->entry));
+            else if (quds_sv_eq_cstr(key, "lib")) parse_quoted_str(lv.data, len, &i, out->lib, sizeof(out->lib));
+        } else if (sec == SEC_BUILD) {
+            if (quds_sv_eq_cstr(key, "cc")) parse_quoted_str(lv.data, len, &i, out->cc, sizeof(out->cc));
+            else if (quds_sv_eq_cstr(key, "opt")) parse_quoted_str(lv.data, len, &i, out->opt, sizeof(out->opt));
+            else if (quds_sv_eq_cstr(key, "cycle_check")) {
+                if (i + 5 <= len && memcmp(lv.data + i, "false", 5) == 0) {
+                    out->has_cycle_check = true;
+                    out->cycle_check = false;
+                } else if (i + 4 <= len && memcmp(lv.data + i, "true", 4) == 0) {
+                    out->has_cycle_check = true;
+                    out->cycle_check = true;
+                }
+            } else if (quds_sv_eq_cstr(key, "links")) {
+                parse_string_array(lv.data, len, i, &out->links[0][0], sizeof(out->links[0]), 16, &out->link_count);
+            } else if (quds_sv_eq_cstr(key, "include_dirs")) {
+                parse_string_array(lv.data, len, i, &out->include_dirs[0][0], sizeof(out->include_dirs[0]), 16, &out->include_dir_count);
+            } else if (quds_sv_eq_cstr(key, "c_sources")) {
+                parse_string_array(lv.data, len, i, &out->c_sources[0][0], sizeof(out->c_sources[0]), 16, &out->c_source_count);
+            }
+        } else if (sec == SEC_DEPS && out->dep_count < 32) {
+            char dep_path[512] = {0};
+            if (i < len && lv.data[i] == '"') {
+                parse_quoted_str(lv.data, len, &i, dep_path, sizeof(dep_path));
+            } else if (i < len && lv.data[i] == '{') {
+                /* Inline table: { path = "../foo" } */
+                const char *pp = strstr(lv.data + i, "path");
+                if (pp && (size_t)(pp - lv.data) < len) {
+                    size_t pi = (size_t)(pp - lv.data) + 4;
+                    pi = skip_ws(lv.data, len, pi);
+                    if (pi < len && lv.data[pi] == '=') {
+                        pi++;
+                        parse_quoted_str(lv.data, len, &pi, dep_path, sizeof(dep_path));
+                    }
+                }
+            }
+            if (dep_path[0]) {
+                QudsManifestDep *d = &out->deps[out->dep_count++];
+                size_t dn = key.len < sizeof(d->name) - 1 ? key.len : sizeof(d->name) - 1;
+                memcpy(d->name, key.data, dn);
+                d->name[dn] = '\0';
+                snprintf(d->path, sizeof(d->path), "%s", dep_path);
+            }
+        }
+    }
+
+    quds_source_free(&src);
+    return true;
 }
 
 bool quds_toml_read(const char *toml_path, char *entry_out, size_t entry_cap,
                     char *name_out, size_t name_cap) {
-    QudsSource src;
-    if (!quds_source_from_file(&src, toml_path)) return false;
-    if (entry_out && entry_cap > 0) entry_out[0] = '\0';
-    if (name_out && name_cap > 0) name_out[0] = '\0';
-    for (uint32_t ln = 1; ln <= src.line_count; ln++) {
-        QudsStrView lv = quds_source_line(&src, ln);
-        if (entry_out) parse_toml_kv(lv.data, lv.len, "entry", entry_out, entry_cap);
-        if (name_out) parse_toml_kv(lv.data, lv.len, "name", name_out, name_cap);
-    }
-    quds_source_free(&src);
-    return entry_out && entry_out[0] != '\0';
+    QudsManifest m;
+    if (!quds_manifest_load(toml_path, &m)) return false;
+    const char *src_entry = m.entry[0] ? m.entry : m.lib;
+    if (entry_out && entry_cap > 0) snprintf(entry_out, entry_cap, "%s", src_entry);
+    if (name_out && name_cap > 0) snprintf(name_out, name_cap, "%s", m.name);
+    return src_entry[0] != '\0';
 }
 
+/* =========================================================================
+ * `quds init` — Standard Project & Library Scaffolding
+ * ========================================================================= */
 static bool write_str_file(const char *path, const char *content) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return false;
@@ -154,7 +274,7 @@ static bool write_str_file(const char *path, const char *content) {
     return true;
 }
 
-int quds_init_run(const char *dir_or_name) {
+int quds_init_run(const char *dir_or_name, bool is_lib) {
     const char *dir = (dir_or_name && dir_or_name[0]) ? dir_or_name : ".";
     const char *proj_name = "quds_app";
     if (strcmp(dir, ".") != 0) {
@@ -162,36 +282,75 @@ int quds_init_run(const char *dir_or_name) {
         const char *slash = strrchr(dir, '/');
         proj_name = slash ? slash + 1 : dir;
     }
-    char src_dir[512], tests_dir[512], toml_path[512], main_path[512], test_path[512];
+    char src_dir[512], tests_dir[512], native_dir[512];
+    char toml_path[512], gitignore_path[512], code_path[512], test_path[512];
     snprintf(src_dir, sizeof(src_dir), "%s/src", dir);
     snprintf(tests_dir, sizeof(tests_dir), "%s/tests", dir);
+    snprintf(native_dir, sizeof(native_dir), "%s/native", dir);
     snprintf(toml_path, sizeof(toml_path), "%s/quds.toml", dir);
-    snprintf(main_path, sizeof(main_path), "%s/src/main.quds", dir);
+    snprintf(gitignore_path, sizeof(gitignore_path), "%s/.gitignore", dir);
+    snprintf(code_path, sizeof(code_path), "%s/src/%s", dir, is_lib ? "lib.quds" : "main.quds");
     snprintf(test_path, sizeof(test_path), "%s/tests/basic_test.quds", dir);
 
     mkdir(src_dir, 0755);
     mkdir(tests_dir, 0755);
+    mkdir(native_dir, 0755);
 
-    char toml_buf[512];
+    char toml_buf[1024];
     snprintf(toml_buf, sizeof(toml_buf),
              "[package]\n"
              "name = \"%s\"\n"
              "version = \"0.1.0\"\n"
-             "entry = \"src/main.quds\"\n",
-             proj_name);
+             "%s = \"src/%s\"\n"
+             "\n"
+             "[build]\n"
+             "# cc = \"clang\"\n"
+             "# opt = \"release\"\n"
+             "# cycle_check = true\n"
+             "# links = [\"m\"]\n"
+             "# include_dirs = [\"native\"]\n"
+             "# c_sources = [\"native/glue.c\"]\n"
+             "\n"
+             "[dependencies]\n"
+             "# mylib = { path = \"../mylib\" }\n",
+             proj_name,
+             is_lib ? "lib" : "entry",
+             is_lib ? "lib.quds" : "main.quds");
+
     if (!write_str_file(toml_path, toml_buf)) {
         fprintf(stderr, "quds init: failed to write '%s'\n", toml_path);
         return 1;
     }
-    write_str_file(main_path,
-                   "main():\n"
-                   "  print \"Hello from Quds project!\"\n");
-    write_str_file(test_path,
-                   "use std/testing\n\n"
-                   "@test\n"
-                   "test_addition():\n"
-                   "  assert_eq_int(2 + 2, 4, \"2+2\")\n");
-    printf("Initialized Quds project '%s' in %s\n", proj_name, dir);
+
+    write_str_file(gitignore_path,
+                   "build/\n"
+                   ".quds_cache/\n"
+                   "*.o\n"
+                   "*.out\n"
+                   "*.gen.c\n");
+
+    if (is_lib) {
+        write_str_file(code_path,
+                       "greet(name: String) -> String:\n"
+                       "  return \"Hello, {name}!\"\n");
+        write_str_file(test_path,
+                       "use std/testing\n"
+                       "use lib\n\n"
+                       "@test\n"
+                       "test_greet():\n"
+                       "  assert_eq_str(greet(\"Quds\"), \"Hello, Quds!\", \"greet\")\n");
+    } else {
+        write_str_file(code_path,
+                       "main():\n"
+                       "  print \"Hello from Quds project!\"\n");
+        write_str_file(test_path,
+                       "use std/testing\n\n"
+                       "@test\n"
+                       "test_addition():\n"
+                       "  assert_eq_int(2 + 2, 4, \"2+2\")\n");
+    }
+
+    printf("Initialized Quds %s '%s' in %s\n", is_lib ? "library" : "project", proj_name, dir);
     return 0;
 }
 
@@ -233,7 +392,6 @@ static int run_single_test_file(const char *file_path, const QudsDriverOptions *
 
     QudsBuf runner;
     quds_buf_init(&runner);
-    /* Append original test file contents (excluding any main) plus synthesized main calling test_*() */
     size_t test_count = 0;
     quds_buf_append_n(&runner, src.text, src.length);
     quds_buf_append(&runner, "\n\nmain():\n");
@@ -248,7 +406,6 @@ static int run_single_test_file(const char *file_path, const QudsDriverOptions *
 
     int rc = 0;
     if (test_count == 0) {
-        /* If no test_*() functions, run directly if file has main() */
         bool has_main = false;
         for (size_t i = 0; i < prog.func_count; i++) {
             if (quds_sv_eq_cstr(prog.funcs[i]->name, "main")) has_main = true;
