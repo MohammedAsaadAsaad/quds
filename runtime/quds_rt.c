@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "quds_rt.h"
 
 static QudsMemStats g_mem_stats = {0, 0, 0, 0, 0, 0};
@@ -484,4 +485,301 @@ int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b) {
         return 0;
     }
     return a % b;
+}
+
+/* =========================================================================
+ * Phase 3: Heap Class RC + Weak References + Localized ORC Cycle Breaker
+ * ========================================================================= */
+static bool g_orc_enabled = true;
+static uint64_t g_orc_cycles_freed = 0;
+static QudsRcHeader **g_orc_roots = NULL;
+static size_t g_orc_root_count = 0;
+static size_t g_orc_root_cap = 0;
+static bool g_orc_collecting = false;
+
+void quds_orc_set_enabled(bool enabled) {
+    g_orc_enabled = enabled;
+}
+
+uint64_t quds_orc_cycles_freed(void) {
+    return g_orc_cycles_freed;
+}
+
+static void orc_push_root(QudsRcHeader *hdr) {
+    if (!g_orc_enabled || !hdr || !hdr->type_info || !hdr->type_info->is_cyclic || hdr->buffered) {
+        return;
+    }
+    hdr->buffered = 1;
+    hdr->color = QUDS_COLOR_PURPLE;
+    if (g_orc_root_count >= g_orc_root_cap) {
+        size_t nc = g_orc_root_cap ? g_orc_root_cap * 2 : 64;
+        g_orc_roots = (QudsRcHeader **)realloc(g_orc_roots, sizeof(QudsRcHeader *) * nc);
+        g_orc_root_cap = nc;
+    }
+    g_orc_roots[g_orc_root_count++] = hdr;
+}
+
+static void rc_free_memory_if_unreferenced(QudsRcHeader *hdr) {
+    if (hdr->rc == 0 && hdr->weak_rc == 0 && !hdr->buffered) {
+        quds_rt_free(hdr, hdr->type_info->size);
+    }
+}
+
+void *quds_rc_alloc(const QudsTypeInfo *info) {
+    QudsRcHeader *hdr = (QudsRcHeader *)quds_rt_alloc(info->size);
+    memset(hdr, 0, info->size);
+    hdr->rc = 1;
+    hdr->weak_rc = 0;
+    hdr->color = QUDS_COLOR_BLACK;
+    hdr->buffered = 0;
+    hdr->destroyed = 0;
+    hdr->type_info = info;
+    return (void *)hdr;
+}
+
+void quds_rc_retain(QudsRcHeader *hdr) {
+    if (!hdr) return;
+    hdr->rc++;
+    hdr->color = QUDS_COLOR_BLACK;
+}
+
+void quds_rc_release(QudsRcHeader *hdr) {
+    if (!hdr || hdr->destroyed) return;
+    if (hdr->rc == 0) return;
+    hdr->rc--;
+    if (hdr->rc == 0) {
+        hdr->destroyed = 1;
+        if (hdr->type_info && hdr->type_info->destroy_fields) {
+            hdr->type_info->destroy_fields(hdr);
+        }
+        rc_free_memory_if_unreferenced(hdr);
+    } else if (g_orc_enabled && !g_orc_collecting && hdr->type_info && hdr->type_info->is_cyclic) {
+        orc_push_root(hdr);
+    }
+}
+
+QudsWeakRef quds_weak_create(QudsRcHeader *hdr) {
+    QudsWeakRef w = { hdr };
+    if (hdr) hdr->weak_rc++;
+    return w;
+}
+
+QudsWeakRef quds_weak_retain(QudsWeakRef w) {
+    if (w.hdr) w.hdr->weak_rc++;
+    return w;
+}
+
+void quds_weak_release(QudsWeakRef w) {
+    if (!w.hdr) return;
+    if (w.hdr->weak_rc > 0) w.hdr->weak_rc--;
+    rc_free_memory_if_unreferenced(w.hdr);
+}
+
+void *quds_weak_upgrade(QudsWeakRef w) {
+    if (!w.hdr || w.hdr->destroyed || w.hdr->rc == 0) {
+        return NULL;
+    }
+    quds_rc_retain(w.hdr);
+    return (void *)w.hdr;
+}
+
+/* Bacon-Rajan / Nim-ORC Localized Cycle Collection */
+static void orc_mark_gray(QudsRcHeader *s);
+static void orc_scan(QudsRcHeader *s);
+static void orc_scan_black(QudsRcHeader *s);
+static void orc_collect_white(QudsRcHeader *s, QudsRcHeader ***whites, size_t *wcount, size_t *wcap);
+
+static void visit_mark_gray(QudsRcHeader *child, void *ctx) {
+    (void)ctx;
+    if (!child || child->destroyed) return;
+    if (child->rc > 0) child->rc--;
+    orc_mark_gray(child);
+}
+
+static void orc_mark_gray(QudsRcHeader *s) {
+    if (!s || s->destroyed || s->color == QUDS_COLOR_GRAY) return;
+    s->color = QUDS_COLOR_GRAY;
+    if (s->type_info && s->type_info->trace_children) {
+        s->type_info->trace_children(s, visit_mark_gray, NULL);
+    }
+}
+
+static void visit_scan_black(QudsRcHeader *child, void *ctx) {
+    (void)ctx;
+    if (!child || child->destroyed) return;
+    child->rc++;
+    if (child->color != QUDS_COLOR_BLACK) {
+        orc_scan_black(child);
+    }
+}
+
+static void orc_scan_black(QudsRcHeader *s) {
+    if (!s || s->destroyed) return;
+    s->color = QUDS_COLOR_BLACK;
+    if (s->type_info && s->type_info->trace_children) {
+        s->type_info->trace_children(s, visit_scan_black, NULL);
+    }
+}
+
+static void visit_scan(QudsRcHeader *child, void *ctx) {
+    (void)ctx;
+    orc_scan(child);
+}
+
+static void orc_scan(QudsRcHeader *s) {
+    if (!s || s->destroyed || s->color != QUDS_COLOR_GRAY) return;
+    if (s->rc > 0) {
+        orc_scan_black(s);
+    } else {
+        s->color = QUDS_COLOR_WHITE;
+        if (s->type_info && s->type_info->trace_children) {
+            s->type_info->trace_children(s, visit_scan, NULL);
+        }
+    }
+}
+
+typedef struct WhiteList {
+    QudsRcHeader ***items;
+    size_t *count;
+    size_t *cap;
+} WhiteList;
+
+static void visit_collect_white(QudsRcHeader *child, void *ctx) {
+    WhiteList *wl = (WhiteList *)ctx;
+    orc_collect_white(child, wl->items, wl->count, wl->cap);
+}
+
+static void orc_collect_white(QudsRcHeader *s, QudsRcHeader ***whites, size_t *wcount, size_t *wcap) {
+    if (!s || s->destroyed || s->color != QUDS_COLOR_WHITE) return;
+    s->color = QUDS_COLOR_BLACK;
+    s->buffered = 0;
+    s->destroyed = 1;
+    if (*wcount >= *wcap) {
+        size_t nc = *wcap ? (*wcap) * 2 : 32;
+        *whites = (QudsRcHeader **)realloc(*whites, sizeof(QudsRcHeader *) * nc);
+        *wcap = nc;
+    }
+    (*whites)[(*wcount)++] = s;
+    if (s->type_info && s->type_info->trace_children) {
+        WhiteList wl = { whites, wcount, wcap };
+        s->type_info->trace_children(s, visit_collect_white, &wl);
+    }
+}
+
+void quds_orc_collect(void) {
+    if (!g_orc_enabled || g_orc_root_count == 0 || g_orc_collecting) return;
+    g_orc_collecting = true;
+
+    size_t count = g_orc_root_count;
+    QudsRcHeader **roots = g_orc_roots;
+    g_orc_roots = NULL;
+    g_orc_root_count = 0;
+    g_orc_root_cap = 0;
+
+    /* Phase A: Mark Roots */
+    for (size_t i = 0; i < count; i++) {
+        QudsRcHeader *s = roots[i];
+        if (!s) continue;
+        if (s->destroyed) {
+            s->buffered = 0;
+            rc_free_memory_if_unreferenced(s);
+            roots[i] = NULL;
+        } else if (s->color == QUDS_COLOR_PURPLE && s->rc > 0) {
+            orc_mark_gray(s);
+        } else {
+            s->buffered = 0;
+            roots[i] = NULL;
+        }
+    }
+
+    /* Phase B: Scan Roots */
+    for (size_t i = 0; i < count; i++) {
+        if (roots[i]) orc_scan(roots[i]);
+    }
+
+    /* Phase C: Collect White Cycles */
+    QudsRcHeader **whites = NULL;
+    size_t wcount = 0, wcap = 0;
+    for (size_t i = 0; i < count; i++) {
+        QudsRcHeader *s = roots[i];
+        if (!s) continue;
+        s->buffered = 0;
+        if (s->color == QUDS_COLOR_WHITE) {
+            orc_collect_white(s, &whites, &wcount, &wcap);
+        }
+    }
+
+    /* Destroy non-cyclic fields & free cycle nodes */
+    for (size_t i = 0; i < wcount; i++) {
+        QudsRcHeader *s = whites[i];
+        s->rc = 0;
+        if (s->type_info && s->type_info->destroy_fields) {
+            s->type_info->destroy_fields(s);
+        }
+    }
+    for (size_t i = 0; i < wcount; i++) {
+        g_orc_cycles_freed++;
+        rc_free_memory_if_unreferenced(whites[i]);
+    }
+
+    free(whites);
+    free(roots);
+    g_orc_collecting = false;
+}
+
+/* =========================================================================
+ * Phase 3: Built-in Lightweight Profiler Instrumentation (--profile)
+ * ========================================================================= */
+#include <time.h>
+
+typedef struct ProfEntry {
+    const char *name;
+    uint64_t calls;
+    uint64_t total_ns;
+} ProfEntry;
+
+static ProfEntry g_prof_entries[256];
+static size_t g_prof_count = 0;
+
+uint64_t quds_prof_now_ns(void) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#else
+    return (uint64_t)clock() * (UINT64_C(1000000000) / (uint64_t)CLOCKS_PER_SEC);
+#endif
+}
+
+void quds_prof_record(const char *fn_name, uint64_t elapsed_ns) {
+    for (size_t i = 0; i < g_prof_count; i++) {
+        if (strcmp(g_prof_entries[i].name, fn_name) == 0) {
+            g_prof_entries[i].calls++;
+            g_prof_entries[i].total_ns += elapsed_ns;
+            return;
+        }
+    }
+    if (g_prof_count < 256) {
+        g_prof_entries[g_prof_count].name = fn_name;
+        g_prof_entries[g_prof_count].calls = 1;
+        g_prof_entries[g_prof_count].total_ns = elapsed_ns;
+        g_prof_count++;
+    }
+}
+
+void quds_prof_dump(void) {
+    fprintf(stderr, "\n=== Quds Runtime Profile ===\n");
+    fprintf(stderr, "%-28s %10s %14s %14s\n", "Function", "Calls", "Total (us)", "Avg (us)");
+    for (size_t i = 0; i < g_prof_count; i++) {
+        double tot_us = (double)g_prof_entries[i].total_ns / 1000.0;
+        double avg_us = g_prof_entries[i].calls ? (tot_us / (double)g_prof_entries[i].calls) : 0.0;
+        fprintf(stderr, "%-28s %10" PRIu64 " %14.2f %14.2f\n",
+                g_prof_entries[i].name, g_prof_entries[i].calls, tot_us, avg_us);
+    }
+    fprintf(stderr, "Memory: total_allocs=%" PRIu64 " total_frees=%" PRIu64
+                    " live=%" PRIu64 " peak_bytes=%" PRIu64 " reuses=%" PRIu64
+                    " orc_cycles_freed=%" PRIu64 "\n",
+            g_mem_stats.total_allocs, g_mem_stats.total_frees,
+            g_mem_stats.live_allocs, g_mem_stats.peak_bytes,
+            g_mem_stats.in_place_reuses, g_orc_cycles_freed);
 }

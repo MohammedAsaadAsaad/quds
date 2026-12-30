@@ -10,12 +10,18 @@
 #include <stdint.h>
 
 typedef struct QudsValueClassDecl QudsValueClassDecl;
+typedef struct QudsClassDecl QudsClassDecl;
+typedef struct QudsInterfaceDecl QudsInterfaceDecl;
+typedef struct QudsSealedDecl QudsSealedDecl;
+typedef struct QudsVariantDecl QudsVariantDecl;
+typedef struct QudsExternBlock QudsExternBlock;
 typedef struct QudsFuncDecl QudsFuncDecl;
 typedef struct QudsConstDecl QudsConstDecl;
 typedef struct QudsStmt QudsStmt;
 typedef struct QudsExpr QudsExpr;
 typedef struct QudsType QudsType;
 typedef struct QudsTypeRef QudsTypeRef;
+typedef struct QudsFuncType QudsFuncType;
 
 typedef enum QudsMemTier {
     MEM_STACK = 0,
@@ -47,6 +53,12 @@ typedef enum QudsTypeKind {
     TY_STRING,
     TY_ARENA,
     TY_VALUE_CLASS,
+    TY_CLASS,
+    TY_WEAK,
+    TY_INTERFACE,
+    TY_SEALED,
+    TY_FUNC,
+    TY_PTR,
     TY_LIST,
     TY_MAP,
     TY_OPTIONAL,
@@ -54,10 +66,20 @@ typedef enum QudsTypeKind {
     TY_GENERIC_PARAM
 } QudsTypeKind;
 
+struct QudsFuncType {
+    QudsType *param_types;
+    size_t param_count;
+    QudsType *ret_type;
+};
+
 struct QudsType {
     QudsTypeKind kind;
-    QudsValueClassDecl *vclass; /* TY_VALUE_CLASS (always concrete after specialization) */
-    QudsType *elem;             /* TY_LIST, TY_OPTIONAL */
+    QudsValueClassDecl *vclass; /* TY_VALUE_CLASS */
+    QudsClassDecl *cls;         /* TY_CLASS, TY_WEAK */
+    QudsInterfaceDecl *iface;   /* TY_INTERFACE */
+    QudsSealedDecl *sealed;     /* TY_SEALED */
+    QudsFuncType *fn_type;      /* TY_FUNC */
+    QudsType *elem;             /* TY_LIST, TY_OPTIONAL, TY_PTR */
     QudsType *key;              /* TY_MAP */
     QudsType *val;              /* TY_MAP */
     QudsType *ok;               /* TY_RESULT */
@@ -70,6 +92,10 @@ struct QudsTypeRef {
     QudsTypeRef *type_args;
     size_t type_arg_count;
     bool is_optional_suffix; /* T? shorthand for Optional<T> */
+    bool is_func_type;       /* (T1, T2) -> R */
+    QudsTypeRef *fn_params;
+    size_t fn_param_count;
+    QudsTypeRef *fn_ret;
     QudsSpan span;
     QudsType resolved;
 };
@@ -87,6 +113,8 @@ typedef struct QudsFieldDecl {
     QudsStrView name;
     QudsTypeRef type_ref;
     QudsExpr *default_expr; /* optional */
+    bool is_var;
+    bool is_weak;
     QudsSpan span;
 } QudsFieldDecl;
 
@@ -102,6 +130,36 @@ typedef struct QudsMapEntry {
     QudsExpr *value;
     QudsSpan span;
 } QudsMapEntry;
+
+typedef struct QudsBlock {
+    QudsStmt **stmts;
+    size_t count;
+    QudsSpan span;
+} QudsBlock;
+
+typedef struct QudsMatchArm {
+    bool is_wildcard;
+    bool is_variant;
+    QudsStrView variant_name;
+    int variant_index;
+    QudsStrView *bindings;
+    uint32_t *binding_sym_ids;
+    QudsType *binding_types;
+    size_t binding_count;
+    QudsExpr *lit_expr;
+    bool is_expr_body;
+    QudsExpr *body_expr;
+    QudsBlock body_block;
+    QudsSpan span;
+} QudsMatchArm;
+
+typedef struct QudsCapture {
+    QudsStrView name;
+    uint32_t src_sym_id;
+    uint32_t cap_sym_id;
+    QudsType type;
+    QudsSpan span;
+} QudsCapture;
 
 typedef enum QudsExprKind {
     EXPR_INT = 0,
@@ -120,6 +178,8 @@ typedef enum QudsExprKind {
     EXPR_FIELD,
     EXPR_INDEX,
     EXPR_IF,
+    EXPR_MATCH,
+    EXPR_LAMBDA,
     EXPR_COALESCE,
     EXPR_TRY_PROP,
     EXPR_TRY_ELSE,
@@ -170,7 +230,9 @@ typedef enum QudsBuiltinMethod {
     BM_MAP_REMOVE,
     BM_MAP_GET_OR,
     BM_RES_UNWRAP_OR,
-    BM_OPT_UNWRAP_OR
+    BM_OPT_UNWRAP_OR,
+    BM_WEAK_UPGRADE,
+    BM_ORC_COLLECT
 } QudsBuiltinMethod;
 
 typedef enum QudsBuiltinProp {
@@ -194,7 +256,7 @@ struct QudsExpr {
     QudsExprKind kind;
     QudsSpan span;
     QudsType type;
-    bool is_perceus_reuse; /* marked when string/list update reuses memory in-place */
+    bool is_perceus_reuse;
     union {
         int64_t int_val;
         double float_val;
@@ -219,8 +281,12 @@ struct QudsExpr {
             QudsStrView name;
             uint32_t sym_id;
             bool is_field_of_self;
+            bool is_class_field_of_self;
             bool is_mut_param;
             bool is_top_const;
+            bool is_unit_variant;
+            QudsSealedDecl *unit_sealed;
+            int unit_variant_idx;
         } ident;
         struct {
             QudsUnaryOp op;
@@ -244,6 +310,12 @@ struct QudsExpr {
             /* Resolved by sema: */
             QudsFuncDecl *resolved_func;
             QudsValueClassDecl *resolved_ctor;
+            QudsClassDecl *resolved_class_ctor;
+            QudsSealedDecl *resolved_sealed;
+            int resolved_variant_idx;
+            QudsInterfaceDecl *resolved_iface;
+            int resolved_iface_method_idx;
+            bool is_closure_call;
             QudsBuiltinMethod builtin_method;
             bool is_method_call;
             QudsExpr *method_receiver;
@@ -254,6 +326,7 @@ struct QudsExpr {
             QudsExpr *object;
             QudsStrView field_name;
             int field_index;
+            bool is_class_field;
             QudsBuiltinProp builtin_prop;
         } field;
         struct {
@@ -265,6 +338,23 @@ struct QudsExpr {
             QudsExpr *then_expr;
             QudsExpr *else_expr;
         } if_expr;
+        struct {
+            QudsExpr *subject;
+            QudsMatchArm *arms;
+            size_t arm_count;
+        } match_expr;
+        struct {
+            QudsCapture *captures;
+            size_t capture_count;
+            QudsParam *params;
+            size_t param_count;
+            uint32_t *param_sym_ids;
+            bool has_return_type;
+            QudsTypeRef return_type_ref;
+            QudsType resolved_ret;
+            QudsExpr *body_expr;
+            uint32_t lambda_id;
+        } lambda;
         struct {
             QudsExpr *left;
             QudsExpr *right;
@@ -292,6 +382,7 @@ typedef enum QudsStmtKind {
     STMT_ASSIGN,
     STMT_IF,
     STMT_IF_LET,
+    STMT_MATCH,
     STMT_WHILE,
     STMT_FOR_RANGE,
     STMT_FOR_IN,
@@ -301,6 +392,7 @@ typedef enum QudsStmtKind {
     STMT_CONTINUE,
     STMT_DEFER,
     STMT_USING_ARENA,
+    STMT_UNSAFE,
     STMT_TRY_CATCH,
     STMT_PRINT,
     STMT_PANIC,
@@ -316,14 +408,8 @@ typedef enum QudsAssignOp {
     ASSIGN_MOD
 } QudsAssignOp;
 
-typedef struct QudsBlock {
-    QudsStmt **stmts;
-    size_t count;
-    QudsSpan span;
-} QudsBlock;
-
 typedef struct QudsIfBranch {
-    QudsExpr *cond; /* NULL for final else */
+    QudsExpr *cond;
     QudsBlock body;
     QudsSpan span;
 } QudsIfBranch;
@@ -341,7 +427,6 @@ struct QudsStmt {
             bool has_type;
             QudsTypeRef type_ref;
             QudsExpr *init;
-            /* Resolved by sema: */
             bool resolved_as_assign;
             bool is_perceus_string_reuse;
             uint32_t sym_id;
@@ -368,6 +453,11 @@ struct QudsStmt {
             bool has_else;
             QudsBlock else_body;
         } if_let;
+        struct {
+            QudsExpr *subject;
+            QudsMatchArm *arms;
+            size_t arm_count;
+        } match_stmt;
         struct {
             QudsExpr *cond;
             QudsBlock body;
@@ -404,6 +494,9 @@ struct QudsStmt {
             QudsBlock body;
         } using_arena;
         struct {
+            QudsBlock body;
+        } unsafe_stmt;
+        struct {
             QudsBlock try_body;
             QudsStrView err_name;
             uint32_t err_sym_id;
@@ -424,7 +517,7 @@ struct QudsStmt {
 
 struct QudsFuncDecl {
     QudsStrView name;
-    QudsStrView mangled_name; /* set for generic specializations */
+    QudsStrView mangled_name;
     QudsStrView *type_params;
     size_t type_param_count;
     QudsParam *params;
@@ -434,10 +527,13 @@ struct QudsFuncDecl {
     QudsType resolved_return_type;
     bool is_expr_body;
     bool is_noalloc;
+    bool is_extern;
+    bool is_signature_only;
     bool is_checked;
     QudsExpr *expr_body;
     QudsBlock block_body;
     QudsValueClassDecl *owner_vclass;
+    QudsClassDecl *owner_class;
     uint32_t *param_sym_ids;
     QudsSpan span;
 };
@@ -454,23 +550,69 @@ struct QudsValueClassDecl {
     QudsSpan span;
 };
 
-struct QudsConstDecl {
+struct QudsInterfaceDecl {
     QudsStrView name;
-    bool has_type;
-    QudsTypeRef type_ref;
-    QudsType resolved_type;
-    QudsExpr *init;
-    uint32_t sym_id;
+    QudsFuncDecl **methods;
+    size_t method_count;
+    QudsSpan span;
+};
+
+struct QudsClassDecl {
+    QudsStrView name;
+    QudsStrView base_name;
+    QudsClassDecl *base_class;
+    QudsStrView *implements_names;
+    QudsInterfaceDecl **implements_ifaces;
+    size_t implements_count;
+    QudsFieldDecl *fields;
+    size_t field_count;
+    QudsFuncDecl **methods;
+    size_t method_count;
+    bool is_cyclic; /* computed statically by Sema acyclicity pass */
+    QudsSpan span;
+};
+
+struct QudsVariantDecl {
+    QudsStrView name;
+    QudsFieldDecl *fields;
+    size_t field_count;
+    QudsSpan span;
+};
+
+struct QudsSealedDecl {
+    QudsStrView name;
+    QudsVariantDecl *variants;
+    size_t variant_count;
+    QudsSpan span;
+};
+
+struct QudsExternBlock {
+    QudsStrView header; /* e.g. "<math.h>" or "\"mylib.h\"" */
+    QudsFuncDecl **funcs;
+    size_t func_count;
     QudsSpan span;
 };
 
 typedef struct QudsProgram {
     QudsValueClassDecl **vclasses;
     size_t vclass_count;
+    QudsInterfaceDecl **interfaces;
+    size_t iface_count;
+    QudsClassDecl **classes;
+    size_t class_count;
+    QudsSealedDecl **sealeds;
+    size_t sealed_count;
+    QudsExternBlock **externs;
+    size_t extern_count;
     QudsConstDecl **consts;
     size_t const_count;
     QudsFuncDecl **funcs;
     size_t func_count;
+
+    /* Collected lambdas for C static function lifting: */
+    QudsExpr **lambdas;
+    size_t lambda_count;
+    size_t lambda_cap;
 
     /* Monomorphized instantiations populated by sema: */
     QudsValueClassDecl **mono_vclasses;
@@ -496,11 +638,31 @@ typedef struct QudsProgram {
     QudsType *mono_results;
     size_t mono_res_count;
     size_t mono_res_cap;
+
+    QudsType *mono_func_types;
+    size_t mono_fn_type_count;
+    size_t mono_fn_type_cap;
 } QudsProgram;
+
+struct QudsConstDecl {
+    QudsStrView name;
+    bool has_type;
+    QudsTypeRef type_ref;
+    QudsType resolved_type;
+    QudsExpr *init;
+    uint32_t sym_id;
+    QudsSpan span;
+};
 
 /* Type constructors & helpers */
 QudsType quds_type_primitive(QudsTypeKind kind);
 QudsType quds_type_vclass(QudsValueClassDecl *vc);
+QudsType quds_type_class(QudsClassDecl *cls);
+QudsType quds_type_weak(QudsClassDecl *cls);
+QudsType quds_type_interface(QudsInterfaceDecl *iface);
+QudsType quds_type_sealed(QudsSealedDecl *sd);
+QudsType quds_type_ptr(QudsArena *arena, QudsType elem);
+QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, QudsType ret);
 QudsType quds_type_list(QudsArena *arena, QudsType elem);
 QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);
 QudsType quds_type_optional(QudsArena *arena, QudsType elem);

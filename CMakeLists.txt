@@ -14,6 +14,7 @@ set(QUDS_CORE_SRCS
     src/parser.c
     src/sema.c
     src/codegen_c.c
+    src/bindgen.c
     src/driver.c
 )
 

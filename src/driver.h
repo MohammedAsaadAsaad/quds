@@ -2,12 +2,14 @@
 #define QUDS_DRIVER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef enum QudsCommand {
     CMD_CHECK = 0,
     CMD_EMIT_C,
     CMD_BUILD,
-    CMD_RUN
+    CMD_RUN,
+    CMD_BINDGEN
 } QudsCommand;
 
 typedef struct QudsDriverOptions {
@@ -16,6 +18,10 @@ typedef struct QudsDriverOptions {
     const char *output_path;
     const char *cc_path;
     const char *runtime_dir;
+    const char *target_triple;
+    const char *bindgen_include;
+    const char *link_libs[16];
+    size_t link_lib_count;
     bool release;
     bool debug;
     bool sanitize;
@@ -23,6 +29,9 @@ typedef struct QudsDriverOptions {
     bool emit_line_directives;
     bool memory_report;
     bool leak_check;
+    bool profile;
+    bool cycle_check_off;
+    bool no_cache;
 } QudsDriverOptions;
 
 int quds_driver_run(const QudsDriverOptions *opts);

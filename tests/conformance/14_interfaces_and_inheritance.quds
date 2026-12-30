@@ -1,0 +1,45 @@
+# Phase 3 Conformance: Interfaces (vtable fat pointers) and single class inheritance
+
+interface Describable:
+  describe() -> String
+  score() -> int
+
+class Animal implements Describable:
+  name: String
+  age: int
+
+  describe() -> String:
+    return "Animal:{name}"
+
+  score() -> int:
+    return age * 10
+
+class Dog extends Animal implements Describable:
+  breed: String
+
+  describe() -> String:
+    return "Dog:{name}({breed})"
+
+class Book implements Describable:
+  title: String
+  pages: int
+
+  describe() -> String:
+    return "Book:{title}"
+
+  score() -> int:
+    return pages
+
+show(item: Describable):
+  print item.describe()
+  print item.score()
+
+main():
+  a = Animal("Cat", 3)
+  d = Dog("Rex", 4, "Husky")
+  b = Book("Al-Quds", 250)
+  show(a)
+  show(d)
+  show(b)
+  print d.name
+  print d.age

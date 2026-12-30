@@ -17,6 +17,62 @@ QudsType quds_type_vclass(QudsValueClassDecl *vc) {
     return t;
 }
 
+QudsType quds_type_class(QudsClassDecl *cls) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_CLASS;
+    t.cls = cls;
+    return t;
+}
+
+QudsType quds_type_weak(QudsClassDecl *cls) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_WEAK;
+    t.cls = cls;
+    return t;
+}
+
+QudsType quds_type_interface(QudsInterfaceDecl *iface) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_INTERFACE;
+    t.iface = iface;
+    return t;
+}
+
+QudsType quds_type_sealed(QudsSealedDecl *sd) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_SEALED;
+    t.sealed = sd;
+    return t;
+}
+
+QudsType quds_type_ptr(QudsArena *arena, QudsType elem) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_PTR;
+    t.elem = QUDS_ARENA_NEW(arena, QudsType);
+    *t.elem = elem;
+    return t;
+}
+
+QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, QudsType ret) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_FUNC;
+    t.fn_type = QUDS_ARENA_NEW(arena, QudsFuncType);
+    t.fn_type->param_count = count;
+    if (count > 0) {
+        t.fn_type->param_types = QUDS_ARENA_NEW_ARRAY(arena, QudsType, count);
+        memcpy(t.fn_type->param_types, params, sizeof(QudsType) * count);
+    }
+    t.fn_type->ret_type = QUDS_ARENA_NEW(arena, QudsType);
+    *t.fn_type->ret_type = ret;
+    return t;
+}
+
 QudsType quds_type_list(QudsArena *arena, QudsType elem) {
     QudsType t;
     memset(&t, 0, sizeof(t));
@@ -93,6 +149,10 @@ bool quds_type_needs_drop(QudsType t) {
         case TY_LIST:
         case TY_MAP:
         case TY_ARENA:
+        case TY_CLASS:
+        case TY_WEAK:
+        case TY_INTERFACE:
+        case TY_FUNC:
             return true;
         case TY_OPTIONAL:
             return t.elem && quds_type_needs_drop(*t.elem);
@@ -102,8 +162,16 @@ bool quds_type_needs_drop(QudsType t) {
         case TY_VALUE_CLASS:
             if (!t.vclass) return false;
             for (size_t i = 0; i < t.vclass->field_count; i++) {
-                if (quds_type_needs_drop(t.vclass->fields[i].type_ref.resolved)) {
-                    return true;
+                if (quds_type_needs_drop(t.vclass->fields[i].type_ref.resolved)) return true;
+            }
+            return false;
+        case TY_SEALED:
+            if (!t.sealed) return false;
+            for (size_t v = 0; v < t.sealed->variant_count; v++) {
+                for (size_t f = 0; f < t.sealed->variants[v].field_count; f++) {
+                    if (quds_type_needs_drop(t.sealed->variants[v].fields[f].type_ref.resolved)) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -113,12 +181,14 @@ bool quds_type_needs_drop(QudsType t) {
 }
 
 bool quds_type_eq(QudsType a, QudsType b) {
-    if (a.kind != b.kind) {
-        return false;
-    }
+    if (a.kind != b.kind) return false;
     switch (a.kind) {
-        case TY_VALUE_CLASS:
-            return a.vclass == b.vclass;
+        case TY_VALUE_CLASS: return a.vclass == b.vclass;
+        case TY_CLASS:
+        case TY_WEAK: return a.cls == b.cls;
+        case TY_INTERFACE: return a.iface == b.iface;
+        case TY_SEALED: return a.sealed == b.sealed;
+        case TY_PTR:
         case TY_LIST:
         case TY_OPTIONAL:
             return a.elem && b.elem && quds_type_eq(*a.elem, *b.elem);
@@ -128,6 +198,13 @@ bool quds_type_eq(QudsType a, QudsType b) {
         case TY_RESULT:
             return a.ok && b.ok && a.err && b.err &&
                    quds_type_eq(*a.ok, *b.ok) && quds_type_eq(*a.err, *b.err);
+        case TY_FUNC:
+            if (!a.fn_type || !b.fn_type || a.fn_type->param_count != b.fn_type->param_count) return false;
+            if (!quds_type_eq(*a.fn_type->ret_type, *b.fn_type->ret_type)) return false;
+            for (size_t i = 0; i < a.fn_type->param_count; i++) {
+                if (!quds_type_eq(a.fn_type->param_types[i], b.fn_type->param_types[i])) return false;
+            }
+            return true;
         case TY_GENERIC_PARAM:
             return quds_sv_eq(a.generic_name, b.generic_name);
         default:
@@ -159,10 +236,14 @@ const char *quds_type_name(QudsType t) {
         case TY_MAP: return "Map<..., ...>";
         case TY_OPTIONAL: return "Optional<...>";
         case TY_RESULT: return "Result<..., ...>";
-        case TY_GENERIC_PARAM:
-            return t.generic_name.data ? t.generic_name.data : "T";
-        case TY_VALUE_CLASS:
-            return (t.vclass && t.vclass->name.data) ? t.vclass->name.data : "<value class>";
+        case TY_PTR: return "Ptr<...>";
+        case TY_FUNC: return "Fn(...)";
+        case TY_GENERIC_PARAM: return t.generic_name.data ? t.generic_name.data : "T";
+        case TY_VALUE_CLASS: return (t.vclass && t.vclass->name.data) ? t.vclass->name.data : "<value class>";
+        case TY_CLASS: return (t.cls && t.cls->name.data) ? t.cls->name.data : "<class>";
+        case TY_WEAK: return (t.cls && t.cls->name.data) ? t.cls->name.data : "<weak>";
+        case TY_INTERFACE: return (t.iface && t.iface->name.data) ? t.iface->name.data : "<interface>";
+        case TY_SEALED: return (t.sealed && t.sealed->name.data) ? t.sealed->name.data : "<sealed>";
     }
     return "<type>";
 }
@@ -192,10 +273,24 @@ void quds_type_format(QudsType t, QudsBuf *out) {
             if (t.err) quds_type_format(*t.err, out);
             quds_buf_push_char(out, '>');
             break;
-        case TY_VALUE_CLASS:
-            if (t.vclass) {
-                quds_buf_append_n(out, t.vclass->name.data, t.vclass->name.len);
+        case TY_PTR:
+            quds_buf_append(out, "Ptr<");
+            if (t.elem) quds_type_format(*t.elem, out);
+            quds_buf_push_char(out, '>');
+            break;
+        case TY_WEAK:
+            quds_buf_append(out, "Weak<");
+            if (t.cls) quds_buf_append_n(out, t.cls->name.data, t.cls->name.len);
+            quds_buf_push_char(out, '>');
+            break;
+        case TY_FUNC:
+            quds_buf_push_char(out, '(');
+            for (size_t i = 0; i < t.fn_type->param_count; i++) {
+                if (i > 0) quds_buf_append(out, ", ");
+                quds_type_format(t.fn_type->param_types[i], out);
             }
+            quds_buf_append(out, ") -> ");
+            quds_type_format(*t.fn_type->ret_type, out);
             break;
         default:
             quds_buf_append(out, quds_type_name(t));
@@ -226,6 +321,35 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
                 QudsStrView n = t.vclass->mangled_name.len ? t.vclass->mangled_name : t.vclass->name;
                 quds_buf_append_n(out, n.data, n.len);
             }
+            break;
+        case TY_CLASS:
+            quds_buf_append(out, "cls_");
+            if (t.cls) quds_buf_append_n(out, t.cls->name.data, t.cls->name.len);
+            break;
+        case TY_WEAK:
+            quds_buf_append(out, "weak_");
+            if (t.cls) quds_buf_append_n(out, t.cls->name.data, t.cls->name.len);
+            break;
+        case TY_INTERFACE:
+            quds_buf_append(out, "if_");
+            if (t.iface) quds_buf_append_n(out, t.iface->name.data, t.iface->name.len);
+            break;
+        case TY_SEALED:
+            quds_buf_append(out, "sd_");
+            if (t.sealed) quds_buf_append_n(out, t.sealed->name.data, t.sealed->name.len);
+            break;
+        case TY_PTR:
+            quds_buf_append(out, "ptr_");
+            if (t.elem) quds_type_mangle(*t.elem, out);
+            break;
+        case TY_FUNC:
+            quds_buf_append(out, "fn_");
+            for (size_t i = 0; i < t.fn_type->param_count; i++) {
+                quds_type_mangle(t.fn_type->param_types[i], out);
+                quds_buf_push_char(out, '_');
+            }
+            quds_buf_append(out, "r_");
+            quds_type_mangle(*t.fn_type->ret_type, out);
             break;
         case TY_LIST:
             quds_buf_append(out, "list_");

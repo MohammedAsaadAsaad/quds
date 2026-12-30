@@ -222,4 +222,59 @@ void quds_check_bounds(const char *file, uint32_t line, int64_t idx, int64_t len
 int64_t quds_idiv_i64(const char *file, uint32_t line, int64_t a, int64_t b);
 int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b);
 
+/* =========================================================================
+ * Phase 3: Heap Class RC + Weak References + Localized ORC Cycle Breaker
+ * ========================================================================= */
+typedef struct QudsRcHeader QudsRcHeader;
+typedef void (*QudsRcVisitFn)(QudsRcHeader *child, void *ctx);
+typedef void (*QudsRcTraceFn)(QudsRcHeader *obj, QudsRcVisitFn visit, void *ctx);
+typedef void (*QudsRcDestroyFn)(QudsRcHeader *obj);
+
+typedef struct QudsTypeInfo {
+    const char *name;
+    size_t size;
+    bool is_cyclic;
+    QudsRcTraceFn trace_children;
+    QudsRcDestroyFn destroy_fields;
+} QudsTypeInfo;
+
+typedef enum QudsOrcColor {
+    QUDS_COLOR_BLACK = 0,
+    QUDS_COLOR_PURPLE = 1,
+    QUDS_COLOR_GRAY = 2,
+    QUDS_COLOR_WHITE = 3
+} QudsOrcColor;
+
+struct QudsRcHeader {
+    uint32_t rc;
+    uint32_t weak_rc;
+    uint8_t color;
+    uint8_t buffered;
+    uint8_t destroyed;
+    const QudsTypeInfo *type_info;
+};
+
+typedef struct QudsWeakRef {
+    QudsRcHeader *hdr;
+} QudsWeakRef;
+
+void *quds_rc_alloc(const QudsTypeInfo *info);
+void quds_rc_retain(QudsRcHeader *hdr);
+void quds_rc_release(QudsRcHeader *hdr);
+QudsWeakRef quds_weak_create(QudsRcHeader *hdr);
+QudsWeakRef quds_weak_retain(QudsWeakRef w);
+void quds_weak_release(QudsWeakRef w);
+void *quds_weak_upgrade(QudsWeakRef w);
+
+void quds_orc_set_enabled(bool enabled);
+void quds_orc_collect(void);
+uint64_t quds_orc_cycles_freed(void);
+
+/* =========================================================================
+ * Phase 3: Built-in Lightweight Profiler Instrumentation (--profile)
+ * ========================================================================= */
+uint64_t quds_prof_now_ns(void);
+void quds_prof_record(const char *fn_name, uint64_t elapsed_ns);
+void quds_prof_dump(void);
+
 #endif /* QUDS_RT_H */

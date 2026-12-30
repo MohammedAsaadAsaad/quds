@@ -1,0 +1,22 @@
+# Phase 3 Conformance: Closures, higher-order function types, and explicit capture(...) snapshots
+
+apply(x: int, f: (int) -> int) -> int:
+  return f(x)
+
+apply_str(s: String, f: (String) -> String) -> String:
+  return f(s)
+
+main():
+  double_it = (x: int) -> int => x * 2
+  print apply(21, double_it)
+
+  var factor = 10
+  scaled = capture(factor) (x: int) -> int => x * factor
+  factor = 999
+  # Snapshot semantics: `scaled` still uses factor == 10!
+  print apply(5, scaled)
+  print factor
+
+  prefix = "Quds-"
+  tagger = capture(prefix) (s: String) -> String => "{prefix}{s}"
+  print apply_str("Native", tagger)

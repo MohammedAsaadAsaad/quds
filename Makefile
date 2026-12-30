@@ -3,7 +3,7 @@ CFLAGS := -std=c11 -Wall -Wextra -Werror -pedantic -O2
 ASAN_FLAGS := -std=c11 -Wall -Wextra -Werror -pedantic -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 
 CORE_HDRS := $(wildcard src/*.h)
-CORE_SRCS := src/arena.c src/source.c src/diag.c src/lexer.c src/ast.c src/parser.c src/sema.c src/codegen_c.c src/driver.c
+CORE_SRCS := src/arena.c src/source.c src/diag.c src/lexer.c src/ast.c src/parser.c src/sema.c src/codegen_c.c src/bindgen.c src/driver.c
 CLI_SRCS := $(CORE_SRCS) src/main.c
 
 .PHONY: all build asan test clean
@@ -39,4 +39,4 @@ test: build build/test_unit build/test_unit_asan build/quds_asan
 	bash tests/run_e2e.sh
 
 clean:
-	rm -rf build
+	rm -rf build .quds_cache

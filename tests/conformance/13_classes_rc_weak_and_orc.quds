@@ -1,0 +1,54 @@
+# Phase 3 Conformance: Heap classes, deterministic RC, weak references, and ORC cycle collection
+
+class Counter:
+  name: String
+  var count: int
+
+  bump(delta: int):
+    count += delta
+
+  get() -> int:
+    return count
+
+class Node:
+  id: int
+  var next: Node?
+
+class Parent:
+  title: String
+
+class Child:
+  name: String
+  weak parent: Parent
+
+make_cycle():
+  a = Node(1, missing)
+  b = Node(2, missing)
+  a.next = b
+  b.next = a
+  print a.id + b.id
+
+test_weak():
+  var holder: Child? = missing
+  if true:
+    p = Parent("Root")
+    c = Child("Leaf", p)
+    holder = c
+    if let live = c.parent.upgrade():
+      print live.title
+    else:
+      print "gone"
+  if let c2 = holder:
+    if let after = c2.parent.upgrade():
+      print after.title
+    else:
+      print "parent-dropped"
+
+main():
+  c = Counter("hits", 10)
+  c.bump(5)
+  print c.name
+  print c.get()
+  make_cycle()
+  orc_collect()
+  test_weak()

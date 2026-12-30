@@ -426,6 +426,140 @@ static int test_phase2_ownership_move_noalloc_and_try_errors(void) {
     return 1;
 }
 
+typedef struct TestOrcNode {
+    QudsRcHeader hdr;
+    int64_t id;
+    struct TestOrcNode *next;
+} TestOrcNode;
+
+static void test_orc_node_trace(QudsRcHeader *obj, QudsRcVisitFn visit, void *ctx) {
+    TestOrcNode *n = (TestOrcNode *)obj;
+    if (n->next) visit(&n->next->hdr, ctx);
+}
+
+static void test_orc_node_destroy(QudsRcHeader *obj) {
+    TestOrcNode *n = (TestOrcNode *)obj;
+    if (n->next) {
+        TestOrcNode *nx = n->next;
+        n->next = NULL;
+        quds_rc_release(&nx->hdr);
+    }
+}
+
+static const QudsTypeInfo TEST_ORC_NODE_TI = {
+    "TestOrcNode", sizeof(TestOrcNode), true, test_orc_node_trace, test_orc_node_destroy
+};
+
+static int test_phase3_rc_weak_and_orc_cycle_collector(void) {
+    QudsMemStats before = quds_rt_mem_stats();
+
+    /* 1. Weak reference upgrade succeeds while strong ref is alive, fails after strong drop */
+    TestOrcNode *solo = (TestOrcNode *)quds_rc_alloc(&TEST_ORC_NODE_TI);
+    solo->id = 42;
+    solo->next = NULL;
+    QudsWeakRef w = quds_weak_create(&solo->hdr);
+    TestOrcNode *up1 = (TestOrcNode *)quds_weak_upgrade(w);
+    ASSERT_TRUE(up1 == solo);
+    quds_rc_release(&up1->hdr);
+    quds_rc_release(&solo->hdr);
+    TestOrcNode *up2 = (TestOrcNode *)quds_weak_upgrade(w);
+    ASSERT_TRUE(up2 == NULL);
+    quds_weak_release(w);
+
+    /* 2. Two-node strong cycle is deterministically reclaimed by ORC */
+    uint64_t freed_before = quds_orc_cycles_freed();
+    TestOrcNode *a = (TestOrcNode *)quds_rc_alloc(&TEST_ORC_NODE_TI);
+    TestOrcNode *b = (TestOrcNode *)quds_rc_alloc(&TEST_ORC_NODE_TI);
+    a->id = 1;
+    b->id = 2;
+    a->next = b;
+    quds_rc_retain(&b->hdr);
+    b->next = a;
+    quds_rc_retain(&a->hdr);
+    /* Drop external references; both a and b still hold rc == 1 on each other */
+    quds_rc_release(&a->hdr);
+    quds_rc_release(&b->hdr);
+    quds_orc_collect();
+    ASSERT_TRUE(quds_orc_cycles_freed() >= freed_before + 2);
+    ASSERT_EQ_INT(quds_rt_mem_stats().live_allocs, before.live_allocs);
+    return 1;
+}
+
+static int test_phase3_sema_acyclicity_match_unsafe_and_interfaces(void) {
+    /* 1. Static acyclicity: AcyclicBox is acyclic, CycleNode is cyclic */
+    {
+        const char *code =
+            "class AcyclicBox:\n"
+            "  val: int\n"
+            "class CycleNode:\n"
+            "  var next: CycleNode?\n"
+            "main():\n"
+            "  a = AcyclicBox(1)\n"
+            "  c = CycleNode(missing)\n"
+            "  print a.val\n";
+        QudsSource src;
+        ASSERT_TRUE(quds_source_from_string(&src, "test.quds", code, strlen(code)));
+        QudsArena arena; quds_arena_init(&arena, 16384);
+        QudsDiagList diags; quds_diag_init(&diags);
+        QudsTokenList toks;
+        ASSERT_TRUE(quds_lex(&src, &arena, &diags, &toks));
+        QudsProgram prog; memset(&prog, 0, sizeof(prog));
+        ASSERT_TRUE(quds_parse(&toks, &arena, &diags, &prog));
+        ASSERT_TRUE(quds_sema_check(&prog, &arena, &diags));
+        ASSERT_EQ_INT(prog.class_count, 2);
+        ASSERT_TRUE(!prog.classes[0]->is_cyclic);
+        ASSERT_TRUE(prog.classes[1]->is_cyclic);
+        quds_token_list_free(&toks);
+        quds_diag_free(&diags);
+        quds_arena_free(&arena);
+        quds_source_free(&src);
+    }
+    /* 2. E260: non-exhaustive match on sealed type */
+    {
+        const char *code =
+            "sealed Color:\n"
+            "  Red\n"
+            "  Blue\n"
+            "main():\n"
+            "  c = Red\n"
+            "  x = match c:\n"
+            "    Red => 1\n"
+            "  print x\n";
+        QudsDiagList diags; quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E260"));
+        quds_diag_free(&diags);
+    }
+    /* 3. E261: extern "C" call outside unsafe: */
+    {
+        const char *code =
+            "extern \"C\" header \"<math.h>\":\n"
+            "  sqrt(x: double) -> double\n"
+            "main():\n"
+            "  print sqrt(9.0)\n";
+        QudsDiagList diags; quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E261"));
+        quds_diag_free(&diags);
+    }
+    /* 4. E262: class missing interface method */
+    {
+        const char *code =
+            "interface Named:\n"
+            "  label() -> String\n"
+            "class Bad implements Named:\n"
+            "  id: int\n"
+            "main():\n"
+            "  b = Bad(1)\n"
+            "  print b.id\n";
+        QudsDiagList diags; quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E262"));
+        quds_diag_free(&diags);
+    }
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -437,6 +571,8 @@ int main(void) {
     RUN_TEST(test_codegen_c11_golden_patterns);
     RUN_TEST(test_phase2_runtime_sso_arabic_perceus_and_arena);
     RUN_TEST(test_phase2_ownership_move_noalloc_and_try_errors);
+    RUN_TEST(test_phase3_rc_weak_and_orc_cycle_collector);
+    RUN_TEST(test_phase3_sema_acyclicity_match_unsafe_and_interfaces);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

@@ -203,6 +203,15 @@ static QudsTokenKind classify_keyword(QudsStrView sv) {
     if (quds_sv_eq_cstr(sv, "shadow")) return TOK_KW_SHADOW;
     if (quds_sv_eq_cstr(sv, "value")) return TOK_KW_VALUE;
     if (quds_sv_eq_cstr(sv, "class")) return TOK_KW_CLASS;
+    if (quds_sv_eq_cstr(sv, "interface")) return TOK_KW_INTERFACE;
+    if (quds_sv_eq_cstr(sv, "implements")) return TOK_KW_IMPLEMENTS;
+    if (quds_sv_eq_cstr(sv, "extends")) return TOK_KW_EXTENDS;
+    if (quds_sv_eq_cstr(sv, "sealed")) return TOK_KW_SEALED;
+    if (quds_sv_eq_cstr(sv, "match")) return TOK_KW_MATCH;
+    if (quds_sv_eq_cstr(sv, "capture")) return TOK_KW_CAPTURE;
+    if (quds_sv_eq_cstr(sv, "extern")) return TOK_KW_EXTERN;
+    if (quds_sv_eq_cstr(sv, "unsafe")) return TOK_KW_UNSAFE;
+    if (quds_sv_eq_cstr(sv, "header")) return TOK_KW_HEADER;
     if (quds_sv_eq_cstr(sv, "mut")) return TOK_KW_MUT;
     if (quds_sv_eq_cstr(sv, "take")) return TOK_KW_TAKE;
     if (quds_sv_eq_cstr(sv, "move")) return TOK_KW_MOVE;
@@ -500,6 +509,12 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
                                      quds_span_make((uint32_t)start, 2, line, col)));
             continue;
         }
+        if (c == '=' && c1 == '>') {
+            advance(&lx); advance(&lx);
+            push_token(&lx, make_tok(TOK_FAT_ARROW, src->text + start, 2,
+                                     quds_span_make((uint32_t)start, 2, line, col)));
+            continue;
+        }
         if (c == '=' && c1 == '=') {
             advance(&lx); advance(&lx);
             push_token(&lx, make_tok(TOK_EQ, src->text + start, 2,
@@ -639,6 +654,15 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_KW_SHADOW: return "shadow";
         case TOK_KW_VALUE: return "value";
         case TOK_KW_CLASS: return "class";
+        case TOK_KW_INTERFACE: return "interface";
+        case TOK_KW_IMPLEMENTS: return "implements";
+        case TOK_KW_EXTENDS: return "extends";
+        case TOK_KW_SEALED: return "sealed";
+        case TOK_KW_MATCH: return "match";
+        case TOK_KW_CAPTURE: return "capture";
+        case TOK_KW_EXTERN: return "extern";
+        case TOK_KW_UNSAFE: return "unsafe";
+        case TOK_KW_HEADER: return "header";
         case TOK_KW_MUT: return "mut";
         case TOK_KW_TAKE: return "take";
         case TOK_KW_MOVE: return "move";
@@ -681,6 +705,7 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_DOT_DOT: return "..";
         case TOK_DOT_DOT_LT: return "..<";
         case TOK_ARROW: return "->";
+        case TOK_FAT_ARROW: return "=>";
         case TOK_ASSIGN: return "=";
         case TOK_PLUS_ASSIGN: return "+=";
         case TOK_MINUS_ASSIGN: return "-=";

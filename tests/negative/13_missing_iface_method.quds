@@ -1,0 +1,10 @@
+# Negative test: E262 — class does not implement required interface method
+interface Printable:
+  render() -> String
+
+class Broken implements Printable:
+  id: int
+
+main():
+  b = Broken(1)
+  print b.id

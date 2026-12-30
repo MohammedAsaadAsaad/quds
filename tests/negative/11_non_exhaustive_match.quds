@@ -1,0 +1,12 @@
+# Negative test: E260 — non-exhaustive match on sealed type
+sealed Light:
+  Red
+  Yellow
+  Green
+
+main():
+  l = Red
+  x = match l:
+    Red => 1
+    Green => 3
+  print x

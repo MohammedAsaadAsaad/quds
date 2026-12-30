@@ -1,0 +1,18 @@
+# Phase 3 Conformance: Explicit extern "C" bindings and unsafe: blocks
+
+extern "C" header "<math.h>":
+  sqrt(x: double) -> double
+  floor(x: double) -> double
+
+hypotenuse(a: double, b: double) -> double:
+  var res = 0.0
+  unsafe:
+    res = sqrt(a * a + b * b)
+  return res
+
+main():
+  print hypotenuse(3.0, 4.0)
+  var f = 0.0
+  unsafe:
+    f = floor(9.8)
+  print f

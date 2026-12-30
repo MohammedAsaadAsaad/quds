@@ -1,0 +1,6 @@
+# Negative test: E261 — calling extern "C" function outside unsafe: block
+extern "C" header "<math.h>":
+  sqrt(x: double) -> double
+
+main():
+  print sqrt(16.0)

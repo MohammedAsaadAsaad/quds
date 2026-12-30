@@ -25,16 +25,15 @@ Every phase ships with **automated unit tests, conformance `.quds` tests, negati
 - [x] Value-based `Result<T, E>`, ISO C11 `?` propagation (`E252`), `try ... else`, `try: ... catch e:`, `??`, and `if let`.
 - [x] **Verification Gate:** 10/10 C11 unit tests (normal + ASan/UBSan), 41/41 E2E tests (gcc+ASan/UBSan+leak-check & clang+leak-check), 10 negative diagnostic tests, `--memory-report`, GDB `#line` check, and CMake/CTest.
 
-## Phase 3 — Classes, Interfaces, `sealed`/`match`, C FFI & Multi-Platform *(Next)*
-- Heap `class` with elided non-atomic RC, static acyclicity analysis, `weak` references, and optional localized ORC cycle breaker (`--cycle-check=off`).
-- `interface`, `mixin`, `sealed` tagged unions, exhaustive `match` patterns, closures + `capture(...)`.
-- `extern "C"` + `unsafe:` blocks (`Ptr<T>`) + `quds bindgen`.
-- Per-module incremental `.c`/`.h` → `.o` compilation cache.
-- Cross-platform builds & CI: Linux, macOS, Windows, Android NDK (`.so`), iOS (`.xcframework`), WebAssembly.
-- LLDB/GDB pretty-printers & `--profile` instrumentation hooks.
+## Phase 3 — Classes, Interfaces, `sealed`/`match`, C FFI & Multi-Platform *(Completed)*
+- [x] Heap `class` with elided non-atomic RC, static acyclicity analysis (`[acyclic (zero cycle cost)]` vs `[cyclic (ORC)]`), `weak` references + `.upgrade()`, and optional localized Bacon-Rajan/Nim-ORC cycle breaker (`--cycle-check=off`).
+- [x] `interface` vtable fat pointers, single `class` inheritance (`extends`), `sealed` tagged unions, exhaustive `match` expressions & statements (`E260`), closures + explicit `capture(...)` snapshots, and function types `(T) -> R`.
+- [x] Explicit `extern "C" header "..."` + `unsafe:` blocks (`E261`) + `quds bindgen` C header parser + automatic `-lm` / `--link <lib>`.
+- [x] Content-hashed incremental `.quds_cache/` `.o` compilation cache (`--no-cache`).
+- [x] Cross-platform portable C11 `--target <triple>`, GDB & LLDB pretty-printers (`tools/quds_gdb.py`, `tools/quds_lldb.py`), and `--profile` runtime profiling instrumentation.
+- [x] **Verification Gate:** 12/12 C11 unit tests (normal + ASan/UBSan), 61/61 E2E tests (17 conformance + 2 examples on gcc+ASan/UBSan+leak-check & clang+leak-check, 13 negative diagnostics, `quds bindgen`, `--profile`, `--cycle-check=off`, incremental `.quds_cache`, `--target`, live GDB `#line` + `tools/quds_gdb.py` pretty-printer, `fib(38)` benchmark), plus CMake/CTest.
 
-## Phase 4 — Concurrency, Stdlib, Tooling & Self-Hosting
-- Stackless `async`/`await` C state machines + `epoll`/`kqueue`/`IOCP` event loop.
-- OS threads, structured concurrency (`task group`), `Mutex<T>`, channels.
-- Standard library (FS, net/HTTP, JSON, crypto, Unicode, math, testing).
-- Developer tools: `quds test`, `quds fmt`, `quds lsp`, package manager (`quds.toml`), and self-hosting `qudsc` in Quds.
+## Phase 4 — Concurrency, Stdlib, Tooling & Self-Hosting *(Next)*
+- Stackless `async`/`await` C state machines + native executor + POSIX threads, structured concurrency (`task group`), `Mutex<T>`, bounded `Channel<T>`.
+- Module imports (`use`) & native Standard Library (`std/math`, `std/fs`, `std/json`, `std/testing`).
+- Developer tools: `quds test`, `quds fmt`, `quds lsp` (JSON-RPC 2.0), `quds.toml` project builds, and self-hosting bootstrap compiler written in Quds (`selfhost/`).

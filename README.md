@@ -31,6 +31,7 @@ make test
 - **Phase 0 (Formal Specifications):** Complete.
 - **Phase 1 (Pure C11 Vertical Slice — `qudsc` v0.1):** Complete.
 - **Phase 2 (Ownership Engine, SSO UTF-8 Strings, Monomorphized Generics, `List`/`Map`, `Optional`, `Result`/`?`/`try`/`catch`, `defer`, `Arena`, `@noalloc`, `--memory-report`):** Complete and verified (10/10 unit + ASan/UBSan, 41/41 E2E with zero leaks).
-- **Phase 3 (Classes + RC/ORC + `weak`, `interface`, `sealed`/`match`, closures + `capture`, `extern "C"` + `unsafe:` + `bindgen`, incremental cache, `--profile`, pretty-printers):** Next.
+- **Phase 3 (Classes + RC/ORC + `weak`, `interface`, `extends`, `sealed`/`match`, closures + `capture`, `extern "C"` + `unsafe:` + `quds bindgen`, incremental `.quds_cache`, `--profile`, GDB/LLDB pretty-printers):** Complete and verified (12/12 unit + ASan/UBSan, 61/61 E2E with zero leaks).
+- **Phase 4 (Concurrency `async`/`await`/threads/`Mutex`/`Channel`, `use` modules & stdlib, `quds test`/`fmt`/`lsp`/`quds.toml`, self-hosting bootstrap):** Next.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the exact scope implemented and planned in each milestone.
