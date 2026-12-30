@@ -1,7 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "quds_rt.h"
 
+#include <pthread.h>
+#include <sys/stat.h>
+
 static QudsMemStats g_mem_stats = {0, 0, 0, 0, 0, 0};
+static pthread_mutex_t g_mem_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void *quds_rt_alloc(size_t size) {
     if (size == 0) size = 1;
@@ -10,12 +14,14 @@ void *quds_rt_alloc(size_t size) {
         fprintf(stderr, "quds_rt: out of memory allocating %zu bytes\n", size);
         abort();
     }
+    pthread_mutex_lock(&g_mem_mtx);
     g_mem_stats.total_allocs++;
     g_mem_stats.live_allocs++;
     g_mem_stats.live_bytes += size;
     if (g_mem_stats.live_bytes > g_mem_stats.peak_bytes) {
         g_mem_stats.peak_bytes = g_mem_stats.live_bytes;
     }
+    pthread_mutex_unlock(&g_mem_mtx);
     return p;
 }
 
@@ -29,6 +35,7 @@ void *quds_rt_realloc(void *ptr, size_t old_size, size_t new_size) {
         fprintf(stderr, "quds_rt: out of memory reallocating %zu bytes\n", new_size);
         abort();
     }
+    pthread_mutex_lock(&g_mem_mtx);
     if (new_size >= old_size) {
         g_mem_stats.live_bytes += (new_size - old_size);
     } else if (g_mem_stats.live_bytes >= (old_size - new_size)) {
@@ -37,12 +44,14 @@ void *quds_rt_realloc(void *ptr, size_t old_size, size_t new_size) {
     if (g_mem_stats.live_bytes > g_mem_stats.peak_bytes) {
         g_mem_stats.peak_bytes = g_mem_stats.live_bytes;
     }
+    pthread_mutex_unlock(&g_mem_mtx);
     return p;
 }
 
 void quds_rt_free(void *ptr, size_t size) {
     if (!ptr) return;
     free(ptr);
+    pthread_mutex_lock(&g_mem_mtx);
     g_mem_stats.total_frees++;
     if (g_mem_stats.live_allocs > 0) g_mem_stats.live_allocs--;
     if (g_mem_stats.live_bytes >= size) {
@@ -50,21 +59,28 @@ void quds_rt_free(void *ptr, size_t size) {
     } else {
         g_mem_stats.live_bytes = 0;
     }
+    pthread_mutex_unlock(&g_mem_mtx);
 }
 
 QudsMemStats quds_rt_mem_stats(void) {
-    return g_mem_stats;
+    pthread_mutex_lock(&g_mem_mtx);
+    QudsMemStats s = g_mem_stats;
+    pthread_mutex_unlock(&g_mem_mtx);
+    return s;
 }
 
 void quds_rt_record_reuse(void) {
+    pthread_mutex_lock(&g_mem_mtx);
     g_mem_stats.in_place_reuses++;
+    pthread_mutex_unlock(&g_mem_mtx);
 }
 
 void quds_rt_assert_no_leaks(void) {
-    if (g_mem_stats.live_allocs != 0) {
+    QudsMemStats s = quds_rt_mem_stats();
+    if (s.live_allocs != 0) {
         fprintf(stderr,
                 "quds_rt: memory leak detected (%" PRIu64 " live allocations, %" PRIu64 " bytes)\n",
-                g_mem_stats.live_allocs, g_mem_stats.live_bytes);
+                s.live_allocs, s.live_bytes);
         exit(2);
     }
 }
@@ -782,4 +798,497 @@ void quds_prof_dump(void) {
             g_mem_stats.total_allocs, g_mem_stats.total_frees,
             g_mem_stats.live_allocs, g_mem_stats.peak_bytes,
             g_mem_stats.in_place_reuses, g_orc_cycles_freed);
+}
+
+/* =========================================================================
+ * Phase 4: Stackless Async Coroutine Executor
+ * ========================================================================= */
+static uint64_t g_async_polls_total = 0;
+
+uint64_t quds_async_polls_total(void) {
+    return g_async_polls_total;
+}
+
+void quds_block_on(QudsFuture fut, void *out_val) {
+    if (!fut.frame) return;
+    for (;;) {
+        g_async_polls_total++;
+        QudsPollStatus st = fut.frame->poll(fut.frame, out_val);
+        if (st == QUDS_POLL_READY) break;
+    }
+    if (fut.frame->destroy) fut.frame->destroy(fut.frame);
+}
+
+void quds_future_drop(QudsFuture fut) {
+    if (fut.frame && fut.frame->destroy) {
+        fut.frame->destroy(fut.frame);
+    }
+}
+
+typedef struct YieldFrame {
+    QudsAsyncFrame base;
+} YieldFrame;
+
+static QudsPollStatus yield_poll(QudsAsyncFrame *f, void *out_val) {
+    if (f->state == 0) {
+        f->state = 1;
+        return QUDS_POLL_PENDING;
+    }
+    f->state = 2;
+    if (out_val) *(int64_t *)out_val = 1;
+    return QUDS_POLL_READY;
+}
+
+static void yield_destroy(QudsAsyncFrame *f) {
+    quds_rt_free(f, sizeof(YieldFrame));
+}
+
+QudsFuture quds_async_yield_new(void) {
+    YieldFrame *yf = (YieldFrame *)quds_rt_alloc(sizeof(YieldFrame));
+    yf->base.state = 0;
+    yf->base.poll = yield_poll;
+    yf->base.destroy = yield_destroy;
+    QudsFuture fut = { &yf->base };
+    return fut;
+}
+
+void quds_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000);
+    nanosleep(&ts, NULL);
+}
+
+/* =========================================================================
+ * Phase 4: Mutex<int> (POSIX thread-safe RC wrapper)
+ * ========================================================================= */
+struct QudsMutexData {
+    pthread_mutex_t mtx;
+    uint32_t rc;
+    int64_t value;
+};
+
+QudsMutex quds_mutex_new(int64_t init) {
+    QudsMutexData *d = (QudsMutexData *)quds_rt_alloc(sizeof(QudsMutexData));
+    pthread_mutex_init(&d->mtx, NULL);
+    d->rc = 1;
+    d->value = init;
+    QudsMutex m = { d };
+    return m;
+}
+
+QudsMutex quds_mutex_retain(QudsMutex m) {
+    if (!m.ptr) return m;
+    pthread_mutex_lock(&m.ptr->mtx);
+    m.ptr->rc++;
+    pthread_mutex_unlock(&m.ptr->mtx);
+    return m;
+}
+
+void quds_mutex_release(QudsMutex m) {
+    if (!m.ptr) return;
+    pthread_mutex_lock(&m.ptr->mtx);
+    uint32_t rem = --m.ptr->rc;
+    pthread_mutex_unlock(&m.ptr->mtx);
+    if (rem == 0) {
+        pthread_mutex_destroy(&m.ptr->mtx);
+        quds_rt_free(m.ptr, sizeof(QudsMutexData));
+    }
+}
+
+int64_t quds_mutex_get(QudsMutex m) {
+    pthread_mutex_lock(&m.ptr->mtx);
+    int64_t v = m.ptr->value;
+    pthread_mutex_unlock(&m.ptr->mtx);
+    return v;
+}
+
+void quds_mutex_set(QudsMutex m, int64_t val) {
+    pthread_mutex_lock(&m.ptr->mtx);
+    m.ptr->value = val;
+    pthread_mutex_unlock(&m.ptr->mtx);
+}
+
+int64_t quds_mutex_add(QudsMutex m, int64_t delta) {
+    pthread_mutex_lock(&m.ptr->mtx);
+    m.ptr->value += delta;
+    int64_t v = m.ptr->value;
+    pthread_mutex_unlock(&m.ptr->mtx);
+    return v;
+}
+
+/* =========================================================================
+ * Phase 4: Bounded Thread-Safe Channel<int>
+ * ========================================================================= */
+struct QudsChannelData {
+    pthread_mutex_t mtx;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+    uint32_t rc;
+    int64_t *buf;
+    int64_t cap;
+    int64_t head;
+    int64_t tail;
+    int64_t count;
+    bool closed;
+};
+
+QudsChannel quds_chan_new(int64_t capacity) {
+    if (capacity < 1) capacity = 1;
+    QudsChannelData *d = (QudsChannelData *)quds_rt_alloc(sizeof(QudsChannelData));
+    pthread_mutex_init(&d->mtx, NULL);
+    pthread_cond_init(&d->not_empty, NULL);
+    pthread_cond_init(&d->not_full, NULL);
+    d->rc = 1;
+    d->cap = capacity;
+    d->head = 0;
+    d->tail = 0;
+    d->count = 0;
+    d->closed = false;
+    d->buf = (int64_t *)quds_rt_alloc(sizeof(int64_t) * (size_t)capacity);
+    QudsChannel ch = { d };
+    return ch;
+}
+
+QudsChannel quds_chan_retain(QudsChannel ch) {
+    if (!ch.ptr) return ch;
+    pthread_mutex_lock(&ch.ptr->mtx);
+    ch.ptr->rc++;
+    pthread_mutex_unlock(&ch.ptr->mtx);
+    return ch;
+}
+
+void quds_chan_release(QudsChannel ch) {
+    if (!ch.ptr) return;
+    pthread_mutex_lock(&ch.ptr->mtx);
+    uint32_t rem = --ch.ptr->rc;
+    pthread_mutex_unlock(&ch.ptr->mtx);
+    if (rem == 0) {
+        pthread_cond_destroy(&ch.ptr->not_empty);
+        pthread_cond_destroy(&ch.ptr->not_full);
+        pthread_mutex_destroy(&ch.ptr->mtx);
+        quds_rt_free(ch.ptr->buf, sizeof(int64_t) * (size_t)ch.ptr->cap);
+        quds_rt_free(ch.ptr, sizeof(QudsChannelData));
+    }
+}
+
+bool quds_chan_send(QudsChannel ch, int64_t val) {
+    QudsChannelData *d = ch.ptr;
+    pthread_mutex_lock(&d->mtx);
+    while (d->count == d->cap && !d->closed) {
+        pthread_cond_wait(&d->not_full, &d->mtx);
+    }
+    if (d->closed) {
+        pthread_mutex_unlock(&d->mtx);
+        return false;
+    }
+    d->buf[d->tail] = val;
+    d->tail = (d->tail + 1) % d->cap;
+    d->count++;
+    pthread_cond_signal(&d->not_empty);
+    pthread_mutex_unlock(&d->mtx);
+    return true;
+}
+
+bool quds_chan_recv(QudsChannel ch, int64_t *out_val) {
+    QudsChannelData *d = ch.ptr;
+    pthread_mutex_lock(&d->mtx);
+    while (d->count == 0 && !d->closed) {
+        pthread_cond_wait(&d->not_empty, &d->mtx);
+    }
+    if (d->count == 0 && d->closed) {
+        pthread_mutex_unlock(&d->mtx);
+        return false;
+    }
+    int64_t v = d->buf[d->head];
+    d->head = (d->head + 1) % d->cap;
+    d->count--;
+    pthread_cond_signal(&d->not_full);
+    pthread_mutex_unlock(&d->mtx);
+    if (out_val) *out_val = v;
+    return true;
+}
+
+void quds_chan_close(QudsChannel ch) {
+    QudsChannelData *d = ch.ptr;
+    pthread_mutex_lock(&d->mtx);
+    d->closed = true;
+    pthread_cond_broadcast(&d->not_empty);
+    pthread_cond_broadcast(&d->not_full);
+    pthread_mutex_unlock(&d->mtx);
+}
+
+/* =========================================================================
+ * Phase 4: OS Thread Tasks & Structured TaskGroup
+ * ========================================================================= */
+struct QudsTaskData {
+    pthread_t thread;
+    pthread_mutex_t mtx;
+    uint32_t rc;
+    bool joined;
+    QudsTaskEntryFn fn;
+    void *env;
+    QudsTaskDropEnvFn drop_env;
+    int64_t result;
+};
+
+static void *quds_task_trampoline(void *arg) {
+    QudsTaskData *d = (QudsTaskData *)arg;
+    d->result = d->fn(d->env);
+    if (d->env && d->drop_env) {
+        d->drop_env(d->env);
+        d->env = NULL;
+    }
+    return NULL;
+}
+
+QudsTask quds_task_spawn(QudsTaskEntryFn fn, void *env, QudsTaskDropEnvFn drop_env) {
+    QudsTaskData *d = (QudsTaskData *)quds_rt_alloc(sizeof(QudsTaskData));
+    pthread_mutex_init(&d->mtx, NULL);
+    d->rc = 1;
+    d->joined = false;
+    d->fn = fn;
+    d->env = env;
+    d->drop_env = drop_env;
+    d->result = 0;
+    if (pthread_create(&d->thread, NULL, quds_task_trampoline, d) != 0) {
+        fprintf(stderr, "quds_rt: pthread_create failed\n");
+        abort();
+    }
+    QudsTask t = { d };
+    return t;
+}
+
+QudsTask quds_task_retain(QudsTask t) {
+    if (!t.ptr) return t;
+    pthread_mutex_lock(&t.ptr->mtx);
+    t.ptr->rc++;
+    pthread_mutex_unlock(&t.ptr->mtx);
+    return t;
+}
+
+int64_t quds_task_join(QudsTask t) {
+    if (!t.ptr) return 0;
+    pthread_mutex_lock(&t.ptr->mtx);
+    bool do_join = !t.ptr->joined;
+    if (do_join) t.ptr->joined = true;
+    pthread_mutex_unlock(&t.ptr->mtx);
+    if (do_join) {
+        pthread_join(t.ptr->thread, NULL);
+    }
+    return t.ptr->result;
+}
+
+void quds_task_release(QudsTask t) {
+    if (!t.ptr) return;
+    pthread_mutex_lock(&t.ptr->mtx);
+    uint32_t rem = --t.ptr->rc;
+    bool need_join = (rem == 0 && !t.ptr->joined);
+    if (need_join) t.ptr->joined = true;
+    pthread_mutex_unlock(&t.ptr->mtx);
+    if (rem == 0) {
+        if (need_join) pthread_join(t.ptr->thread, NULL);
+        pthread_mutex_destroy(&t.ptr->mtx);
+        quds_rt_free(t.ptr, sizeof(QudsTaskData));
+    }
+}
+
+QudsTaskGroup quds_task_group_new(void) {
+    QudsTaskGroup g = { NULL, 0, 0 };
+    return g;
+}
+
+void quds_task_group_spawn(QudsTaskGroup *g, QudsTaskEntryFn fn, void *env, QudsTaskDropEnvFn drop_env) {
+    if (g->count >= g->cap) {
+        size_t oc = g->cap;
+        size_t nc = oc ? oc * 2 : 8;
+        g->tasks = (QudsTask *)quds_rt_realloc(g->tasks, sizeof(QudsTask) * oc, sizeof(QudsTask) * nc);
+        g->cap = nc;
+    }
+    g->tasks[g->count++] = quds_task_spawn(fn, env, drop_env);
+}
+
+void quds_task_group_wait_all(QudsTaskGroup *g) {
+    for (size_t i = 0; i < g->count; i++) {
+        quds_task_join(g->tasks[i]);
+        quds_task_release(g->tasks[i]);
+    }
+    if (g->tasks) {
+        quds_rt_free(g->tasks, sizeof(QudsTask) * g->cap);
+        g->tasks = NULL;
+    }
+    g->count = 0;
+    g->cap = 0;
+}
+
+/* =========================================================================
+ * Phase 4: CLI Arguments, Extended String Helpers & File System I/O
+ * ========================================================================= */
+static int g_cli_argc = 0;
+static char **g_cli_argv = NULL;
+
+void quds_rt_init_args(int argc, char **argv) {
+    g_cli_argc = argc;
+    g_cli_argv = argv;
+}
+
+int64_t quds_cli_argc(void) {
+    return (int64_t)g_cli_argc;
+}
+
+QudsString quds_cli_arg(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)g_cli_argc || !g_cli_argv) {
+        return quds_str_lit("", 0);
+    }
+    const char *s = g_cli_argv[idx];
+    return quds_str_from_utf8(s, (int64_t)strlen(s));
+}
+
+int64_t quds_str_byte_at(const char *file, uint32_t line, QudsString s, int64_t idx) {
+    int64_t len = quds_str_len(s);
+    quds_check_bounds(file, line, idx, len);
+    return (int64_t)(unsigned char)quds_str_data(&s)[idx];
+}
+
+QudsString quds_str_slice(QudsString s, int64_t start, int64_t end) {
+    int64_t len = quds_str_len(s);
+    if (start < 0) start = 0;
+    if (end > len) end = len;
+    if (start >= end) return quds_str_lit("", 0);
+    return quds_str_from_utf8(quds_str_data(&s) + start, end - start);
+}
+
+QudsString quds_str_from_byte(int64_t b) {
+    char c = (char)(b & 0xFF);
+    return quds_str_from_utf8(&c, 1);
+}
+
+int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from) {
+    int64_t slen = quds_str_len(s);
+    int64_t nlen = quds_str_len(sub);
+    if (from < 0) from = 0;
+    if (nlen == 0) return from <= slen ? from : -1;
+    if (from + nlen > slen) return -1;
+    const char *sd = quds_str_data(&s);
+    const char *nd = quds_str_data(&sub);
+    for (int64_t i = from; i <= slen - nlen; i++) {
+        if (memcmp(sd + i, nd, (size_t)nlen) == 0) return i;
+    }
+    return -1;
+}
+
+QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s) {
+    int64_t slen = quds_str_len(s);
+    int64_t olen = quds_str_len(old_s);
+    int64_t nlen = quds_str_len(new_s);
+    if (olen == 0 || slen == 0) return quds_str_from_utf8(quds_str_data(&s), slen);
+    const char *sd = quds_str_data(&s);
+    const char *od = quds_str_data(&old_s);
+    const char *nd = quds_str_data(&new_s);
+
+    size_t cap = (size_t)slen + 32;
+    size_t out_len = 0;
+    char *buf = (char *)quds_rt_alloc(cap);
+    int64_t i = 0;
+    while (i < slen) {
+        if (i <= slen - olen && memcmp(sd + i, od, (size_t)olen) == 0) {
+            if (out_len + (size_t)nlen + 1 > cap) {
+                size_t nc = (out_len + (size_t)nlen + 1) * 2;
+                buf = (char *)quds_rt_realloc(buf, cap, nc);
+                cap = nc;
+            }
+            if (nlen > 0) memcpy(buf + out_len, nd, (size_t)nlen);
+            out_len += (size_t)nlen;
+            i += olen;
+        } else {
+            if (out_len + 2 > cap) {
+                size_t nc = cap * 2;
+                buf = (char *)quds_rt_realloc(buf, cap, nc);
+                cap = nc;
+            }
+            buf[out_len++] = sd[i++];
+        }
+    }
+    QudsString res = quds_str_from_utf8(buf, (int64_t)out_len);
+    quds_rt_free(buf, cap);
+    return res;
+}
+
+QudsString quds_str_trim(QudsString s) {
+    int64_t len = quds_str_len(s);
+    const char *d = quds_str_data(&s);
+    int64_t start = 0, end = len;
+    while (start < end && (d[start] == ' ' || d[start] == '\t' || d[start] == '\r' || d[start] == '\n')) start++;
+    while (end > start && (d[end - 1] == ' ' || d[end - 1] == '\t' || d[end - 1] == '\r' || d[end - 1] == '\n')) end--;
+    return quds_str_from_utf8(d + start, end - start);
+}
+
+bool quds_str_parse_i64(QudsString s, int64_t *out_val) {
+    int64_t len = quds_str_len(s);
+    const char *d = quds_str_data(&s);
+    int64_t i = 0;
+    while (i < len && (d[i] == ' ' || d[i] == '\t')) i++;
+    if (i >= len) return false;
+    bool neg = false;
+    if (d[i] == '-') { neg = true; i++; }
+    else if (d[i] == '+') { i++; }
+    if (i >= len || d[i] < '0' || d[i] > '9') return false;
+    uint64_t acc = 0;
+    while (i < len && d[i] >= '0' && d[i] <= '9') {
+        acc = acc * 10 + (uint64_t)(d[i] - '0');
+        i++;
+    }
+    while (i < len && (d[i] == ' ' || d[i] == '\t')) i++;
+    if (i != len) return false;
+    if (out_val) *out_val = neg ? -(int64_t)acc : (int64_t)acc;
+    return true;
+}
+
+QudsString quds_fs_read_file(QudsString path, bool *out_ok) {
+    const char *p = quds_str_cstr(&path);
+    FILE *fp = fopen(p, "rb");
+    if (!fp) {
+        if (out_ok) *out_ok = false;
+        return quds_str_lit("", 0);
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (out_ok) *out_ok = false;
+        return quds_str_lit("", 0);
+    }
+    long sz = ftell(fp);
+    if (sz < 0) {
+        fclose(fp);
+        if (out_ok) *out_ok = false;
+        return quds_str_lit("", 0);
+    }
+    rewind(fp);
+    char *buf = (char *)quds_rt_alloc((size_t)sz + 1);
+    size_t rd = sz > 0 ? fread(buf, 1, (size_t)sz, fp) : 0;
+    fclose(fp);
+    buf[rd] = '\0';
+    QudsString res = quds_str_from_utf8(buf, (int64_t)rd);
+    quds_rt_free(buf, (size_t)sz + 1);
+    if (out_ok) *out_ok = true;
+    return res;
+}
+
+bool quds_fs_write_file(QudsString path, QudsString content) {
+    const char *p = quds_str_cstr(&path);
+    FILE *fp = fopen(p, "wb");
+    if (!fp) return false;
+    int64_t len = quds_str_len(content);
+    size_t wr = len > 0 ? fwrite(quds_str_data(&content), 1, (size_t)len, fp) : 0;
+    fclose(fp);
+    return wr == (size_t)len;
+}
+
+bool quds_fs_exists(QudsString path) {
+    struct stat st;
+    return stat(quds_str_cstr(&path), &st) == 0;
+}
+
+bool quds_fs_remove(QudsString path) {
+    return remove(quds_str_cstr(&path)) == 0;
 }

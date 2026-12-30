@@ -24,14 +24,18 @@ make test
 ./build/quds run examples/hello.quds
 ./build/quds emit-c examples/hello.quds
 ./build/quds build examples/hello.quds -o build/hello --debug
+./build/quds test tests/stdlib_test.quds
+./build/quds fmt examples/hello.quds
+./build/quds init my_app
+./build/quds lsp
 ```
 
 ## Status
 
 - **Phase 0 (Formal Specifications):** Complete.
 - **Phase 1 (Pure C11 Vertical Slice — `qudsc` v0.1):** Complete.
-- **Phase 2 (Ownership Engine, SSO UTF-8 Strings, Monomorphized Generics, `List`/`Map`, `Optional`, `Result`/`?`/`try`/`catch`, `defer`, `Arena`, `@noalloc`, `--memory-report`):** Complete and verified (10/10 unit + ASan/UBSan, 41/41 E2E with zero leaks).
-- **Phase 3 (Classes + RC/ORC + `weak`, `interface`, `extends`, `sealed`/`match`, closures + `capture`, `extern "C"` + `unsafe:` + `quds bindgen`, incremental `.quds_cache`, `--profile`, GDB/LLDB pretty-printers):** Complete and verified (12/12 unit + ASan/UBSan, 61/61 E2E with zero leaks).
-- **Phase 4 (Concurrency `async`/`await`/threads/`Mutex`/`Channel`, `use` modules & stdlib, `quds test`/`fmt`/`lsp`/`quds.toml`, self-hosting bootstrap):** Next.
+- **Phase 2 (Ownership Engine, SSO UTF-8 Strings, Monomorphized Generics, `List`/`Map`, `Optional`, `Result`/`?`/`try`/`catch`, `defer`, `Arena`, `@noalloc`, `--memory-report`):** Complete.
+- **Phase 3 (Classes + RC/ORC + `weak`, `interface`, `extends`, `sealed`/`match`, closures + `capture`, `extern "C"` + `unsafe:` + `quds bindgen`, incremental `.quds_cache`, `--profile`, GDB/LLDB pretty-printers):** Complete.
+- **Phase 4 (Stackless `async`/`await` C11 state machines, OS threads/`task_group`/`Mutex`/`Channel`, `use` modules & stdlib `std/{math,fs,json,testing}`, `quds test`/`fmt`/`init`/`quds.toml`/`lsp`, and Stage-1→Stage-2 self-hosting bootstrap in `selfhost/quds_mini.quds`):** Complete and verified (**14/14 unit + ASan/UBSan**, **76/76 E2E** with zero leaks, **CMake/CTest 1/1**).
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the exact scope implemented and planned in each milestone.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the full milestone breakdown and verification gates.

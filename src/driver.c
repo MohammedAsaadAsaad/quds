@@ -6,9 +6,12 @@
 #include "codegen_c.h"
 #include "diag.h"
 #include "lexer.h"
+#include "lsp.h"
+#include "module.h"
 #include "parser.h"
 #include "sema.h"
 #include "source.h"
+#include "tools.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -92,6 +95,18 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     if (opts->command == CMD_BINDGEN) {
         return quds_bindgen_run(opts->input_path, opts->bindgen_include, opts->output_path);
     }
+    if (opts->command == CMD_FMT) {
+        return quds_fmt_run(opts->input_path, opts->fmt_write);
+    }
+    if (opts->command == CMD_LSP) {
+        return quds_lsp_run();
+    }
+    if (opts->command == CMD_INIT) {
+        return quds_init_run(opts->input_path);
+    }
+    if (opts->command == CMD_TEST) {
+        return quds_test_run(opts->input_path, opts);
+    }
 
     QudsSource src;
     if (!quds_source_from_file(&src, opts->input_path)) {
@@ -111,6 +126,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     QudsProgram prog;
     memset(&prog, 0, sizeof(prog));
     if (ok) ok = quds_parse(&tokens, &arena, &diags, &prog);
+    if (ok) ok = quds_load_modules(&prog, opts->input_path, &arena, &diags);
     if (ok) ok = quds_sema_check(&prog, &arena, &diags);
 
     if (diags.count > 0) quds_diag_print(&diags, &src, stderr);
@@ -186,6 +202,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         QudsBuf link_flags;
         quds_buf_init(&link_flags);
+        quds_buf_append(&link_flags, " -pthread");
         bool has_m = false;
         for (size_t i = 0; i < opts->link_lib_count; i++) {
             if (strcmp(opts->link_libs[i], "m") == 0) has_m = true;
@@ -222,7 +239,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                 QudsBuf cmd;
                 quds_buf_init(&cmd);
                 quds_buf_appendf(&cmd,
-                                 "%s -std=c11 -Wall -Wextra -Werror %s %s %s -I'%s' -c '%s' -o '%s'",
+                                 "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s' -c '%s' -o '%s'",
                                  cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
                                  rt_dir, rt_c_path, rt_obj);
                 exit_code = run_shell_exit_code(cmd.data);
@@ -237,7 +254,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                     QudsBuf cmd;
                     quds_buf_init(&cmd);
                     quds_buf_appendf(&cmd,
-                                     "%s -std=c11 -Wall -Wextra -Werror %s %s %s -I'%s' -c '%s' -o '%s'",
+                                     "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s' -c '%s' -o '%s'",
                                      cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
                                      rt_dir, c_path, mod_obj);
                     exit_code = run_shell_exit_code(cmd.data);
@@ -265,7 +282,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                 QudsBuf cmd;
                 quds_buf_init(&cmd);
                 quds_buf_appendf(&cmd,
-                                 "%s -std=c11 -Wall -Wextra -Werror %s %s %s -I'%s' '%s' '%s/quds_rt.c' -o '%s'%s",
+                                 "%s -std=c11 -pthread -Wall -Wextra -Werror %s %s %s -I'%s' '%s' '%s/quds_rt.c' -o '%s'%s",
                                  cc, opt_flags, san_flags, target_flag.data ? target_flag.data : "",
                                  rt_dir, c_path, rt_dir, bin_path,
                                  link_flags.data ? link_flags.data : "");

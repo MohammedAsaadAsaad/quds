@@ -1,0 +1,190 @@
+# Native Quds Self-Hosting Bootstrap Compiler (Stage-1, written in Quds itself!)
+# Compiles a core subset of Quds (.quds) -> portable warning-free ISO C11 (.c)
+
+use std/fs
+
+is_ident_char(b: int) -> bool:
+  if b >= 97 and b <= 122: return true
+  if b >= 65 and b <= 90: return true
+  if b >= 48 and b <= 57: return true
+  if b == 95: return true
+  return false
+
+count_indent(line: String) -> int:
+  var i = 0
+  while i < line.byteLength:
+    b = line.byteAt(i)
+    if b == 32:
+      i += 1
+    else:
+      break
+  return i
+
+split_lines(src: String) -> List<String>:
+  var out: List<String> = []
+  var start = 0
+  var i = 0
+  while i < src.byteLength:
+    if src.byteAt(i) == 10:
+      var end = i
+      if end > start and src.byteAt(end - 1) == 13:
+        end -= 1
+      out.add(src.slice(start, end))
+      start = i + 1
+    i += 1
+  if start <= src.byteLength:
+    out.add(src.slice(start, src.byteLength))
+  return out
+
+translate_params(raw_params: String) -> String:
+  p = raw_params.trim()
+  if p.byteLength == 0:
+    return "void"
+  var out = ""
+  var pos = 0
+  var first = true
+  while pos < p.byteLength:
+    var comma = p.indexOf(",", pos)
+    if comma < 0:
+      comma = p.byteLength
+    seg = p.slice(pos, comma).trim()
+    colon = seg.indexOf(":", 0)
+    if colon > 0:
+      pname = seg.slice(0, colon).trim()
+      if not first:
+        out += ", "
+      out += "int64_t {pname}"
+      first = false
+    pos = comma + 1
+  return out
+
+find_assign_op(line: String) -> int:
+  var i = 0
+  var in_str = false
+  while i < line.byteLength:
+    b = line.byteAt(i)
+    if b == 34:
+      in_str = not in_str
+    if not in_str and b == 61:
+      prev = if i > 0: line.byteAt(i - 1) else: 0
+      next = if i + 1 < line.byteLength: line.byteAt(i + 1) else: 0
+      if prev != 61 and prev != 33 and prev != 60 and prev != 62 and prev != 43 and prev != 45 and prev != 42 and next != 61:
+        return i
+    i += 1
+  return -1
+
+compile_quds_to_c(src: String) -> String:
+  lines = split_lines(src)
+  var c = "/* Compiled by Quds Self-Hosting Bootstrap Compiler (selfhost/quds_mini.quds) */\n"
+  c += "#include <inttypes.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n\n"
+
+  var indent_stack: List<int> = [0]
+  var in_main = false
+  var in_fn = false
+
+  var li = 0
+  while li < lines.length:
+    raw = lines[li]
+    trimmed = raw.trim()
+    li += 1
+    if trimmed.byteLength == 0 or trimmed.startsWith("#"):
+      continue
+
+    ind = count_indent(raw)
+    while indent_stack.length > 1 and ind < indent_stack[indent_stack.length - 1]:
+      indent_stack.pop()
+      if indent_stack.length == 1 and in_fn:
+        if in_main:
+          c += "    return 0;\n"
+          in_main = false
+        c += "\}\n\n"
+        in_fn = false
+      else:
+        c += "    \}\n"
+
+    # Top-level function header: name(params) [-> int]:
+    if ind == 0 and trimmed.endsWith(":"):
+      lp = trimmed.indexOf("(", 0)
+      rp = trimmed.indexOf(")", 0)
+      if lp > 0 and rp > lp:
+        fname = trimmed.slice(0, lp).trim()
+        params = translate_params(trimmed.slice(lp + 1, rp))
+        if fname == "main":
+          c += "int main(void) \{\n"
+          in_main = true
+        else:
+          arrow = trimmed.indexOf("->", rp)
+          ret_ty = if arrow > 0: "int64_t" else: "void"
+          c += "static {ret_ty} {fname}({params}) \{\n"
+          in_main = false
+        in_fn = true
+        indent_stack.add(2)
+        continue
+
+    # Inside function statements
+    if trimmed.startsWith("if ") and trimmed.endsWith(":"):
+      cond = trimmed.slice(3, trimmed.byteLength - 1).trim()
+      c += "    if ({cond}) \{\n"
+      indent_stack.add(ind + 2)
+    else if trimmed == "else:":
+      c += "    else \{\n"
+      indent_stack.add(ind + 2)
+    else if trimmed.startsWith("while ") and trimmed.endsWith(":"):
+      cond = trimmed.slice(6, trimmed.byteLength - 1).trim()
+      c += "    while ({cond}) \{\n"
+      indent_stack.add(ind + 2)
+    else if trimmed.startsWith("return "):
+      expr = trimmed.slice(7, trimmed.byteLength).trim()
+      c += "    return {expr};\n"
+    else if trimmed.startsWith("print "):
+      expr = trimmed.slice(6, trimmed.byteLength).trim()
+      if expr.startsWith("\""):
+        c += "    printf(\"%s\\n\", {expr});\n"
+      else:
+        c += "    printf(\"%\" PRId64 \"\\n\", (int64_t)({expr}));\n"
+    else if trimmed.startsWith("var "):
+      rest = trimmed.slice(4, trimmed.byteLength).trim()
+      eq = find_assign_op(rest)
+      if eq > 0:
+        lhs = rest.slice(0, eq).trim()
+        rhs = rest.slice(eq + 1, rest.byteLength).trim()
+        c += "    int64_t {lhs} = {rhs};\n"
+    else:
+      eq = find_assign_op(trimmed)
+      if eq > 0:
+        lhs = trimmed.slice(0, eq).trim()
+        rhs = trimmed.slice(eq + 1, trimmed.byteLength).trim()
+        if lhs.startsWith("set "):
+          actual = lhs.slice(4, lhs.byteLength).trim()
+          c += "    {actual} = {rhs};\n"
+        else:
+          c += "    int64_t {lhs} = {rhs};\n"
+      else:
+        c += "    {trimmed};\n"
+
+  while indent_stack.length > 1:
+    indent_stack.pop()
+    if indent_stack.length == 1 and in_fn:
+      if in_main:
+        c += "    return 0;\n"
+        in_main = false
+      c += "\}\n\n"
+      in_fn = false
+    else:
+      c += "    \}\n"
+
+  return c
+
+main():
+  if cli_argc() < 3:
+    print "usage: quds_stage1 <input.quds> <output.c>"
+    return
+  in_path = cli_arg(1)
+  out_path = cli_arg(2)
+  try:
+    src = read_text(in_path)?
+    c_code = compile_quds_to_c(src)
+    write_text(out_path, c_code)?
+    print "Stage-1 Quds compiler emitted {out_path}"
+  catch err:
+    panic err

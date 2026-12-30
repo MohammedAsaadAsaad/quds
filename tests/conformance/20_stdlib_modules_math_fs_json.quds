@@ -1,0 +1,36 @@
+# Phase 4 Conformance: Module imports (`use`) and Standard Library (`std/math`, `std/fs`, `std/json`)
+
+use std/math
+use std/fs
+use std/json
+
+main():
+  print math_gcd(48, 18)
+  print math_pow(2, 10)
+  print math_sqrt(81.0)
+
+  # JSON serialization & parsing round-trip
+  j_null = json_stringify(JsonNull)
+  j_bool = json_stringify(JsonBool(true))
+  j_int = json_stringify(JsonInt(2026))
+  j_str = json_stringify(JsonStr("Quds"))
+  print "{j_null},{j_bool},{j_int},{j_str}"
+
+  parsed = try json_parse_scalar("  1234  ") else JsonInt(-1)
+  print match parsed:
+    JsonNull => 0
+    JsonBool(b) => if b: 1 else: 0
+    JsonInt(n) => n
+    JsonStr(s) => s.byteLength
+
+  # Real File System write -> exists -> read -> delete
+  tmp = "/tmp/quds_phase4_fs_test.txt"
+  try:
+    write_text(tmp, "Native Quds FS OK")?
+    print file_exists(tmp)
+    loaded = read_text(tmp)?
+    print loaded
+    print delete_file(tmp)
+    print file_exists(tmp)
+  catch err:
+    panic err

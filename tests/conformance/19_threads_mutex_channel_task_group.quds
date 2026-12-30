@@ -1,0 +1,24 @@
+# Phase 4 Conformance: OS threads, Mutex, bounded Channel, and structured task_group
+
+main():
+  counter = Mutex(0)
+  task_group g:
+    g.spawn(capture(counter) () -> int => counter.add(10))
+    g.spawn(capture(counter) () -> int => counter.add(20))
+    g.spawn(capture(counter) () -> int => counter.add(30))
+    g.spawn(capture(counter) () -> int => counter.add(40))
+  # All 4 threads are guaranteed joined upon exiting task_group!
+  print counter.get()
+
+  ch = Channel(2)
+  producer = spawn capture(ch) () -> int => if ch.send(11) and ch.send(22) and ch.send(33): 3 else: 0
+  var total = 0
+  var count = 0
+  while count < 3:
+    if let v = ch.recv():
+      total += v
+      count += 1
+  ch.close()
+  sent = producer.join()
+  print sent
+  print total

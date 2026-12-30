@@ -1,0 +1,23 @@
+# Phase 4 Conformance: Stackless C11 async/await state machines
+
+async compute_step(n: int) -> int:
+  y1 = await async_yield()
+  y2 = await async_yield()
+  return n * 2 + y1 + y2
+
+async pipeline(seed: int) -> int:
+  a = await compute_step(seed)
+  b = await compute_step(a)
+  return b + 10
+
+async greet_async(city: String) -> String:
+  y = await async_yield()
+  return "{city}:{y}"
+
+main():
+  r1 = await compute_step(5)
+  print r1
+  r2 = await pipeline(3)
+  print r2
+  msg = await greet_async("Al-Quds")
+  print msg

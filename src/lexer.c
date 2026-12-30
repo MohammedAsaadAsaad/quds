@@ -212,6 +212,11 @@ static QudsTokenKind classify_keyword(QudsStrView sv) {
     if (quds_sv_eq_cstr(sv, "extern")) return TOK_KW_EXTERN;
     if (quds_sv_eq_cstr(sv, "unsafe")) return TOK_KW_UNSAFE;
     if (quds_sv_eq_cstr(sv, "header")) return TOK_KW_HEADER;
+    if (quds_sv_eq_cstr(sv, "use")) return TOK_KW_USE;
+    if (quds_sv_eq_cstr(sv, "async")) return TOK_KW_ASYNC;
+    if (quds_sv_eq_cstr(sv, "await")) return TOK_KW_AWAIT;
+    if (quds_sv_eq_cstr(sv, "spawn")) return TOK_KW_SPAWN;
+    if (quds_sv_eq_cstr(sv, "task_group")) return TOK_KW_TASK_GROUP;
     if (quds_sv_eq_cstr(sv, "mut")) return TOK_KW_MUT;
     if (quds_sv_eq_cstr(sv, "take")) return TOK_KW_TAKE;
     if (quds_sv_eq_cstr(sv, "move")) return TOK_KW_MOVE;
@@ -663,6 +668,11 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_KW_EXTERN: return "extern";
         case TOK_KW_UNSAFE: return "unsafe";
         case TOK_KW_HEADER: return "header";
+        case TOK_KW_USE: return "use";
+        case TOK_KW_ASYNC: return "async";
+        case TOK_KW_AWAIT: return "await";
+        case TOK_KW_SPAWN: return "spawn";
+        case TOK_KW_TASK_GROUP: return "task_group";
         case TOK_KW_MUT: return "mut";
         case TOK_KW_TAKE: return "take";
         case TOK_KW_MOVE: return "move";

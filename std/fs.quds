@@ -1,0 +1,13 @@
+# Native Quds Standard Library — std/fs
+
+read_text(path: String) -> Result<String, String>:
+  return fs_read(path)
+
+write_text(path: String, content: String) -> Result<bool, String>:
+  return fs_write(path, content)
+
+file_exists(path: String) -> bool:
+  return fs_exists(path)
+
+delete_file(path: String) -> bool:
+  return fs_remove(path)

@@ -311,7 +311,7 @@ static int test_codegen_c11_golden_patterns(void) {
     ASSERT_TRUE(strstr(c_out.data, "quds_t_Point * quds_v_p_") != NULL);
     ASSERT_TRUE(strstr(c_out.data, "#line ") != NULL);
     ASSERT_TRUE(strstr(c_out.data, "\"test.quds\"") != NULL);
-    ASSERT_TRUE(strstr(c_out.data, "int main(void)") != NULL);
+    ASSERT_TRUE(strstr(c_out.data, "int main(int argc, char **argv)") != NULL);
 
     quds_buf_free(&c_out);
     quds_diag_free(&diags);
@@ -560,6 +560,118 @@ static int test_phase3_sema_acyclicity_match_unsafe_and_interfaces(void) {
     return 1;
 }
 
+typedef struct TestWorkerCtx {
+    QudsMutex mtx;
+    QudsChannel ch;
+    int64_t val;
+} TestWorkerCtx;
+
+static int64_t test_mtx_worker(void *env) {
+    TestWorkerCtx *ctx = (TestWorkerCtx *)env;
+    for (int i = 0; i < 100; i++) {
+        quds_mutex_add(ctx->mtx, 1);
+    }
+    return 1;
+}
+
+static void test_mtx_worker_drop(void *env) {
+    TestWorkerCtx *ctx = (TestWorkerCtx *)env;
+    quds_mutex_release(ctx->mtx);
+    quds_rt_free(ctx, sizeof(TestWorkerCtx));
+}
+
+static int64_t test_chan_producer(void *env) {
+    TestWorkerCtx *ctx = (TestWorkerCtx *)env;
+    for (int64_t i = 1; i <= 5; i++) {
+        quds_chan_send(ctx->ch, i * 10);
+    }
+    quds_chan_close(ctx->ch);
+    return 5;
+}
+
+static void test_chan_producer_drop(void *env) {
+    TestWorkerCtx *ctx = (TestWorkerCtx *)env;
+    quds_chan_release(ctx->ch);
+    quds_rt_free(ctx, sizeof(TestWorkerCtx));
+}
+
+static int test_phase4_runtime_concurrency_and_async(void) {
+    QudsMemStats before = quds_rt_mem_stats();
+
+    /* 1. Cooperative async yield suspends with QUDS_POLL_PENDING before READY */
+    uint64_t polls_before = quds_async_polls_total();
+    int64_t res = 0;
+    quds_block_on(quds_async_yield_new(), &res);
+    ASSERT_EQ_INT(res, 1);
+    ASSERT_TRUE(quds_async_polls_total() >= polls_before + 2);
+
+    /* 2. Structured TaskGroup + Mutex across 4 OS threads (4 * 100 == 400) */
+    QudsMutex mtx = quds_mutex_new(0);
+    QudsTaskGroup grp = quds_task_group_new();
+    for (int i = 0; i < 4; i++) {
+        TestWorkerCtx *ctx = (TestWorkerCtx *)quds_rt_alloc(sizeof(TestWorkerCtx));
+        memset(ctx, 0, sizeof(*ctx));
+        ctx->mtx = quds_mutex_retain(mtx);
+        quds_task_group_spawn(&grp, test_mtx_worker, ctx, test_mtx_worker_drop);
+    }
+    quds_task_group_wait_all(&grp);
+    ASSERT_EQ_INT(quds_mutex_get(mtx), 400);
+    quds_mutex_release(mtx);
+
+    /* 3. Bounded Channel(2) producer/consumer across OS threads */
+    QudsChannel ch = quds_chan_new(2);
+    TestWorkerCtx *pctx = (TestWorkerCtx *)quds_rt_alloc(sizeof(TestWorkerCtx));
+    memset(pctx, 0, sizeof(*pctx));
+    pctx->ch = quds_chan_retain(ch);
+    QudsTask prod = quds_task_spawn(test_chan_producer, pctx, test_chan_producer_drop);
+    int64_t sum = 0, v = 0;
+    while (quds_chan_recv(ch, &v)) sum += v;
+    ASSERT_EQ_INT(quds_task_join(prod), 5);
+    ASSERT_EQ_INT(sum, 150);
+    quds_task_release(prod);
+    quds_chan_release(ch);
+
+    ASSERT_EQ_INT(quds_rt_mem_stats().live_allocs, before.live_allocs);
+    return 1;
+}
+
+static int test_phase4_sema_async_and_spawn_errors(void) {
+    /* 1. Async function lowers to C11 state machine struct + switch(sm->base.state) */
+    {
+        const char *code =
+            "async async_step(x: int) -> int:\n"
+            "  y = await async_yield()\n"
+            "  return x + y\n"
+            "main():\n"
+            "  print await async_step(41)\n";
+        QudsDiagList diags; quds_diag_init(&diags);
+        QudsBuf c_out; quds_buf_init(&c_out);
+        ASSERT_TRUE(compile_snippet(code, &diags, &c_out));
+        ASSERT_TRUE(strstr(c_out.data, "typedef struct quds_sm_async_step") != NULL);
+        ASSERT_TRUE(strstr(c_out.data, "switch (sm->base.state)") != NULL);
+        ASSERT_TRUE(strstr(c_out.data, "quds_block_on(") != NULL);
+        quds_buf_free(&c_out);
+        quds_diag_free(&diags);
+    }
+    /* 2. E273: await on non-Future */
+    {
+        const char *code = "main():\n  x = await 42\n  print x\n";
+        QudsDiagList diags; quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E273"));
+        quds_diag_free(&diags);
+    }
+    /* 3. E272: spawn on wrong closure signature */
+    {
+        const char *code = "main():\n  t = spawn ((x: int) -> int => x)\n  print t.join()\n";
+        QudsDiagList diags; quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E272"));
+        quds_diag_free(&diags);
+    }
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -573,6 +685,8 @@ int main(void) {
     RUN_TEST(test_phase2_ownership_move_noalloc_and_try_errors);
     RUN_TEST(test_phase3_rc_weak_and_orc_cycle_collector);
     RUN_TEST(test_phase3_sema_acyclicity_match_unsafe_and_interfaces);
+    RUN_TEST(test_phase4_runtime_concurrency_and_async);
+    RUN_TEST(test_phase4_sema_async_and_spawn_errors);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

@@ -60,7 +60,7 @@ run_negative() {
     fi
 }
 
-echo "--- Phase 1, 2 & 3 Positive Conformance Tests (gcc+ASan/UBSan & clang + leak-check) ---"
+echo "--- Phase 1, 2, 3 & 4 Positive Conformance Tests (gcc+ASan/UBSan & clang + leak-check) ---"
 run_conformance "tests/conformance/01_bindings_and_scope.quds" "$(printf '99\n10\n20\n120')"
 run_conformance "tests/conformance/02_functions_and_recursion.quds" "$(printf 'mutual-ok\ntrue\nfalse\n13')"
 run_conformance "tests/conformance/03_control_flow_and_ranges.quds" "$(printf '15\n10\n30\n4\n16')"
@@ -78,6 +78,9 @@ run_conformance "tests/conformance/14_interfaces_and_inheritance.quds" "$(printf
 run_conformance "tests/conformance/15_sealed_and_match.quds" "$(printf '12\n12\n0\n7\nzero\none\nmany')"
 run_conformance "tests/conformance/16_closures_and_capture.quds" "$(printf '42\n50\n999\nQuds-Native')"
 run_conformance "tests/conformance/17_extern_c_and_unsafe.quds" "$(printf '5\n9')"
+run_conformance "tests/conformance/18_async_await_state_machines.quds" "$(printf '12\n28\nAl-Quds:1')"
+run_conformance "tests/conformance/19_threads_mutex_channel_task_group.quds" "$(printf '100\n3\n66')"
+run_conformance "tests/conformance/20_stdlib_modules_math_fs_json.quds" "$(printf '6\n1024\n9\nnull,true,2026,\"Quds\"\n1234\ntrue\nNative Quds FS OK\ntrue\nfalse')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -107,7 +110,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-echo "--- Phase 1, 2 & 3 Negative Diagnostic Tests ---"
+echo "--- Phase 1, 2, 3 & 4 Negative Diagnostic Tests ---"
 run_negative "tests/negative/01_immutable_reassign.quds" "E223"
 run_negative "tests/negative/02_shadow_required.quds" "E225"
 run_negative "tests/negative/03_missing_return.quds" "E236"
@@ -121,6 +124,9 @@ run_negative "tests/negative/10_immutable_list_add.quds" "E223"
 run_negative "tests/negative/11_non_exhaustive_match.quds" "E260"
 run_negative "tests/negative/12_extern_outside_unsafe.quds" "E261"
 run_negative "tests/negative/13_missing_iface_method.quds" "E262"
+run_negative "tests/negative/14_await_non_future.quds" "E273"
+run_negative "tests/negative/15_spawn_bad_closure.quds" "E272"
+run_negative "tests/negative/16_missing_module.quds" "E270"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'
@@ -180,6 +186,92 @@ else
     echo "  [FAIL] --emit-c --target missing target annotation"
     FAIL=$((FAIL + 1))
 fi
+
+echo "--- Phase 4 Tooling: quds test, quds fmt, quds init/quds.toml, quds lsp, Self-Hosting ---"
+# 1. quds test
+qtest_out=$($QUDS test tests/stdlib_test.quds --cc gcc)
+if printf '%s' "$qtest_out" | grep -q "Quds Test Summary: 2 passed, 0 failed"; then
+    echo "  [PASS] quds test discovers and executes @test functions (2/2 passed)"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] quds test failed"
+    printf '%s\n' "$qtest_out"
+    FAIL=$((FAIL + 1))
+fi
+
+# 2. quds fmt
+cat > build/messy.quds << 'EOF'
+add(a: int,b: int) -> int:
+    return a + b
+
+
+main():
+    print add(1,2)
+EOF
+fmt_out=$($QUDS_ASAN fmt build/messy.quds)
+expected_fmt="$(printf 'add(a: int, b: int) -> int:\n  return a + b\n\nmain():\n  print add(1, 2)')"
+assert_eq "quds fmt normalizes indentation, blank lines, and comma spacing" "$fmt_out" "$expected_fmt"
+
+# 3. quds init & quds.toml manifest build/run/test
+rm -rf build/demo_proj
+$QUDS_ASAN init build/demo_proj >/dev/null
+QUDS_ABS="$(pwd)/build/quds"
+QUDS_HOME_ABS="$(pwd)"
+proj_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --cc gcc)
+assert_eq "quds init + quds.toml auto-run" "$proj_out" "Hello from Quds project!"
+proj_test_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" test tests/basic_test.quds --cc gcc)
+if printf '%s' "$proj_test_out" | grep -q "Quds Test Summary: 1 passed, 0 failed"; then
+    echo "  [PASS] quds init scaffolded project passes quds test"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] scaffolded project quds test failed"
+    printf '%s\n' "$proj_test_out"
+    FAIL=$((FAIL + 1))
+fi
+
+# 4. quds lsp JSON-RPC 2.0 verification (initialize + didOpen real E223 diagnostic + hover + shutdown)
+lsp_out=$(python3 - << 'PY'
+import subprocess, json
+
+def frame(obj):
+    body = json.dumps(obj).encode("utf-8")
+    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+payload = b"".join([
+    frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}),
+    frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+        "textDocument": {"uri": "file:///demo.quds", "languageId": "quds", "version": 1,
+                         "text": "main():\n  x = 1\n  x = 2\n"}
+    }}),
+    frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {
+        "textDocument": {"uri": "file:///demo.quds"}, "position": {"line": 1, "character": 2}
+    }}),
+    frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown"}),
+    frame({"jsonrpc": "2.0", "method": "exit"}),
+])
+p = subprocess.run(["./build/quds_asan", "lsp"], input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+print(p.stdout.decode("utf-8"))
+PY
+)
+if printf '%s' "$lsp_out" | grep -q '"quds-lsp"' && \
+   printf '%s' "$lsp_out" | grep -q '"textDocument/publishDiagnostics"' && \
+   printf '%s' "$lsp_out" | grep -q '"code":"E223"' && \
+   printf '%s' "$lsp_out" | grep -q 'Quds Native'; then
+    echo "  [PASS] quds lsp JSON-RPC 2.0 (initialize, live E223 publishDiagnostics, hover, shutdown)"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] quds lsp output missing expected JSON-RPC responses"
+    printf '%s\n' "$lsp_out"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5. Self-Hosting Stage-1 -> Stage-2 Bootstrap Verification!
+$QUDS_ASAN build selfhost/quds_mini.quds -o build/quds_stage1 --sanitize --leak-check --cc gcc
+stage1_msg=$(./build/quds_stage1 selfhost/sample_input.quds build/stage2.c)
+gcc -std=c11 -Wall -Wextra -Werror build/stage2.c -o build/stage2_bin
+stage2_out=$(./build/stage2_bin)
+assert_eq "Self-Hosting Stage-1 -> Stage-2 Bootstrap (Quds compiler compiled & ran sample_input.quds)" \
+          "$stage2_out" "$(printf 'Bootstrapped from Quds!\n55\n55')"
 
 echo "--- GDB #line DWARF Debug Mapping & Pretty-Printer Verification ---"
 if command -v gdb >/dev/null 2>&1; then

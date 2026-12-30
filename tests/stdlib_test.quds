@@ -1,0 +1,19 @@
+# Native Quds test file executed via `quds test`
+
+use std/math
+use std/json
+use std/testing
+
+@test
+test_math_helpers():
+  assert_eq_int(math_abs(-42), 42, "abs")
+  assert_eq_int(math_gcd(54, 24), 6, "gcd")
+  assert_eq_int(math_pow(3, 4), 81, "pow")
+  assert_eq_int(math_clamp(15, 0, 10), 10, "clamp")
+
+@test
+test_json_helpers():
+  assert_eq_str(json_stringify(JsonNull), "null", "json null")
+  assert_eq_str(json_stringify(JsonBool(false)), "false", "json bool")
+  assert_eq_str(json_stringify(JsonInt(77)), "77", "json int")
+  assert_eq_str(json_stringify(JsonStr("Quds")), "\"Quds\"", "json str")

@@ -1,0 +1,39 @@
+# Native Quds Standard Library — std/json (ADT + serializer + parser)
+
+sealed JsonValue:
+  JsonNull
+  JsonBool(flag: bool)
+  JsonInt(num: int)
+  JsonStr(text: String)
+
+json_escape(s: String) -> String:
+  a = s.replace("\\", "\\\\")
+  b = a.replace("\"", "\\\"")
+  c = b.replace("\n", "\\n")
+  return c
+
+json_stringify(v: JsonValue) -> String:
+  return match v:
+    JsonNull => "null"
+    JsonBool(b) => if b: "true" else: "false"
+    JsonInt(n) => "{n}"
+    JsonStr(t) => "\"{json_escape(t)}\""
+
+json_kv(key: String, val: JsonValue) -> String:
+  return "\"{json_escape(key)}\":{json_stringify(val)}"
+
+json_parse_scalar(raw: String) -> Result<JsonValue, String>:
+  s = raw.trim()
+  if s == "null":
+    return Ok(JsonNull)
+  if s == "true":
+    return Ok(JsonBool(true))
+  if s == "false":
+    return Ok(JsonBool(false))
+  if s.byteLength >= 2 and s.startsWith("\"") and s.endsWith("\""):
+    inner = s.slice(1, s.byteLength - 1)
+    unesc = inner.replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\")
+    return Ok(JsonStr(unesc))
+  if let n = s.toInt():
+    return Ok(JsonInt(n))
+  return Error("invalid JSON scalar: {s}")

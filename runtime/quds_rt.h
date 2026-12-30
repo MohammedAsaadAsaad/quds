@@ -95,13 +95,15 @@ typedef struct QudsStringView {
 static inline QudsString quds_str_lit(const char *data, int64_t byte_len) {
     QudsString s;
     memset(&s, 0, sizeof(s));
-    if (byte_len <= QUDS_STR_SSO_MAX) {
+    if (byte_len < 0) byte_len = 0;
+    size_t ulen = (size_t)byte_len;
+    if (ulen <= QUDS_STR_SSO_MAX) {
         s.tag = 1;
-        s.inline_len = (uint8_t)byte_len;
-        if (byte_len > 0 && data) {
-            memcpy(s.u.sso, data, (size_t)byte_len);
+        s.inline_len = (uint8_t)ulen;
+        if (ulen > 0 && data) {
+            memcpy(s.u.sso, data, ulen);
         }
-        s.u.sso[byte_len] = '\0';
+        s.u.sso[ulen] = '\0';
     } else {
         s.tag = 0;
         s.u.lit.data = data ? data : "";
@@ -276,5 +278,100 @@ uint64_t quds_orc_cycles_freed(void);
 uint64_t quds_prof_now_ns(void);
 void quds_prof_record(const char *fn_name, uint64_t elapsed_ns);
 void quds_prof_dump(void);
+
+/* =========================================================================
+ * Phase 4: Concurrency (Threads, Mutex, Channel, TaskGroup) & Async Executor
+ * ========================================================================= */
+typedef enum QudsPollStatus {
+    QUDS_POLL_PENDING = 0,
+    QUDS_POLL_READY = 1
+} QudsPollStatus;
+
+typedef struct QudsAsyncFrame QudsAsyncFrame;
+typedef QudsPollStatus (*QudsPollFn)(QudsAsyncFrame *frame, void *out_val);
+typedef void (*QudsFrameDestroyFn)(QudsAsyncFrame *frame);
+
+struct QudsAsyncFrame {
+    int32_t state;
+    QudsPollFn poll;
+    QudsFrameDestroyFn destroy;
+};
+
+typedef struct QudsFuture {
+    QudsAsyncFrame *frame;
+} QudsFuture;
+
+void quds_block_on(QudsFuture fut, void *out_val);
+void quds_future_drop(QudsFuture fut);
+QudsFuture quds_async_yield_new(void);
+uint64_t quds_async_polls_total(void);
+void quds_sleep_ms(int64_t ms);
+
+typedef struct QudsMutexData QudsMutexData;
+typedef struct QudsMutex {
+    QudsMutexData *ptr;
+} QudsMutex;
+
+QudsMutex quds_mutex_new(int64_t init);
+QudsMutex quds_mutex_retain(QudsMutex m);
+void quds_mutex_release(QudsMutex m);
+int64_t quds_mutex_get(QudsMutex m);
+void quds_mutex_set(QudsMutex m, int64_t val);
+int64_t quds_mutex_add(QudsMutex m, int64_t delta);
+
+typedef struct QudsChannelData QudsChannelData;
+typedef struct QudsChannel {
+    QudsChannelData *ptr;
+} QudsChannel;
+
+QudsChannel quds_chan_new(int64_t capacity);
+QudsChannel quds_chan_retain(QudsChannel ch);
+void quds_chan_release(QudsChannel ch);
+bool quds_chan_send(QudsChannel ch, int64_t val);
+bool quds_chan_recv(QudsChannel ch, int64_t *out_val);
+void quds_chan_close(QudsChannel ch);
+
+typedef int64_t (*QudsTaskEntryFn)(void *env);
+typedef void (*QudsTaskDropEnvFn)(void *env);
+
+typedef struct QudsTaskData QudsTaskData;
+typedef struct QudsTask {
+    QudsTaskData *ptr;
+} QudsTask;
+
+QudsTask quds_task_spawn(QudsTaskEntryFn fn, void *env, QudsTaskDropEnvFn drop_env);
+QudsTask quds_task_retain(QudsTask t);
+void quds_task_release(QudsTask t);
+int64_t quds_task_join(QudsTask t);
+
+typedef struct QudsTaskGroup {
+    QudsTask *tasks;
+    size_t count;
+    size_t cap;
+} QudsTaskGroup;
+
+QudsTaskGroup quds_task_group_new(void);
+void quds_task_group_spawn(QudsTaskGroup *g, QudsTaskEntryFn fn, void *env, QudsTaskDropEnvFn drop_env);
+void quds_task_group_wait_all(QudsTaskGroup *g);
+
+/* =========================================================================
+ * Phase 4: CLI Arguments, Extended String Helpers & File System I/O
+ * ========================================================================= */
+void quds_rt_init_args(int argc, char **argv);
+int64_t quds_cli_argc(void);
+QudsString quds_cli_arg(int64_t idx);
+
+int64_t quds_str_byte_at(const char *file, uint32_t line, QudsString s, int64_t idx);
+QudsString quds_str_slice(QudsString s, int64_t start, int64_t end);
+QudsString quds_str_from_byte(int64_t b);
+int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from);
+QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s);
+QudsString quds_str_trim(QudsString s);
+bool quds_str_parse_i64(QudsString s, int64_t *out_val);
+
+QudsString quds_fs_read_file(QudsString path, bool *out_ok);
+bool quds_fs_write_file(QudsString path, QudsString content);
+bool quds_fs_exists(QudsString path);
+bool quds_fs_remove(QudsString path);
 
 #endif /* QUDS_RT_H */

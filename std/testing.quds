@@ -1,0 +1,13 @@
+# Native Quds Standard Library — std/testing
+
+assert_true(cond: bool, msg: String):
+  if not cond:
+    panic "assertion failed: {msg}"
+
+assert_eq_int(actual: int, expected: int, msg: String):
+  if actual != expected:
+    panic "assertion failed ({msg}): expected {expected}, got {actual}"
+
+assert_eq_str(actual: String, expected: String, msg: String):
+  if actual != expected:
+    panic "assertion failed ({msg}): expected '{expected}', got '{actual}'"

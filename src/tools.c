@@ -1,0 +1,322 @@
+#include "tools.h"
+
+#include "arena.h"
+#include "ast.h"
+#include "diag.h"
+#include "lexer.h"
+#include "module.h"
+#include "parser.h"
+#include "source.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* =========================================================================
+ * quds fmt — Deterministic Indentation & Whitespace Formatter
+ * ========================================================================= */
+int quds_fmt_run(const char *path, bool write_in_place) {
+    QudsSource src;
+    if (!quds_source_from_file(&src, path)) {
+        fprintf(stderr, "quds fmt: failed to read '%s'\n", path);
+        return 1;
+    }
+
+    QudsBuf out;
+    quds_buf_init(&out);
+
+    uint32_t raw_stack[256];
+    int stack_top = 0;
+    raw_stack[0] = 0;
+    bool prev_blank = true;
+
+    for (uint32_t ln = 1; ln <= src.line_count; ln++) {
+        QudsStrView lv = quds_source_line(&src, ln);
+        size_t len = lv.len;
+        while (len > 0 && (lv.data[len - 1] == '\r' || lv.data[len - 1] == '\n' ||
+                           lv.data[len - 1] == ' ' || lv.data[len - 1] == '\t')) {
+            len--;
+        }
+        size_t i = 0;
+        uint32_t raw_indent = 0;
+        while (i < len && (lv.data[i] == ' ' || lv.data[i] == '\t')) {
+            raw_indent += (lv.data[i] == '\t') ? 2 : 1;
+            i++;
+        }
+        if (i >= len) {
+            if (!prev_blank) {
+                quds_buf_push_char(&out, '\n');
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        if (raw_indent > raw_stack[stack_top]) {
+            if (stack_top + 1 < 255) raw_stack[++stack_top] = raw_indent;
+        } else {
+            while (stack_top > 0 && raw_indent < raw_stack[stack_top]) stack_top--;
+        }
+
+        for (int k = 0; k < stack_top * 2; k++) quds_buf_push_char(&out, ' ');
+
+        /* Normalize spacing outside strings/comments: trim extra internal spaces after ',' and ':' */
+        bool in_str = false;
+        for (size_t j = i; j < len; j++) {
+            char c = lv.data[j];
+            if (c == '"' && (j == i || lv.data[j - 1] != '\\')) in_str = !in_str;
+            if (!in_str && c == '#') {
+                quds_buf_append_n(&out, lv.data + j, len - j);
+                break;
+            }
+            if (!in_str && c == ',' && j + 1 < len && lv.data[j + 1] != ' ') {
+                quds_buf_push_char(&out, ',');
+                quds_buf_push_char(&out, ' ');
+                continue;
+            }
+            quds_buf_push_char(&out, c);
+        }
+        quds_buf_push_char(&out, '\n');
+    }
+
+    while (out.len >= 2 && out.data[out.len - 1] == '\n' && out.data[out.len - 2] == '\n') {
+        out.len--;
+        out.data[out.len] = '\0';
+    }
+
+    int rc = 0;
+    if (write_in_place) {
+        FILE *fp = fopen(path, "wb");
+        if (!fp) {
+            fprintf(stderr, "quds fmt: failed to write '%s'\n", path);
+            rc = 1;
+        } else {
+            fwrite(out.data, 1, out.len, fp);
+            fclose(fp);
+        }
+    } else {
+        fwrite(out.data, 1, out.len, stdout);
+    }
+
+    quds_buf_free(&out);
+    quds_source_free(&src);
+    return rc;
+}
+
+/* =========================================================================
+ * quds.toml Manifest Reader & `quds init`
+ * ========================================================================= */
+static void parse_toml_kv(const char *line, size_t len, const char *key, char *out, size_t cap) {
+    size_t klen = strlen(key);
+    size_t i = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i + klen > len || memcmp(line + i, key, klen) != 0) return;
+    i += klen;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i >= len || line[i] != '=') return;
+    i++;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i < len && line[i] == '"') {
+        i++;
+        size_t start = i;
+        while (i < len && line[i] != '"') i++;
+        size_t vlen = i - start;
+        if (vlen >= cap) vlen = cap - 1;
+        memcpy(out, line + start, vlen);
+        out[vlen] = '\0';
+    }
+}
+
+bool quds_toml_read(const char *toml_path, char *entry_out, size_t entry_cap,
+                    char *name_out, size_t name_cap) {
+    QudsSource src;
+    if (!quds_source_from_file(&src, toml_path)) return false;
+    if (entry_out && entry_cap > 0) entry_out[0] = '\0';
+    if (name_out && name_cap > 0) name_out[0] = '\0';
+    for (uint32_t ln = 1; ln <= src.line_count; ln++) {
+        QudsStrView lv = quds_source_line(&src, ln);
+        if (entry_out) parse_toml_kv(lv.data, lv.len, "entry", entry_out, entry_cap);
+        if (name_out) parse_toml_kv(lv.data, lv.len, "name", name_out, name_cap);
+    }
+    quds_source_free(&src);
+    return entry_out && entry_out[0] != '\0';
+}
+
+static bool write_str_file(const char *path, const char *content) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    fwrite(content, 1, strlen(content), fp);
+    fclose(fp);
+    return true;
+}
+
+int quds_init_run(const char *dir_or_name) {
+    const char *dir = (dir_or_name && dir_or_name[0]) ? dir_or_name : ".";
+    const char *proj_name = "quds_app";
+    if (strcmp(dir, ".") != 0) {
+        mkdir(dir, 0755);
+        const char *slash = strrchr(dir, '/');
+        proj_name = slash ? slash + 1 : dir;
+    }
+    char src_dir[512], tests_dir[512], toml_path[512], main_path[512], test_path[512];
+    snprintf(src_dir, sizeof(src_dir), "%s/src", dir);
+    snprintf(tests_dir, sizeof(tests_dir), "%s/tests", dir);
+    snprintf(toml_path, sizeof(toml_path), "%s/quds.toml", dir);
+    snprintf(main_path, sizeof(main_path), "%s/src/main.quds", dir);
+    snprintf(test_path, sizeof(test_path), "%s/tests/basic_test.quds", dir);
+
+    mkdir(src_dir, 0755);
+    mkdir(tests_dir, 0755);
+
+    char toml_buf[512];
+    snprintf(toml_buf, sizeof(toml_buf),
+             "[package]\n"
+             "name = \"%s\"\n"
+             "version = \"0.1.0\"\n"
+             "entry = \"src/main.quds\"\n",
+             proj_name);
+    if (!write_str_file(toml_path, toml_buf)) {
+        fprintf(stderr, "quds init: failed to write '%s'\n", toml_path);
+        return 1;
+    }
+    write_str_file(main_path,
+                   "main():\n"
+                   "  print \"Hello from Quds project!\"\n");
+    write_str_file(test_path,
+                   "use std/testing\n\n"
+                   "@test\n"
+                   "test_addition():\n"
+                   "  assert_eq_int(2 + 2, 4, \"2+2\")\n");
+    printf("Initialized Quds project '%s' in %s\n", proj_name, dir);
+    return 0;
+}
+
+/* =========================================================================
+ * quds test — Native Test Discovery & Runner
+ * ========================================================================= */
+static bool ends_with_cstr(const char *s, const char *suf) {
+    size_t sl = strlen(s), sufl = strlen(suf);
+    return sl >= sufl && strcmp(s + sl - sufl, suf) == 0;
+}
+
+static int run_single_test_file(const char *file_path, const QudsDriverOptions *base_opts,
+                                int *passed_out, int *failed_out) {
+    QudsSource src;
+    if (!quds_source_from_file(&src, file_path)) {
+        fprintf(stderr, "quds test: failed to read '%s'\n", file_path);
+        (*failed_out)++;
+        return 1;
+    }
+    QudsArena arena;
+    quds_arena_init(&arena, 32768);
+    QudsDiagList diags;
+    quds_diag_init(&diags);
+    QudsTokenList toks;
+    bool ok = quds_lex(&src, &arena, &diags, &toks);
+    QudsProgram prog;
+    memset(&prog, 0, sizeof(prog));
+    if (ok) ok = quds_parse(&toks, &arena, &diags, &prog);
+
+    if (!ok || quds_diag_has_errors(&diags)) {
+        quds_diag_print(&diags, &src, stderr);
+        (*failed_out)++;
+        quds_token_list_free(&toks);
+        quds_diag_free(&diags);
+        quds_arena_free(&arena);
+        quds_source_free(&src);
+        return 1;
+    }
+
+    QudsBuf runner;
+    quds_buf_init(&runner);
+    /* Append original test file contents (excluding any main) plus synthesized main calling test_*() */
+    size_t test_count = 0;
+    quds_buf_append_n(&runner, src.text, src.length);
+    quds_buf_append(&runner, "\n\nmain():\n");
+    for (size_t i = 0; i < prog.func_count; i++) {
+        const QudsFuncDecl *fn = prog.funcs[i];
+        if (fn->param_count == 0 && fn->name.len > 5 && memcmp(fn->name.data, "test_", 5) == 0) {
+            quds_buf_appendf(&runner, "  %.*s()\n", (int)fn->name.len, fn->name.data);
+            quds_buf_appendf(&runner, "  print \"  [TEST PASS] %.*s\"\n", (int)fn->name.len, fn->name.data);
+            test_count++;
+        }
+    }
+
+    int rc = 0;
+    if (test_count == 0) {
+        /* If no test_*() functions, run directly if file has main() */
+        bool has_main = false;
+        for (size_t i = 0; i < prog.func_count; i++) {
+            if (quds_sv_eq_cstr(prog.funcs[i]->name, "main")) has_main = true;
+        }
+        if (has_main) {
+            QudsDriverOptions opts = *base_opts;
+            opts.command = CMD_RUN;
+            opts.input_path = file_path;
+            opts.leak_check = true;
+            rc = quds_driver_run(&opts);
+            if (rc == 0) (*passed_out)++;
+            else (*failed_out)++;
+        }
+    } else {
+        char tmp_path[512];
+        snprintf(tmp_path, sizeof(tmp_path), "/tmp/quds_test_runner_%ld.quds", (long)getpid());
+        if (!write_str_file(tmp_path, runner.data)) {
+            (*failed_out)++;
+            rc = 1;
+        } else {
+            printf("Running %zu tests in %s:\n", test_count, file_path);
+            QudsDriverOptions opts = *base_opts;
+            opts.command = CMD_RUN;
+            opts.input_path = tmp_path;
+            opts.leak_check = true;
+            rc = quds_driver_run(&opts);
+            remove(tmp_path);
+            if (rc == 0) *passed_out += (int)test_count;
+            else *failed_out += (int)test_count;
+        }
+    }
+
+    quds_buf_free(&runner);
+    quds_token_list_free(&toks);
+    quds_diag_free(&diags);
+    quds_arena_free(&arena);
+    quds_source_free(&src);
+    return rc;
+}
+
+int quds_test_run(const char *target_path, const QudsDriverOptions *base_opts) {
+    const char *path = (target_path && target_path[0]) ? target_path : "tests";
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        fprintf(stderr, "quds test: path '%s' not found\n", path);
+        return 1;
+    }
+
+    int passed = 0, failed = 0;
+    if (S_ISREG(st.st_mode)) {
+        run_single_test_file(path, base_opts, &passed, &failed);
+    } else if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (!dir) {
+            fprintf(stderr, "quds test: failed to open directory '%s'\n", path);
+            return 1;
+        }
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ends_with_cstr(ent->d_name, ".quds")) {
+                char full[1024];
+                snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+                run_single_test_file(full, base_opts, &passed, &failed);
+            }
+        }
+        closedir(dir);
+    }
+
+    printf("Quds Test Summary: %d passed, %d failed\n", passed, failed);
+    return (failed == 0 && passed > 0) ? 0 : 1;
+}

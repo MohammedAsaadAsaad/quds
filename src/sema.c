@@ -215,6 +215,7 @@ static QudsStmt *clone_stmt(QudsArena *arena, const QudsStmt *st) {
         case STMT_RETURN: c->as.ret.value = clone_expr(arena, st->as.ret.value); break;
         case STMT_DEFER: c->as.defer_stmt.body = clone_block(arena, st->as.defer_stmt.body); break;
         case STMT_USING_ARENA: c->as.using_arena.body = clone_block(arena, st->as.using_arena.body); break;
+        case STMT_TASK_GROUP: c->as.task_group.body = clone_block(arena, st->as.task_group.body); break;
         case STMT_UNSAFE: c->as.unsafe_stmt.body = clone_block(arena, st->as.unsafe_stmt.body); break;
         case STMT_TRY_CATCH:
             c->as.try_catch.try_body = clone_block(arena, st->as.try_catch.try_body);
@@ -722,6 +723,17 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
             out = quds_type_result(s->arena, resolve_type_ref(s, &tr->type_args[0]), resolve_type_ref(s, &tr->type_args[1]));
             register_mono_res(s, out);
         }
+    } else if (quds_sv_eq_cstr(n, "Future")) {
+        if (tr->type_arg_count != 1) quds_diag_errorf(s->diags, tr->span, "E200", "Future<T> requires 1 type argument");
+        else out = quds_type_future(s->arena, resolve_type_ref(s, &tr->type_args[0]));
+    } else if (quds_sv_eq_cstr(n, "Mutex")) {
+        out = quds_type_primitive(TY_MUTEX);
+    } else if (quds_sv_eq_cstr(n, "Channel")) {
+        out = quds_type_primitive(TY_CHANNEL);
+    } else if (quds_sv_eq_cstr(n, "Task")) {
+        out = quds_type_primitive(TY_TASK);
+    } else if (quds_sv_eq_cstr(n, "TaskGroup")) {
+        out = quds_type_primitive(TY_TASK_GROUP);
     } else {
         QudsValueClassDecl *vc = find_vclass(s->prog, n);
         QudsClassDecl *cls = vc ? NULL : find_class(s->prog, n);
@@ -1622,6 +1634,69 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_I64));
                         e->as.call.builtin_method = BM_STR_SLICE; e->type = quds_type_primitive(TY_STRING); return e->type;
                     }
+                    if (quds_sv_eq_cstr(mname, "byteAt") && e->as.call.arg_count == 1) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_STR_BYTE_AT; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "indexOf") && e->as.call.arg_count == 2) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                        check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_STR_INDEX_OF; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "replace") && e->as.call.arg_count == 2) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                        check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_STRING));
+                        e->as.call.builtin_method = BM_STR_REPLACE; e->type = quds_type_primitive(TY_STRING); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "trim") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_STR_TRIM; e->type = quds_type_primitive(TY_STRING); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "toInt") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_STR_TO_INT;
+                        e->type = quds_type_optional(s->arena, quds_type_primitive(TY_I64));
+                        register_mono_opt(s, e->type);
+                        return e->type;
+                    }
+                } else if (recv_t.kind == TY_MUTEX) {
+                    if (quds_sv_eq_cstr(mname, "get") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_MUTEX_GET; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "set") && e->as.call.arg_count == 1) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_MUTEX_SET; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "add") && e->as.call.arg_count == 1) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_MUTEX_ADD; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
+                } else if (recv_t.kind == TY_CHANNEL) {
+                    if (quds_sv_eq_cstr(mname, "send") && e->as.call.arg_count == 1) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_CHAN_SEND; e->type = quds_type_primitive(TY_BOOL); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "recv") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_CHAN_RECV;
+                        e->type = quds_type_optional(s->arena, quds_type_primitive(TY_I64));
+                        register_mono_opt(s, e->type);
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "close") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_CHAN_CLOSE; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                } else if (recv_t.kind == TY_TASK) {
+                    if (quds_sv_eq_cstr(mname, "join") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_TASK_JOIN; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
+                } else if (recv_t.kind == TY_TASK_GROUP) {
+                    if (quds_sv_eq_cstr(mname, "spawn") && e->as.call.arg_count == 1) {
+                        QudsType ct = check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_UNKNOWN));
+                        if (ct.kind != TY_FUNC || !ct.fn_type || ct.fn_type->param_count != 0 ||
+                            ct.fn_type->ret_type->kind != TY_I64) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].span, "E272",
+                                             "task_group.spawn expects a zero-arg closure '() -> int'");
+                        }
+                        e->as.call.builtin_method = BM_TG_SPAWN; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
                 } else if (recv_t.kind == TY_WEAK && recv_t.cls) {
                     if (quds_sv_eq_cstr(mname, "upgrade") && e->as.call.arg_count == 0) {
                         e->as.call.builtin_method = BM_WEAK_UPGRADE;
@@ -1729,6 +1804,58 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     e->type = quds_type_primitive(TY_VOID);
                     return e->type;
                 }
+                /* Phase 4 global builtins: Mutex, Channel, async_yield, sleep_ms, chr, cli_*, fs_* */
+                if (quds_sv_eq_cstr(callee->as.ident.name, "Mutex") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                    e->as.call.builtin_method = BM_MUTEX_NEW; e->type = quds_type_primitive(TY_MUTEX); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "Channel") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                    e->as.call.builtin_method = BM_CHAN_NEW; e->type = quds_type_primitive(TY_CHANNEL); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "async_yield") && e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_ASYNC_YIELD;
+                    e->type = quds_type_future(s->arena, quds_type_primitive(TY_I64));
+                    return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "sleep_ms") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                    e->as.call.builtin_method = BM_SLEEP_MS; e->type = quds_type_primitive(TY_VOID); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "chr") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                    e->as.call.builtin_method = BM_CHR; e->type = quds_type_primitive(TY_STRING); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "cli_argc") && e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_CLI_ARGC; e->type = quds_type_primitive(TY_I64); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "cli_arg") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                    e->as.call.builtin_method = BM_CLI_ARG; e->type = quds_type_primitive(TY_STRING); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "fs_read") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                    e->as.call.builtin_method = BM_FS_READ;
+                    e->type = quds_type_result(s->arena, quds_type_primitive(TY_STRING), quds_type_primitive(TY_STRING));
+                    register_mono_res(s, e->type);
+                    return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "fs_write") && e->as.call.arg_count == 2) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                    check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_STRING));
+                    e->as.call.builtin_method = BM_FS_WRITE;
+                    e->type = quds_type_result(s->arena, quds_type_primitive(TY_BOOL), quds_type_primitive(TY_STRING));
+                    register_mono_res(s, e->type);
+                    return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "fs_exists") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                    e->as.call.builtin_method = BM_FS_EXISTS; e->type = quds_type_primitive(TY_BOOL); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "fs_remove") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                    e->as.call.builtin_method = BM_FS_REMOVE; e->type = quds_type_primitive(TY_BOOL); return e->type;
+                }
                 /* Closure / function-value call */
                 Symbol *vsym = scope_find_any(s->scope, callee->as.ident.name);
                 if (vsym && vsym->type.kind == TY_FUNC) {
@@ -1806,7 +1933,8 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     if (!fn->is_noalloc && !fn->is_extern) check_noalloc_violation(s, e->span, "calling non-@noalloc function");
                     e->as.call.resolved_func = fn;
                     check_call_args_against_params(s, e, fn->name.data, fn->params, fn->param_count, NULL, 0);
-                    e->type = fn->resolved_return_type;
+                    e->type = fn->is_async ? quds_type_future(s->arena, fn->resolved_return_type)
+                                           : fn->resolved_return_type;
                     return e->type;
                 }
                 QudsValueClassDecl *vc = find_vclass(s->prog, callee->as.ident.name);
@@ -1864,6 +1992,27 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             }
             quds_diag_errorf(s->diags, callee->span, "E209", "expression is not callable");
             e->type = quds_type_primitive(TY_ERROR);
+            return e->type;
+        }
+        case EXPR_AWAIT: {
+            QudsType ft = check_expr(s, e->as.await_expr.inner, quds_type_primitive(TY_UNKNOWN));
+            if (ft.kind == TY_ERROR) { e->type = ft; return ft; }
+            if (ft.kind != TY_FUTURE || !ft.elem) {
+                quds_diag_errorf(s->diags, e->span, "E273", "'await' requires a Future<T>, got '%s'", quds_type_name(ft));
+                e->type = quds_type_primitive(TY_ERROR);
+                return e->type;
+            }
+            e->type = *ft.elem;
+            return e->type;
+        }
+        case EXPR_SPAWN: {
+            QudsType ct = check_expr(s, e->as.spawn_expr.closure, quds_type_primitive(TY_UNKNOWN));
+            if (ct.kind != TY_ERROR &&
+                (ct.kind != TY_FUNC || !ct.fn_type || ct.fn_type->param_count != 0 ||
+                 ct.fn_type->ret_type->kind != TY_I64)) {
+                quds_diag_errorf(s->diags, e->span, "E272", "'spawn' requires a zero-arg closure '() -> int'");
+            }
+            e->type = quds_type_primitive(TY_TASK);
             return e->type;
         }
         case EXPR_IF: {
@@ -2140,6 +2289,15 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                                     false, false, false, false, false, MEM_ARENA, st->span);
             st->as.using_arena.sym_id = sym->sym_id;
             bool ret = check_block(s, &st->as.using_arena.body);
+            pop_scope(s);
+            return ret;
+        }
+        case STMT_TASK_GROUP: {
+            push_scope(s);
+            Symbol *sym = scope_add(s, st->as.task_group.var_name, quds_type_primitive(TY_TASK_GROUP),
+                                    false, false, false, false, false, MEM_OWNED, st->span);
+            st->as.task_group.sym_id = sym->sym_id;
+            bool ret = check_block(s, &st->as.task_group.body);
             pop_scope(s);
             return ret;
         }

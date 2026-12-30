@@ -9,7 +9,11 @@ typedef enum QudsCommand {
     CMD_EMIT_C,
     CMD_BUILD,
     CMD_RUN,
-    CMD_BINDGEN
+    CMD_BINDGEN,
+    CMD_TEST,
+    CMD_FMT,
+    CMD_LSP,
+    CMD_INIT
 } QudsCommand;
 
 typedef struct QudsDriverOptions {
@@ -32,6 +36,7 @@ typedef struct QudsDriverOptions {
     bool profile;
     bool cycle_check_off;
     bool no_cache;
+    bool fmt_write;
 } QudsDriverOptions;
 
 int quds_driver_run(const QudsDriverOptions *opts);

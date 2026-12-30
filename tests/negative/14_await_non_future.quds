@@ -1,0 +1,4 @@
+# Negative test: E273 — await on non-Future expression
+main():
+  x = await 123
+  print x

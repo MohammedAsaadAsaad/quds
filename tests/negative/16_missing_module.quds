@@ -1,0 +1,5 @@
+# Negative test: E270 — importing non-existent module
+use std/nonexistent_module
+
+main():
+  print 1

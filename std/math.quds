@@ -1,0 +1,67 @@
+# Native Quds Standard Library — std/math
+
+const PI: double = 3.14159265358979323846
+const E: double = 2.71828182845904523536
+
+extern "C" header "<math.h>":
+  sqrt(x: double) -> double
+  sin(x: double) -> double
+  cos(x: double) -> double
+  floor(x: double) -> double
+  ceil(x: double) -> double
+  fabs(x: double) -> double
+
+math_abs(x: int) -> int:
+  if x < 0: return -x
+  return x
+
+math_min(a: int, b: int) -> int:
+  if a < b: return a
+  return b
+
+math_max(a: int, b: int) -> int:
+  if a > b: return a
+  return b
+
+math_clamp(x: int, lo: int, hi: int) -> int:
+  if x < lo: return lo
+  if x > hi: return hi
+  return x
+
+math_gcd(a: int, b: int) -> int:
+  var x = math_abs(a)
+  var y = math_abs(b)
+  while y != 0:
+    t = x % y
+    x = y
+    y = t
+  return x
+
+math_pow(base: int, exp: int) -> int:
+  var res = 1
+  var b = base
+  var e = exp
+  while e > 0:
+    if (e % 2) == 1:
+      res *= b
+    b *= b
+    e = e ~/ 2
+  return res
+
+math_sqrt(x: double) -> double:
+  var r = 0.0
+  unsafe:
+    r = sqrt(x)
+  return r
+
+math_floor(x: double) -> double:
+  var r = 0.0
+  unsafe:
+    r = floor(x)
+  return r
+
+math_ceil(x: double) -> double:
+  var r = 0.0
+  unsafe:
+    r = ceil(x)
+  return r

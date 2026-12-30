@@ -113,6 +113,15 @@ QudsType quds_type_result(QudsArena *arena, QudsType ok, QudsType err) {
     return t;
 }
 
+QudsType quds_type_future(QudsArena *arena, QudsType elem) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_FUTURE;
+    t.elem = QUDS_ARENA_NEW(arena, QudsType);
+    *t.elem = elem;
+    return t;
+}
+
 QudsType quds_type_generic_param(QudsStrView name) {
     QudsType t;
     memset(&t, 0, sizeof(t));
@@ -153,6 +162,11 @@ bool quds_type_needs_drop(QudsType t) {
         case TY_WEAK:
         case TY_INTERFACE:
         case TY_FUNC:
+        case TY_FUTURE:
+        case TY_MUTEX:
+        case TY_CHANNEL:
+        case TY_TASK:
+        case TY_TASK_GROUP:
             return true;
         case TY_OPTIONAL:
             return t.elem && quds_type_needs_drop(*t.elem);
@@ -191,6 +205,7 @@ bool quds_type_eq(QudsType a, QudsType b) {
         case TY_PTR:
         case TY_LIST:
         case TY_OPTIONAL:
+        case TY_FUTURE:
             return a.elem && b.elem && quds_type_eq(*a.elem, *b.elem);
         case TY_MAP:
             return a.key && b.key && a.val && b.val &&
@@ -232,6 +247,11 @@ const char *quds_type_name(QudsType t) {
         case TY_F64: return "double";
         case TY_STRING: return "String";
         case TY_ARENA: return "Arena";
+        case TY_FUTURE: return "Future<...>";
+        case TY_MUTEX: return "Mutex";
+        case TY_CHANNEL: return "Channel";
+        case TY_TASK: return "Task";
+        case TY_TASK_GROUP: return "TaskGroup";
         case TY_LIST: return "List<...>";
         case TY_MAP: return "Map<..., ...>";
         case TY_OPTIONAL: return "Optional<...>";
@@ -271,6 +291,11 @@ void quds_type_format(QudsType t, QudsBuf *out) {
             if (t.ok) quds_type_format(*t.ok, out);
             quds_buf_append(out, ", ");
             if (t.err) quds_type_format(*t.err, out);
+            quds_buf_push_char(out, '>');
+            break;
+        case TY_FUTURE:
+            quds_buf_append(out, "Future<");
+            if (t.elem) quds_type_format(*t.elem, out);
             quds_buf_push_char(out, '>');
             break;
         case TY_PTR:
@@ -316,6 +341,14 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
         case TY_F64: quds_buf_append(out, "f64"); break;
         case TY_STRING: quds_buf_append(out, "str"); break;
         case TY_ARENA: quds_buf_append(out, "arena"); break;
+        case TY_MUTEX: quds_buf_append(out, "mutex"); break;
+        case TY_CHANNEL: quds_buf_append(out, "chan"); break;
+        case TY_TASK: quds_buf_append(out, "task"); break;
+        case TY_TASK_GROUP: quds_buf_append(out, "tgroup"); break;
+        case TY_FUTURE:
+            quds_buf_append(out, "fut_");
+            if (t.elem) quds_type_mangle(*t.elem, out);
+            break;
         case TY_VALUE_CLASS:
             if (t.vclass) {
                 QudsStrView n = t.vclass->mangled_name.len ? t.vclass->mangled_name : t.vclass->name;

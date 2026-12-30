@@ -5,6 +5,8 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+find_package(Threads REQUIRED)
+
 set(QUDS_CORE_SRCS
     src/arena.c
     src/source.c
@@ -12,9 +14,12 @@ set(QUDS_CORE_SRCS
     src/lexer.c
     src/ast.c
     src/parser.c
+    src/module.c
     src/sema.c
     src/codegen_c.c
     src/bindgen.c
+    src/tools.c
+    src/lsp.c
     src/driver.c
 )
 
@@ -31,6 +36,7 @@ target_link_libraries(quds PRIVATE quds_core)
 
 add_library(quds_rt STATIC runtime/quds_rt.c)
 target_include_directories(quds_rt PUBLIC runtime)
+target_link_libraries(quds_rt PUBLIC Threads::Threads)
 
 enable_testing()
 add_executable(test_unit tests/test_unit.c)

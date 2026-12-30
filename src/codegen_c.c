@@ -31,6 +31,8 @@ typedef struct HoistedExpr {
     const QudsExpr *node;
     uint32_t tmp_id;
     bool is_match;
+    bool is_async_aw;
+    bool is_temp_str;
 } HoistedExpr;
 
 typedef struct Emitter {
@@ -47,7 +49,19 @@ typedef struct Emitter {
     HoistedExpr *hoisted;
     size_t hoisted_count;
     size_t hoisted_cap;
+    bool in_async_sm;
+    uint32_t async_state_counter;
+    uint32_t sm_sym_ids[64];
+    size_t sm_sym_count;
 } Emitter;
+
+static bool is_sm_var(const Emitter *em, uint32_t sym_id) {
+    if (!em->in_async_sm) return false;
+    for (size_t i = 0; i < em->sm_sym_count; i++) {
+        if (em->sm_sym_ids[i] == sym_id) return true;
+    }
+    return false;
+}
 
 static void emit_indent(Emitter *em) {
     for (int i = 0; i < em->indent; i++) quds_buf_append(em->out, "    ");
@@ -99,6 +113,11 @@ static void format_c_type(QudsType t, QudsBuf *out) {
         case TY_F64: quds_buf_append(out, "double"); break;
         case TY_STRING: quds_buf_append(out, "QudsString"); break;
         case TY_ARENA: quds_buf_append(out, "QudsRtArena"); break;
+        case TY_FUTURE: quds_buf_append(out, "QudsFuture"); break;
+        case TY_MUTEX: quds_buf_append(out, "QudsMutex"); break;
+        case TY_CHANNEL: quds_buf_append(out, "QudsChannel"); break;
+        case TY_TASK: quds_buf_append(out, "QudsTask"); break;
+        case TY_TASK_GROUP: quds_buf_append(out, "QudsTaskGroup"); break;
         case TY_PTR:
             if (t.elem) format_c_type(*t.elem, out);
             else quds_buf_append(out, "void");
@@ -142,6 +161,11 @@ static void emit_drop_call(QudsBuf *out, QudsType t, const char *val_expr) {
     switch (t.kind) {
         case TY_STRING: quds_buf_appendf(out, "quds_str_release(%s)", val_expr); break;
         case TY_ARENA: quds_buf_appendf(out, "quds_rt_arena_destroy(&(%s))", val_expr); break;
+        case TY_FUTURE: quds_buf_appendf(out, "quds_future_drop(%s)", val_expr); break;
+        case TY_MUTEX: quds_buf_appendf(out, "quds_mutex_release(%s)", val_expr); break;
+        case TY_CHANNEL: quds_buf_appendf(out, "quds_chan_release(%s)", val_expr); break;
+        case TY_TASK: quds_buf_appendf(out, "quds_task_release(%s)", val_expr); break;
+        case TY_TASK_GROUP: quds_buf_appendf(out, "quds_task_group_wait_all(&(%s))", val_expr); break;
         case TY_CLASS: quds_buf_appendf(out, "quds_rc_release((QudsRcHeader *)(%s))", val_expr); break;
         case TY_WEAK: quds_buf_appendf(out, "quds_weak_release(%s)", val_expr); break;
         case TY_INTERFACE: quds_buf_appendf(out, "quds_rc_release((%s).obj)", val_expr); break;
@@ -176,6 +200,9 @@ static void emit_retain_expr(QudsBuf *out, QudsType t, const char *val_expr) {
     if (!quds_type_needs_drop(t)) { quds_buf_append(out, val_expr); return; }
     switch (t.kind) {
         case TY_STRING: quds_buf_appendf(out, "quds_str_retain(%s)", val_expr); break;
+        case TY_MUTEX: quds_buf_appendf(out, "quds_mutex_retain(%s)", val_expr); break;
+        case TY_CHANNEL: quds_buf_appendf(out, "quds_chan_retain(%s)", val_expr); break;
+        case TY_TASK: quds_buf_appendf(out, "quds_task_retain(%s)", val_expr); break;
         case TY_CLASS:
             quds_buf_appendf(out, "quds_retain_cls_%.*s(%s)", (int)t.cls->name.len, t.cls->name.data, val_expr);
             break;
@@ -210,6 +237,8 @@ static void emit_eq_expr(QudsBuf *out, QudsType t, const char *a, const char *b)
     else if (t.kind == TY_VALUE_CLASS) {
         QudsStrView n = t.vclass->mangled_name.len ? t.vclass->mangled_name : t.vclass->name;
         quds_buf_appendf(out, "quds_eq_%.*s(%s, %s)", (int)n.len, n.data, a, b);
+    } else if (t.kind == TY_SEALED) {
+        quds_buf_appendf(out, "quds_eq_sd_%.*s(%s, %s)", (int)t.sealed->name.len, t.sealed->name.data, a, b);
     } else if (t.kind == TY_OPTIONAL || t.kind == TY_RESULT || t.kind == TY_LIST) {
         QudsBuf m; quds_buf_init(&m); quds_type_mangle(t, &m);
         quds_buf_appendf(out, "quds_eq_%s(%s, %s)", m.data, a, b);
@@ -358,6 +387,13 @@ static uint32_t find_hoisted(const Emitter *em, const QudsExpr *node) {
     return 0;
 }
 
+static uint32_t find_hoisted_temp_str(const Emitter *em, const QudsExpr *node) {
+    for (size_t i = 0; i < em->hoisted_count; i++) {
+        if (em->hoisted[i].node == node && em->hoisted[i].is_temp_str) return em->hoisted[i].tmp_id;
+    }
+    return 0;
+}
+
 static void record_hoisted(Emitter *em, const QudsExpr *node, uint32_t tid, bool is_match) {
     if (em->hoisted_count >= em->hoisted_cap) {
         size_t nc = em->hoisted_cap ? em->hoisted_cap * 2 : 8;
@@ -367,7 +403,28 @@ static void record_hoisted(Emitter *em, const QudsExpr *node, uint32_t tid, bool
     em->hoisted[em->hoisted_count].node = node;
     em->hoisted[em->hoisted_count].tmp_id = tid;
     em->hoisted[em->hoisted_count].is_match = is_match;
+    em->hoisted[em->hoisted_count].is_async_aw = false;
+    em->hoisted[em->hoisted_count].is_temp_str = false;
     em->hoisted_count++;
+}
+
+static bool is_owned_temp_str(const QudsExpr *e) {
+    return e && e->type.kind == TY_STRING &&
+           (e->kind == EXPR_INTERP || e->kind == EXPR_CALL || e->kind == EXPR_BINARY);
+}
+
+static void hoist_temp_str(Emitter *em, const QudsExpr *e) {
+    if (!is_owned_temp_str(e) || find_hoisted_temp_str(em, e) != 0 || em->in_async_sm || em->scope_count == 0) return;
+    uint32_t tid = ++em->tmp_counter;
+    char tname[64];
+    snprintf(tname, sizeof(tname), "__q_tstr_%u", tid);
+    emit_indent(em);
+    quds_buf_appendf(em->out, "QudsString %s = ", tname);
+    emit_expr(em, e);
+    quds_buf_append(em->out, ";\n");
+    scope_track_var(em, tname, 0, quds_type_primitive(TY_STRING));
+    record_hoisted(em, e, tid, false);
+    em->hoisted[em->hoisted_count - 1].is_temp_str = true;
 }
 
 static void emit_match_dispatch(Emitter *em, const QudsExpr *subj, const QudsMatchArm *arms,
@@ -500,10 +557,72 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
             uint32_t tid = ++em->tmp_counter;
             emit_indent(em);
             emit_c_type(em, e->type);
-            quds_buf_appendf(em->out, " __q_mres_%u;\n", tid);
+            quds_buf_appendf(em->out, " __q_mres_%u; memset(&__q_mres_%u, 0, sizeof(__q_mres_%u));\n", tid, tid, tid);
             emit_match_dispatch(em, e->as.match_expr.subject, e->as.match_expr.arms,
                                 e->as.match_expr.arm_count, true, e->type, tid);
             record_hoisted(em, e, tid, true);
+            break;
+        }
+        case EXPR_AWAIT: {
+            hoist_exprs(em, e->as.await_expr.inner);
+            if (em->in_async_sm) {
+                uint32_t sid = ++em->async_state_counter;
+                emit_indent(em);
+                quds_buf_append(em->out, "sm->__sub = ");
+                emit_expr(em, e->as.await_expr.inner);
+                quds_buf_append(em->out, ";\n");
+                emit_indent(em);
+                quds_buf_appendf(em->out, "sm->base.state = %u;\n", sid);
+                emit_indent(em);
+                quds_buf_append(em->out, "break;\n");
+                em->indent--;
+                emit_indent(em);
+                quds_buf_appendf(em->out, "case %u:\n", sid);
+                em->indent++;
+                emit_indent(em);
+                if (e->type.kind == TY_VOID) {
+                    quds_buf_append(em->out, "if (sm->__sub.frame->poll(sm->__sub.frame, NULL) == QUDS_POLL_PENDING) return QUDS_POLL_PENDING;\n");
+                } else {
+                    quds_buf_appendf(em->out, "if (sm->__sub.frame->poll(sm->__sub.frame, &sm->__aw_%u) == QUDS_POLL_PENDING) return QUDS_POLL_PENDING;\n", sid);
+                }
+                emit_indent(em);
+                quds_buf_append(em->out, "if (sm->__sub.frame->destroy) sm->__sub.frame->destroy(sm->__sub.frame);\n");
+                emit_indent(em);
+                quds_buf_append(em->out, "sm->__sub.frame = NULL;\n");
+                record_hoisted(em, e, sid, false);
+                em->hoisted[em->hoisted_count - 1].is_async_aw = true;
+            } else {
+                uint32_t tid = ++em->tmp_counter;
+                if (e->type.kind == TY_VOID) {
+                    emit_indent(em);
+                    quds_buf_append(em->out, "quds_block_on(");
+                    emit_expr(em, e->as.await_expr.inner);
+                    quds_buf_append(em->out, ", NULL);\n");
+                } else {
+                    emit_indent(em);
+                    emit_c_type(em, e->type);
+                    quds_buf_appendf(em->out, " __q_aw_%u;\n", tid);
+                    emit_indent(em);
+                    quds_buf_append(em->out, "quds_block_on(");
+                    emit_expr(em, e->as.await_expr.inner);
+                    quds_buf_appendf(em->out, ", &__q_aw_%u);\n", tid);
+                }
+                record_hoisted(em, e, tid, false);
+            }
+            break;
+        }
+        case EXPR_SPAWN: {
+            hoist_exprs(em, e->as.spawn_expr.closure);
+            uint32_t tid = ++em->tmp_counter;
+            emit_indent(em);
+            emit_c_type(em, e->as.spawn_expr.closure->type);
+            quds_buf_appendf(em->out, " __q_spfn_%u = ", tid);
+            emit_expr_owned(em, e->as.spawn_expr.closure, e->as.spawn_expr.closure->type);
+            quds_buf_append(em->out, ";\n");
+            emit_indent(em);
+            quds_buf_appendf(em->out, "QudsTask __q_spt_%u = quds_task_spawn(__q_spfn_%u.invoke, __q_spfn_%u.env, __q_spfn_%u.drop_env);\n",
+                             tid, tid, tid, tid);
+            record_hoisted(em, e, tid, false);
             break;
         }
         case EXPR_UNARY: hoist_exprs(em, e->as.unary.operand); break;
@@ -512,11 +631,40 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
         case EXPR_FIELD: hoist_exprs(em, e->as.field.object); break;
         case EXPR_INDEX: hoist_exprs(em, e->as.index_expr.object); hoist_exprs(em, e->as.index_expr.index); break;
         case EXPR_CALL:
-            if (e->as.call.is_method_call) hoist_exprs(em, e->as.call.method_receiver);
-            for (size_t i = 0; i < e->as.call.arg_count; i++) hoist_exprs(em, e->as.call.args[i].value);
+            if (e->as.call.is_method_call) {
+                hoist_exprs(em, e->as.call.method_receiver);
+                hoist_temp_str(em, e->as.call.method_receiver);
+            }
+            for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                const QudsExpr *arg = e->as.call.args[i].value;
+                hoist_exprs(em, arg);
+                bool consumes = (e->as.call.builtin_method == BM_LIST_ADD ||
+                                 e->as.call.builtin_method == BM_MAP_SET ||
+                                 e->as.call.resolved_ctor != NULL ||
+                                 e->as.call.resolved_class_ctor != NULL ||
+                                 e->as.call.resolved_sealed != NULL);
+                if (!consumes && e->as.call.resolved_func && i < e->as.call.resolved_func->param_count &&
+                    e->as.call.resolved_func->params[i].is_take) {
+                    consumes = true;
+                }
+                if (!consumes) hoist_temp_str(em, arg);
+            }
+            if (e->as.call.builtin_method == BM_TG_SPAWN) {
+                uint32_t tid = ++em->tmp_counter;
+                const QudsExpr *cl = e->as.call.args[0].value;
+                emit_indent(em);
+                emit_c_type(em, cl->type);
+                quds_buf_appendf(em->out, " __q_tgfn_%u = ", tid);
+                emit_expr_owned(em, cl, cl->type);
+                quds_buf_append(em->out, ";\n");
+                record_hoisted(em, e, tid, false);
+            }
             break;
         case EXPR_INTERP:
-            for (size_t i = 0; i < e->as.interp.count; i++) hoist_exprs(em, e->as.interp.parts[i]);
+            for (size_t i = 0; i < e->as.interp.count; i++) {
+                hoist_exprs(em, e->as.interp.parts[i]);
+                hoist_temp_str(em, e->as.interp.parts[i]);
+            }
             break;
         case EXPR_LIST_LIT:
             for (size_t i = 0; i < e->as.list_lit.count; i++) hoist_exprs(em, e->as.list_lit.items[i]);
@@ -591,7 +739,7 @@ static void emit_expr_owned(Emitter *em, const QudsExpr *e, QudsType target) {
         e->kind == EXPR_CALL || e->kind == EXPR_OK || e->kind == EXPR_ERR ||
         e->kind == EXPR_ARENA_NEW || e->kind == EXPR_NULL || e->kind == EXPR_BINARY ||
         e->kind == EXPR_CAST || e->kind == EXPR_TRY_PROP || e->kind == EXPR_MATCH ||
-        e->kind == EXPR_LAMBDA) {
+        e->kind == EXPR_LAMBDA || e->kind == EXPR_AWAIT || e->kind == EXPR_SPAWN) {
         emit_expr(em, e);
         return;
     }
@@ -616,6 +764,11 @@ static void emit_to_string_expr(Emitter *em, const QudsExpr *e) {
 }
 
 static void emit_expr(Emitter *em, const QudsExpr *e) {
+    uint32_t tstr_id = find_hoisted_temp_str(em, e);
+    if (tstr_id != 0) {
+        quds_buf_appendf(em->out, "__q_tstr_%u", tstr_id);
+        return;
+    }
     switch (e->kind) {
         case EXPR_INT:
             if (e->type.kind == TY_U64 || e->type.kind == TY_USIZE) quds_buf_appendf(em->out, "UINT64_C(%" PRIu64 ")", (uint64_t)e->as.int_val);
@@ -644,6 +797,22 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
         case EXPR_MATCH: {
             uint32_t tid = find_hoisted(em, e);
             quds_buf_appendf(em->out, "__q_mres_%u", tid);
+            break;
+        }
+        case EXPR_AWAIT: {
+            uint32_t tid = find_hoisted(em, e);
+            if (e->type.kind == TY_VOID) {
+                quds_buf_append(em->out, "((void)0)");
+            } else if (em->in_async_sm) {
+                quds_buf_appendf(em->out, "sm->__aw_%u", tid);
+            } else {
+                quds_buf_appendf(em->out, "__q_aw_%u", tid);
+            }
+            break;
+        }
+        case EXPR_SPAWN: {
+            uint32_t tid = find_hoisted(em, e);
+            quds_buf_appendf(em->out, "__q_spt_%u", tid);
             break;
         }
         case EXPR_LAMBDA: {
@@ -760,6 +929,9 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                                  (int)e->as.ident.name.len, e->as.ident.name.data);
             } else if (e->as.ident.is_mut_param) {
                 quds_buf_appendf(em->out, "(*quds_v_%.*s_%u)",
+                                 (int)e->as.ident.name.len, e->as.ident.name.data, e->as.ident.sym_id);
+            } else if (is_sm_var(em, e->as.ident.sym_id)) {
+                quds_buf_appendf(em->out, "sm->quds_v_%.*s_%u",
                                  (int)e->as.ident.name.len, e->as.ident.name.data, e->as.ident.sym_id);
             } else {
                 quds_buf_appendf(em->out, "quds_v_%.*s_%u",
@@ -892,6 +1064,51 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_append(em->out, "quds_orc_collect()");
                 break;
             }
+            if (e->as.call.builtin_method == BM_ASYNC_YIELD) {
+                quds_buf_append(em->out, "quds_async_yield_new()");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_SLEEP_MS) {
+                quds_buf_append(em->out, "quds_sleep_ms("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_MUTEX_NEW) {
+                quds_buf_append(em->out, "quds_mutex_new("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_CHAN_NEW) {
+                quds_buf_append(em->out, "quds_chan_new("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_CHR) {
+                quds_buf_append(em->out, "quds_str_from_byte("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_CLI_ARGC) {
+                quds_buf_append(em->out, "quds_cli_argc()");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_CLI_ARG) {
+                quds_buf_append(em->out, "quds_cli_arg("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FS_READ) {
+                quds_buf_append(em->out, "quds_fs_read_res("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FS_WRITE) {
+                quds_buf_append(em->out, "quds_fs_write_res("); emit_expr(em, e->as.call.args[0].value);
+                quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[1].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FS_EXISTS) {
+                quds_buf_append(em->out, "quds_fs_exists("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FS_REMOVE) {
+                quds_buf_append(em->out, "quds_fs_remove("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')');
+                break;
+            }
             if (e->as.call.builtin_method == BM_WEAK_UPGRADE) {
                 QudsBuf m; quds_buf_init(&m); quds_type_mangle(e->type, &m);
                 quds_buf_appendf(em->out, "quds_upgrade_%s(", m.data);
@@ -908,6 +1125,24 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                     case BM_STR_STARTS_WITH: quds_buf_append(em->out, "quds_str_starts_with("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_ENDS_WITH: quds_buf_append(em->out, "quds_str_ends_with("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_SLICE: quds_buf_append(em->out, "quds_str_slice_copy("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[1].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_STR_BYTE_AT: quds_buf_appendf(em->out, "quds_str_byte_at(__FILE__, %u, ", e->span.line); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_STR_INDEX_OF: quds_buf_append(em->out, "quds_str_index_of("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[1].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_STR_REPLACE: quds_buf_append(em->out, "quds_str_replace("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[1].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_STR_TRIM: quds_buf_append(em->out, "quds_str_trim("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
+                    case BM_STR_TO_INT: quds_buf_append(em->out, "quds_str_to_opt_i64("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
+                    case BM_MUTEX_GET: quds_buf_append(em->out, "quds_mutex_get("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
+                    case BM_MUTEX_SET: quds_buf_append(em->out, "quds_mutex_set("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_MUTEX_ADD: quds_buf_append(em->out, "quds_mutex_add("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_CHAN_SEND: quds_buf_append(em->out, "quds_chan_send("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_CHAN_RECV: quds_buf_append(em->out, "quds_chan_recv_opt("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
+                    case BM_CHAN_CLOSE: quds_buf_append(em->out, "quds_chan_close("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
+                    case BM_TASK_JOIN: quds_buf_append(em->out, "quds_task_join("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
+                    case BM_TG_SPAWN: {
+                        uint32_t tid = find_hoisted(em, e);
+                        quds_buf_append(em->out, "quds_task_group_spawn(&("); emit_expr(em, recv);
+                        quds_buf_appendf(em->out, "), __q_tgfn_%u.invoke, __q_tgfn_%u.env, __q_tgfn_%u.drop_env)", tid, tid, tid);
+                        break;
+                    }
                     case BM_LIST_ADD: quds_buf_appendf(em->out, "quds_add_%s(", m.data); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr_owned(em, e->as.call.args[0].value, *recv->type.elem); quds_buf_push_char(em->out, ')'); break;
                     case BM_LIST_POP: quds_buf_appendf(em->out, "quds_pop_%s(__FILE__, %u, ", m.data, e->span.line); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
                     case BM_MAP_SET: quds_buf_appendf(em->out, "quds_set_%s(", m.data); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr_owned(em, e->as.call.args[0].value, *recv->type.key); quds_buf_append(em->out, ", "); emit_expr_owned(em, e->as.call.args[1].value, *recv->type.val); quds_buf_push_char(em->out, ')'); break;
@@ -1065,14 +1300,26 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
                 if (st->as.binding.target_is_mut_param) {
                     snprintf(lhs_name, sizeof(lhs_name), "(*quds_v_%.*s_%u)",
                              (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
+                } else if (is_sm_var(em, st->as.binding.sym_id)) {
+                    snprintf(lhs_name, sizeof(lhs_name), "sm->quds_v_%.*s_%u",
+                             (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
                 } else {
                     snprintf(lhs_name, sizeof(lhs_name), "quds_v_%.*s_%u",
                              (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
                 }
                 if (st->as.binding.is_perceus_string_reuse) {
-                    quds_buf_appendf(em->out, "%s = quds_str_concat_owned(%s, ", lhs_name, lhs_name);
-                    emit_expr(em, st->as.binding.init->as.binary.right);
-                    quds_buf_append(em->out, ");\n");
+                    const QudsExpr *rhs = st->as.binding.init->as.binary.right;
+                    if (is_owned_temp_str(rhs) && find_hoisted_temp_str(em, rhs) == 0) {
+                        uint32_t tid = ++em->tmp_counter;
+                        quds_buf_appendf(em->out, "{ QudsString __q_rhs_%u = ", tid);
+                        emit_expr(em, rhs);
+                        quds_buf_appendf(em->out, "; %s = quds_str_concat_owned(%s, __q_rhs_%u); quds_str_release(__q_rhs_%u); }\n",
+                                         lhs_name, lhs_name, tid, tid);
+                    } else {
+                        quds_buf_appendf(em->out, "%s = quds_str_concat_owned(%s, ", lhs_name, lhs_name);
+                        emit_expr(em, rhs);
+                        quds_buf_append(em->out, ");\n");
+                    }
                 } else if (quds_type_needs_drop(st->as.binding.resolved_type)) {
                     uint32_t tid = ++em->tmp_counter;
                     emit_c_type(em, st->as.binding.resolved_type);
@@ -1090,6 +1337,13 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
                     quds_buf_append(em->out, ";\n");
                 }
                 scope_unmark_moved(em, st->as.binding.sym_id);
+            } else if (is_sm_var(em, st->as.binding.sym_id)) {
+                char vname[128];
+                snprintf(vname, sizeof(vname), "sm->quds_v_%.*s_%u",
+                         (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
+                quds_buf_appendf(em->out, "%s = ", vname);
+                emit_expr_owned(em, st->as.binding.init, st->as.binding.resolved_type);
+                quds_buf_append(em->out, ";\n");
             } else {
                 char vname[128];
                 snprintf(vname, sizeof(vname), "quds_v_%.*s_%u",
@@ -1109,10 +1363,22 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             hoist_exprs(em, st->as.assign.value);
             emit_indent(em);
             if (st->as.assign.is_perceus_string_reuse) {
-                emit_expr(em, st->as.assign.target);
-                quds_buf_append(em->out, " = quds_str_concat_owned(");
-                emit_expr(em, st->as.assign.target); quds_buf_append(em->out, ", ");
-                emit_expr(em, st->as.assign.value); quds_buf_append(em->out, ");\n");
+                const QudsExpr *rhs = st->as.assign.value;
+                if (is_owned_temp_str(rhs) && find_hoisted_temp_str(em, rhs) == 0) {
+                    uint32_t tid = ++em->tmp_counter;
+                    quds_buf_appendf(em->out, "{ QudsString __q_rhs_%u = ", tid);
+                    emit_expr(em, rhs);
+                    quds_buf_append(em->out, "; ");
+                    emit_expr(em, st->as.assign.target);
+                    quds_buf_append(em->out, " = quds_str_concat_owned(");
+                    emit_expr(em, st->as.assign.target);
+                    quds_buf_appendf(em->out, ", __q_rhs_%u); quds_str_release(__q_rhs_%u); }\n", tid, tid);
+                } else {
+                    emit_expr(em, st->as.assign.target);
+                    quds_buf_append(em->out, " = quds_str_concat_owned(");
+                    emit_expr(em, st->as.assign.target); quds_buf_append(em->out, ", ");
+                    emit_expr(em, rhs); quds_buf_append(em->out, ");\n");
+                }
                 break;
             }
             if (st->as.assign.op == ASSIGN_EQ && quds_type_needs_drop(st->as.assign.target->type)) {
@@ -1273,6 +1539,20 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             emit_indent(em); quds_buf_append(em->out, "}\n");
             break;
         }
+        case STMT_TASK_GROUP: {
+            emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
+            push_emit_scope(em, false);
+            char gname[128];
+            snprintf(gname, sizeof(gname), "quds_v_%.*s_%u",
+                     (int)st->as.task_group.var_name.len, st->as.task_group.var_name.data, st->as.task_group.sym_id);
+            emit_indent(em); quds_buf_appendf(em->out, "QudsTaskGroup %s = quds_task_group_new();\n", gname);
+            emit_indent(em); quds_buf_appendf(em->out, "(void)%s;\n", gname);
+            scope_track_var(em, gname, st->as.task_group.sym_id, quds_type_primitive(TY_TASK_GROUP));
+            emit_block(em, &st->as.task_group.body);
+            pop_emit_scope(em, true); em->indent--;
+            emit_indent(em); quds_buf_append(em->out, "}\n");
+            break;
+        }
         case STMT_TRY_CATCH: {
             uint32_t tc_id = ++em->tmp_counter;
             emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
@@ -1300,6 +1580,22 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             break;
         }
         case STMT_RETURN: {
+            if (em->in_async_sm) {
+                if (st->as.ret.value) {
+                    hoist_exprs(em, st->as.ret.value);
+                    emit_indent(em);
+                    quds_buf_append(em->out, "if (__out) *(");
+                    emit_c_type(em, em->cur_func->resolved_return_type);
+                    quds_buf_append(em->out, " *)__out = ");
+                    emit_expr_owned(em, st->as.ret.value, em->cur_func->resolved_return_type);
+                    quds_buf_append(em->out, ";\n");
+                }
+                emit_indent(em);
+                quds_buf_append(em->out, "sm->base.state = -1;\n");
+                emit_indent(em);
+                quds_buf_append(em->out, "return QUDS_POLL_READY;\n");
+                break;
+            }
             if (st->as.ret.value) {
                 hoist_exprs(em, st->as.ret.value);
                 uint32_t tid = ++em->tmp_counter;
@@ -1366,6 +1662,8 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
                 emit_expr(em, st->as.expr_stmt.expr); quds_buf_append(em->out, ";\n");
                 char tname[64]; snprintf(tname, sizeof(tname), "__q_tmp_%u", tid);
                 emit_indent(em); emit_drop_call(em->out, et, tname); quds_buf_append(em->out, ";\n");
+            } else if (et.kind != TY_VOID) {
+                emit_indent(em); quds_buf_append(em->out, "(void)("); emit_expr(em, st->as.expr_stmt.expr); quds_buf_append(em->out, ");\n");
             } else {
                 emit_indent(em); emit_expr(em, st->as.expr_stmt.expr); quds_buf_append(em->out, ";\n");
             }
@@ -1407,6 +1705,14 @@ static void emit_mono_optional_def(QudsBuf *out, QudsType opt_t) {
                               "    return (quds_%s){ .has_value = (p != NULL), .value = p };\n}\n",
                          m.data, m.data, et.data, et.data, m.data);
     }
+    if (opt_t.elem->kind == TY_I64) {
+        quds_buf_append(out, "static inline QUDS_UNUSED quds_opt_i64 quds_str_to_opt_i64(QudsString s) {\n"
+                             "    int64_t v = 0; bool ok = quds_str_parse_i64(s, &v);\n"
+                             "    return (quds_opt_i64){ .has_value = ok, .value = v };\n}\n"
+                             "static inline QUDS_UNUSED quds_opt_i64 quds_chan_recv_opt(QudsChannel ch) {\n"
+                             "    int64_t v = 0; bool ok = quds_chan_recv(ch, &v);\n"
+                             "    return (quds_opt_i64){ .has_value = ok, .value = v };\n}\n");
+    }
     quds_buf_push_char(out, '\n');
     quds_buf_free(&m); quds_buf_free(&et);
 }
@@ -1433,7 +1739,19 @@ static void emit_mono_result_def(QudsBuf *out, QudsType res_t) {
     emit_eq_expr(out, *res_t.err, "a.u.err", "b.u.err"); quds_buf_append(out, ";\n}\n");
     quds_buf_appendf(out, "static inline QUDS_UNUSED void quds_write_%s(quds_%s v) {\n    if (v.is_ok) { fputs(\"Ok(\", stdout); ", m.data, m.data);
     emit_write_call(out, *res_t.ok, "v.u.ok"); quds_buf_append(out, "; fputc(')', stdout); }\n    else { fputs(\"Error(\", stdout); ");
-    emit_write_call(out, *res_t.err, "v.u.err"); quds_buf_append(out, "; fputc(')', stdout); }\n}\n\n");
+    emit_write_call(out, *res_t.err, "v.u.err"); quds_buf_append(out, "; fputc(')', stdout); }\n}\n");
+    if (res_t.ok->kind == TY_STRING && res_t.err->kind == TY_STRING) {
+        quds_buf_append(out, "static inline QUDS_UNUSED quds_res_str_err_str quds_fs_read_res(QudsString path) {\n"
+                             "    bool ok = false; QudsString data = quds_fs_read_file(path, &ok);\n"
+                             "    if (ok) return (quds_res_str_err_str){ .is_ok = true, .u.ok = data };\n"
+                             "    return (quds_res_str_err_str){ .is_ok = false, .u.err = quds_str_lit(\"failed to read file\", 19) };\n}\n");
+    }
+    if (res_t.ok->kind == TY_BOOL && res_t.err->kind == TY_STRING) {
+        quds_buf_append(out, "static inline QUDS_UNUSED quds_res_bool_err_str quds_fs_write_res(QudsString path, QudsString content) {\n"
+                             "    if (quds_fs_write_file(path, content)) return (quds_res_bool_err_str){ .is_ok = true, .u.ok = true };\n"
+                             "    return (quds_res_bool_err_str){ .is_ok = false, .u.err = quds_str_lit(\"failed to write file\", 20) };\n}\n");
+    }
+    quds_buf_push_char(out, '\n');
     quds_buf_free(&m); quds_buf_free(&ok_t); quds_buf_free(&err_t);
 }
 
@@ -1668,7 +1986,28 @@ static void emit_sealed_def(Emitter *em, const QudsSealedDecl *sd) {
         }
         quds_buf_append(em->out, "break;\n");
     }
-    quds_buf_append(em->out, "    }\n}\n\n");
+    quds_buf_append(em->out, "    }\n}\n");
+
+    quds_buf_appendf(em->out, "static inline QUDS_UNUSED bool quds_eq_sd_%.*s(quds_sd_%.*s a, quds_sd_%.*s b) {\n"
+                              "    if (a.tag != b.tag) return false;\n"
+                              "    switch (a.tag) {\n",
+                     (int)sd->name.len, sd->name.data, (int)sd->name.len, sd->name.data, (int)sd->name.len, sd->name.data);
+    for (size_t vi = 0; vi < sd->variant_count; vi++) {
+        quds_buf_appendf(em->out, "        case %zu: return ", vi);
+        if (sd->variants[vi].field_count == 0) {
+            quds_buf_append(em->out, "true");
+        } else {
+            for (size_t f = 0; f < sd->variants[vi].field_count; f++) {
+                if (f > 0) quds_buf_append(em->out, " && ");
+                char fa[128], fb[128];
+                snprintf(fa, sizeof(fa), "a.u.v%zu.qf_%.*s", vi, (int)sd->variants[vi].fields[f].name.len, sd->variants[vi].fields[f].name.data);
+                snprintf(fb, sizeof(fb), "b.u.v%zu.qf_%.*s", vi, (int)sd->variants[vi].fields[f].name.len, sd->variants[vi].fields[f].name.data);
+                emit_eq_expr(em->out, sd->variants[vi].fields[f].type_ref.resolved, fa, fb);
+            }
+        }
+        quds_buf_append(em->out, ";\n");
+    }
+    quds_buf_append(em->out, "        default: return false;\n    }\n}\n\n");
 }
 
 static void emit_class_def(Emitter *em, const QudsClassDecl *cls) {
@@ -1924,7 +2263,8 @@ static void emit_vclass_helpers(Emitter *em, const QudsValueClassDecl *vc) {
 
 static void emit_func_signature(Emitter *em, const QudsFuncDecl *fn) {
     quds_buf_append(em->out, "static QUDS_UNUSED ");
-    emit_c_type(em, fn->resolved_return_type);
+    if (fn->is_async) quds_buf_append(em->out, "QudsFuture");
+    else emit_c_type(em, fn->resolved_return_type);
     if (fn->owner_class) {
         quds_buf_appendf(em->out, " quds_cm_%.*s_%.*s(quds_cls_%.*s *quds_self",
                          (int)fn->owner_class->name.len, fn->owner_class->name.data,
@@ -1963,7 +2303,211 @@ static void emit_func_signature(Emitter *em, const QudsFuncDecl *fn) {
     }
 }
 
+typedef struct AsyncSlotInfo {
+    QudsType type;
+    uint32_t id;
+} AsyncSlotInfo;
+
+static void collect_awaits_expr(const QudsExpr *e, AsyncSlotInfo *slots, size_t *count, size_t cap) {
+    if (!e || *count >= cap) return;
+    switch (e->kind) {
+        case EXPR_AWAIT:
+            collect_awaits_expr(e->as.await_expr.inner, slots, count, cap);
+            if (*count < cap) {
+                slots[*count].type = e->type;
+                slots[*count].id = (uint32_t)(*count + 1);
+                (*count)++;
+            }
+            break;
+        case EXPR_UNARY: collect_awaits_expr(e->as.unary.operand, slots, count, cap); break;
+        case EXPR_BINARY:
+            collect_awaits_expr(e->as.binary.left, slots, count, cap);
+            collect_awaits_expr(e->as.binary.right, slots, count, cap);
+            break;
+        case EXPR_CAST: collect_awaits_expr(e->as.cast.expr, slots, count, cap); break;
+        case EXPR_FIELD: collect_awaits_expr(e->as.field.object, slots, count, cap); break;
+        case EXPR_INDEX:
+            collect_awaits_expr(e->as.index_expr.object, slots, count, cap);
+            collect_awaits_expr(e->as.index_expr.index, slots, count, cap);
+            break;
+        case EXPR_CALL:
+            if (e->as.call.is_method_call) collect_awaits_expr(e->as.call.method_receiver, slots, count, cap);
+            for (size_t i = 0; i < e->as.call.arg_count; i++) collect_awaits_expr(e->as.call.args[i].value, slots, count, cap);
+            break;
+        case EXPR_INTERP:
+            for (size_t i = 0; i < e->as.interp.count; i++) collect_awaits_expr(e->as.interp.parts[i], slots, count, cap);
+            break;
+        case EXPR_OK:
+        case EXPR_ERR: collect_awaits_expr(e->as.wrap.value, slots, count, cap); break;
+        default: break;
+    }
+}
+
+static void collect_awaits_block(const QudsBlock *b, AsyncSlotInfo *slots, size_t *count, size_t cap) {
+    for (size_t i = 0; i < b->count; i++) {
+        const QudsStmt *st = b->stmts[i];
+        switch (st->kind) {
+            case STMT_BINDING: collect_awaits_expr(st->as.binding.init, slots, count, cap); break;
+            case STMT_ASSIGN: collect_awaits_expr(st->as.assign.value, slots, count, cap); break;
+            case STMT_RETURN: collect_awaits_expr(st->as.ret.value, slots, count, cap); break;
+            case STMT_PRINT: collect_awaits_expr(st->as.print_stmt.value, slots, count, cap); break;
+            case STMT_EXPR: collect_awaits_expr(st->as.expr_stmt.expr, slots, count, cap); break;
+            default: break;
+        }
+    }
+}
+
+static void emit_async_func_def(Emitter *em, const QudsFuncDecl *fn) {
+    QudsStrView fn_name = fn->mangled_name.len ? fn->mangled_name : fn->name;
+    em->cur_func = fn;
+    em->sm_sym_count = 0;
+
+    /* Collect params and top-level bindings into stackless state-machine frame */
+    const QudsStmt *sm_locals[64];
+    size_t sm_local_count = 0;
+    for (size_t i = 0; i < fn->param_count && em->sm_sym_count < 64; i++) {
+        em->sm_sym_ids[em->sm_sym_count++] = fn->param_sym_ids[i];
+    }
+    if (!fn->is_expr_body) {
+        for (size_t i = 0; i < fn->block_body.count; i++) {
+            const QudsStmt *st = fn->block_body.stmts[i];
+            if (st->kind == STMT_BINDING && !st->as.binding.resolved_as_assign &&
+                sm_local_count < 64 && em->sm_sym_count < 64) {
+                sm_locals[sm_local_count++] = st;
+                em->sm_sym_ids[em->sm_sym_count++] = st->as.binding.sym_id;
+            }
+        }
+    }
+
+    AsyncSlotInfo aw_slots[64];
+    size_t aw_count = 0;
+    if (fn->is_expr_body) collect_awaits_expr(fn->expr_body, aw_slots, &aw_count, 64);
+    else collect_awaits_block(&fn->block_body, aw_slots, &aw_count, 64);
+
+    /* 1. State-machine frame struct */
+    quds_buf_appendf(em->out, "typedef struct quds_sm_%.*s {\n    QudsAsyncFrame base;\n    QudsFuture __sub;\n",
+                     (int)fn_name.len, fn_name.data);
+    for (size_t i = 0; i < fn->param_count; i++) {
+        quds_buf_append(em->out, "    ");
+        emit_c_type(em, fn->params[i].type_ref.resolved);
+        quds_buf_appendf(em->out, " quds_v_%.*s_%u;\n",
+                         (int)fn->params[i].name.len, fn->params[i].name.data, fn->param_sym_ids[i]);
+    }
+    for (size_t i = 0; i < sm_local_count; i++) {
+        const QudsStmt *st = sm_locals[i];
+        quds_buf_append(em->out, "    ");
+        emit_c_type(em, st->as.binding.resolved_type);
+        quds_buf_appendf(em->out, " quds_v_%.*s_%u;\n",
+                         (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
+    }
+    for (size_t i = 0; i < aw_count; i++) {
+        if (aw_slots[i].type.kind == TY_VOID) continue;
+        quds_buf_append(em->out, "    ");
+        emit_c_type(em, aw_slots[i].type);
+        quds_buf_appendf(em->out, " __aw_%u;\n", aw_slots[i].id);
+    }
+    quds_buf_appendf(em->out, "} quds_sm_%.*s;\n", (int)fn_name.len, fn_name.data);
+
+    /* 2. State-machine poll function */
+    quds_buf_appendf(em->out, "static QudsPollStatus quds_poll_%.*s(QudsAsyncFrame *__base, void *__out) {\n"
+                              "    quds_sm_%.*s *sm = (quds_sm_%.*s *)__base;\n"
+                              "    (void)sm; (void)__out;\n"
+                              "    for (;;) {\n"
+                              "        switch (sm->base.state) {\n"
+                              "        case 0:\n",
+                     (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data);
+    em->in_async_sm = true;
+    em->async_state_counter = 0;
+    em->indent = 3;
+    push_emit_scope(em, false);
+    if (fn->is_expr_body) {
+        em->hoisted_count = 0;
+        hoist_exprs(em, fn->expr_body);
+        if (fn->resolved_return_type.kind != TY_VOID) {
+            emit_indent(em);
+            quds_buf_append(em->out, "if (__out) *(");
+            emit_c_type(em, fn->resolved_return_type);
+            quds_buf_append(em->out, " *)__out = ");
+            emit_expr_owned(em, fn->expr_body, fn->resolved_return_type);
+            quds_buf_append(em->out, ";\n");
+        } else {
+            emit_indent(em); emit_expr(em, fn->expr_body); quds_buf_append(em->out, ";\n");
+        }
+        emit_indent(em); quds_buf_append(em->out, "sm->base.state = -1;\n");
+        emit_indent(em); quds_buf_append(em->out, "return QUDS_POLL_READY;\n");
+    } else {
+        emit_block(em, &fn->block_body);
+        bool ends_ret = fn->block_body.count > 0 &&
+                        fn->block_body.stmts[fn->block_body.count - 1]->kind == STMT_RETURN;
+        if (!ends_ret) {
+            emit_indent(em); quds_buf_append(em->out, "sm->base.state = -1;\n");
+            emit_indent(em); quds_buf_append(em->out, "return QUDS_POLL_READY;\n");
+        }
+    }
+    pop_emit_scope(em, false);
+    em->in_async_sm = false;
+    em->sm_sym_count = 0;
+    quds_buf_append(em->out, "        default:\n            return QUDS_POLL_READY;\n        }\n    }\n}\n");
+
+    /* 3. State-machine destroy function */
+    quds_buf_appendf(em->out, "static void quds_destroy_%.*s(QudsAsyncFrame *__base) {\n"
+                              "    quds_sm_%.*s *sm = (quds_sm_%.*s *)__base;\n"
+                              "    if (sm->__sub.frame && sm->__sub.frame->destroy) sm->__sub.frame->destroy(sm->__sub.frame);\n",
+                     (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data);
+    for (size_t i = 0; i < fn->param_count; i++) {
+        if (quds_type_needs_drop(fn->params[i].type_ref.resolved)) {
+            char fname[128];
+            snprintf(fname, sizeof(fname), "sm->quds_v_%.*s_%u",
+                     (int)fn->params[i].name.len, fn->params[i].name.data, fn->param_sym_ids[i]);
+            quds_buf_append(em->out, "    "); emit_drop_call(em->out, fn->params[i].type_ref.resolved, fname); quds_buf_append(em->out, ";\n");
+        }
+    }
+    for (size_t i = 0; i < sm_local_count; i++) {
+        const QudsStmt *st = sm_locals[i];
+        if (quds_type_needs_drop(st->as.binding.resolved_type)) {
+            char fname[128];
+            snprintf(fname, sizeof(fname), "sm->quds_v_%.*s_%u",
+                     (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
+            quds_buf_append(em->out, "    "); emit_drop_call(em->out, st->as.binding.resolved_type, fname); quds_buf_append(em->out, ";\n");
+        }
+    }
+    for (size_t i = 0; i < aw_count; i++) {
+        if (quds_type_needs_drop(aw_slots[i].type)) {
+            char aname[64]; snprintf(aname, sizeof(aname), "sm->__aw_%u", aw_slots[i].id);
+            quds_buf_append(em->out, "    "); emit_drop_call(em->out, aw_slots[i].type, aname); quds_buf_append(em->out, ";\n");
+        }
+    }
+    quds_buf_appendf(em->out, "    quds_rt_free(sm, sizeof(quds_sm_%.*s));\n}\n", (int)fn_name.len, fn_name.data);
+
+    /* 4. Async function constructor returning QudsFuture */
+    emit_line_directive(em, fn->span);
+    emit_func_signature(em, fn);
+    quds_buf_appendf(em->out, " {\n    quds_sm_%.*s *sm = (quds_sm_%.*s *)quds_rt_alloc(sizeof(quds_sm_%.*s));\n"
+                              "    memset(sm, 0, sizeof(quds_sm_%.*s));\n"
+                              "    sm->base.state = 0;\n"
+                              "    sm->base.poll = quds_poll_%.*s;\n"
+                              "    sm->base.destroy = quds_destroy_%.*s;\n",
+                     (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data,
+                     (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data,
+                     (int)fn_name.len, fn_name.data, (int)fn_name.len, fn_name.data);
+    for (size_t i = 0; i < fn->param_count; i++) {
+        char pname[128];
+        snprintf(pname, sizeof(pname), "quds_v_%.*s_%u",
+                 (int)fn->params[i].name.len, fn->params[i].name.data, fn->param_sym_ids[i]);
+        quds_buf_appendf(em->out, "    sm->%s = ", pname);
+        emit_retain_expr(em->out, fn->params[i].type_ref.resolved, pname);
+        quds_buf_append(em->out, ";\n");
+    }
+    quds_buf_append(em->out, "    return (QudsFuture){ &sm->base };\n}\n\n");
+    em->indent = 0;
+    em->cur_func = NULL;
+}
+
 static void emit_func_def(Emitter *em, const QudsFuncDecl *fn) {
+    if (fn->is_async) {
+        emit_async_func_def(em, fn);
+        return;
+    }
     em->cur_func = fn;
     emit_line_directive(em, fn->span);
     emit_func_signature(em, fn);
@@ -2095,12 +2639,12 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     }
     quds_buf_push_char(out_c, '\n');
 
-    /* 4. Monomorphized Optionals, Results, Lists, Maps & Sealed definitions */
+    /* 4. Sealed ADTs & Monomorphized Optionals, Results, Lists, Maps */
+    for (size_t i = 0; i < prog->sealed_count; i++) emit_sealed_def(&em, prog->sealeds[i]);
     for (size_t i = 0; i < prog->mono_opt_count; i++) emit_mono_optional_def(out_c, prog->mono_optionals[i]);
     for (size_t i = 0; i < prog->mono_res_count; i++) emit_mono_result_def(out_c, prog->mono_results[i]);
     for (size_t i = 0; i < prog->mono_list_count; i++) emit_mono_list_def(out_c, prog->mono_lists[i]);
     for (size_t i = 0; i < prog->mono_map_count; i++) emit_mono_map_def(out_c, prog->mono_maps[i]);
-    for (size_t i = 0; i < prog->sealed_count; i++) emit_sealed_def(&em, prog->sealeds[i]);
 
     /* 5. Heap class structs, tracers, destructors, constructors */
     for (size_t i = 0; i < prog->class_count; i++) emit_class_def(&em, prog->classes[i]);
@@ -2114,7 +2658,7 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     /* 7. Top-level constants */
     for (size_t i = 0; i < prog->const_count; i++) {
         const QudsConstDecl *cd = prog->consts[i];
-        quds_buf_append(out_c, "static const ");
+        quds_buf_append(out_c, "static QUDS_UNUSED const ");
         emit_c_type(&em, cd->resolved_type);
         quds_buf_appendf(out_c, " quds_v_%.*s_%u = ", (int)cd->name.len, cd->name.data, cd->sym_id);
         emit_expr(&em, cd->init);
@@ -2167,7 +2711,8 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
 
     /* 11. C entry point */
     if (main_fn) {
-        quds_buf_append(out_c, "int main(void) {\n");
+        quds_buf_append(out_c, "int main(int argc, char **argv) {\n");
+        quds_buf_append(out_c, "    quds_rt_init_args(argc, argv);\n");
         if (opts.cycle_check_off) quds_buf_append(out_c, "    quds_orc_set_enabled(false);\n");
         if (quds_type_is_int(main_fn->resolved_return_type)) {
             quds_buf_append(out_c, "    int _rc = (int)quds_fn_main();\n");

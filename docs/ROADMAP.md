@@ -33,7 +33,10 @@ Every phase ships with **automated unit tests, conformance `.quds` tests, negati
 - [x] Cross-platform portable C11 `--target <triple>`, GDB & LLDB pretty-printers (`tools/quds_gdb.py`, `tools/quds_lldb.py`), and `--profile` runtime profiling instrumentation.
 - [x] **Verification Gate:** 12/12 C11 unit tests (normal + ASan/UBSan), 61/61 E2E tests (17 conformance + 2 examples on gcc+ASan/UBSan+leak-check & clang+leak-check, 13 negative diagnostics, `quds bindgen`, `--profile`, `--cycle-check=off`, incremental `.quds_cache`, `--target`, live GDB `#line` + `tools/quds_gdb.py` pretty-printer, `fib(38)` benchmark), plus CMake/CTest.
 
-## Phase 4 — Concurrency, Stdlib, Tooling & Self-Hosting *(Next)*
-- Stackless `async`/`await` C state machines + native executor + POSIX threads, structured concurrency (`task group`), `Mutex<T>`, bounded `Channel<T>`.
-- Module imports (`use`) & native Standard Library (`std/math`, `std/fs`, `std/json`, `std/testing`).
-- Developer tools: `quds test`, `quds fmt`, `quds lsp` (JSON-RPC 2.0), `quds.toml` project builds, and self-hosting bootstrap compiler written in Quds (`selfhost/`).
+## Phase 4 — Concurrency, Stdlib, Tooling & Self-Hosting *(Completed)*
+- [x] Stackless `async`/`await` C11 state machines (`quds_sm_<fn>`, `switch (sm->base.state)` suspension/resume via `QUDS_POLL_PENDING` / `QUDS_POLL_READY`, `async_yield()`, `quds_block_on()`).
+- [x] OS threads (`spawn`, `Task.join()`), structured concurrency (`task_group g:`), thread-safe RC `Mutex` (`.get()`, `.set()`, `.add()`), bounded thread-safe `Channel` (`.send()`, `.recv()`, `.close()`), and thread-safe runtime allocator stats (`-pthread`).
+- [x] Recursive `use` module loader (`src/module.c`) and native Standard Library: `std/math`, `std/fs`, `std/json` (ADT serializer & parser), and `std/testing`.
+- [x] Developer tooling: `quds test` (`@test` / `test_*()` discovery & runner), `quds fmt` deterministic formatter, `quds init` & `quds.toml` project manifest builds, and `quds lsp` JSON-RPC 2.0 Language Server (`initialize`, live `textDocument/publishDiagnostics`, `hover`, `shutdown`/`exit`).
+- [x] Self-hosting bootstrap compiler (`selfhost/quds_mini.quds`) written in Native Quds itself, verified Stage-1 → Stage-2 under ASan/UBSan + `--leak-check` compiling `selfhost/sample_input.quds` into warning-free ISO C11.
+- [x] **Verification Gate:** 14/14 C11 unit tests (normal + ASan/UBSan), 76/76 E2E tests (20 conformance + 2 examples on gcc+ASan/UBSan+leak-check & clang+leak-check, 16 negative diagnostics, `quds bindgen`, `--profile`, `--cycle-check=off`, incremental `.quds_cache`, `--target`, `quds test`, `quds fmt`, `quds init`/`quds.toml`, `quds lsp` JSON-RPC 2.0, Stage-1→Stage-2 self-hosting bootstrap, GDB `#line` + pretty-printer, `fib(38)` benchmark), plus CMake/CTest.

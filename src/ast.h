@@ -63,6 +63,11 @@ typedef enum QudsTypeKind {
     TY_MAP,
     TY_OPTIONAL,
     TY_RESULT,
+    TY_FUTURE,
+    TY_MUTEX,
+    TY_CHANNEL,
+    TY_TASK,
+    TY_TASK_GROUP,
     TY_GENERIC_PARAM
 } QudsTypeKind;
 
@@ -186,7 +191,9 @@ typedef enum QudsExprKind {
     EXPR_OK,
     EXPR_ERR,
     EXPR_MOVE,
-    EXPR_ARENA_NEW
+    EXPR_ARENA_NEW,
+    EXPR_AWAIT,
+    EXPR_SPAWN
 } QudsExprKind;
 
 typedef enum QudsUnaryOp {
@@ -223,6 +230,30 @@ typedef enum QudsBuiltinMethod {
     BM_STR_STARTS_WITH,
     BM_STR_ENDS_WITH,
     BM_STR_SLICE,
+    BM_STR_BYTE_AT,
+    BM_STR_INDEX_OF,
+    BM_STR_REPLACE,
+    BM_STR_TRIM,
+    BM_STR_TO_INT,
+    BM_CHR,
+    BM_CLI_ARGC,
+    BM_CLI_ARG,
+    BM_FS_READ,
+    BM_FS_WRITE,
+    BM_FS_EXISTS,
+    BM_FS_REMOVE,
+    BM_ASYNC_YIELD,
+    BM_SLEEP_MS,
+    BM_MUTEX_NEW,
+    BM_MUTEX_GET,
+    BM_MUTEX_SET,
+    BM_MUTEX_ADD,
+    BM_CHAN_NEW,
+    BM_CHAN_SEND,
+    BM_CHAN_RECV,
+    BM_CHAN_CLOSE,
+    BM_TASK_JOIN,
+    BM_TG_SPAWN,
     BM_LIST_ADD,
     BM_LIST_POP,
     BM_MAP_SET,
@@ -374,6 +405,13 @@ struct QudsExpr {
         struct {
             QudsExpr *inner;
         } move_expr;
+        struct {
+            QudsExpr *inner;
+            uint32_t await_id;
+        } await_expr;
+        struct {
+            QudsExpr *closure;
+        } spawn_expr;
     } as;
 };
 
@@ -392,6 +430,7 @@ typedef enum QudsStmtKind {
     STMT_CONTINUE,
     STMT_DEFER,
     STMT_USING_ARENA,
+    STMT_TASK_GROUP,
     STMT_UNSAFE,
     STMT_TRY_CATCH,
     STMT_PRINT,
@@ -494,6 +533,11 @@ struct QudsStmt {
             QudsBlock body;
         } using_arena;
         struct {
+            QudsStrView var_name;
+            uint32_t sym_id;
+            QudsBlock body;
+        } task_group;
+        struct {
             QudsBlock body;
         } unsafe_stmt;
         struct {
@@ -527,6 +571,7 @@ struct QudsFuncDecl {
     QudsType resolved_return_type;
     bool is_expr_body;
     bool is_noalloc;
+    bool is_async;
     bool is_extern;
     bool is_signature_only;
     bool is_checked;
@@ -593,7 +638,14 @@ struct QudsExternBlock {
     QudsSpan span;
 };
 
+typedef struct QudsUseDecl {
+    QudsStrView path;
+    QudsSpan span;
+} QudsUseDecl;
+
 typedef struct QudsProgram {
+    QudsUseDecl *uses;
+    size_t use_count;
     QudsValueClassDecl **vclasses;
     size_t vclass_count;
     QudsInterfaceDecl **interfaces;
@@ -667,6 +719,7 @@ QudsType quds_type_list(QudsArena *arena, QudsType elem);
 QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);
 QudsType quds_type_optional(QudsArena *arena, QudsType elem);
 QudsType quds_type_result(QudsArena *arena, QudsType ok, QudsType err);
+QudsType quds_type_future(QudsArena *arena, QudsType elem);
 QudsType quds_type_generic_param(QudsStrView name);
 
 bool quds_type_is_signed_int(QudsType t);

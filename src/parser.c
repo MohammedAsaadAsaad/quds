@@ -182,6 +182,8 @@ static bool can_start_juxtaposed_arg(QudsTokenKind k) {
         case TOK_KW_CAPTURE:
         case TOK_KW_TRY:
         case TOK_KW_MOVE:
+        case TOK_KW_AWAIT:
+        case TOK_KW_SPAWN:
         case TOK_LBRACKET:
             return true;
         default:
@@ -715,7 +717,7 @@ static QudsExpr *parse_postfix(Parser *p) {
         } else if (check(p, TOK_LPAREN)) {
             expr = parse_call_args(p, expr, NULL, 0);
         } else if (match(p, TOK_DOT)) {
-            if (!check(p, TOK_IDENT)) {
+            if (!check(p, TOK_IDENT) && !check(p, TOK_KW_SPAWN)) {
                 quds_diag_errorf(p->diags, cur(p)->span, "E103", "expected field or method name after '.'");
                 break;
             }
@@ -747,6 +749,20 @@ static QudsExpr *parse_postfix(Parser *p) {
 
 static QudsExpr *parse_unary(Parser *p) {
     const QudsToken *tok = cur(p);
+    if (tok->kind == TOK_KW_AWAIT) {
+        advance(p);
+        QudsExpr *op = parse_unary(p);
+        QudsExpr *e = make_expr(p, EXPR_AWAIT, quds_span_merge(tok->span, op->span));
+        e->as.await_expr.inner = op;
+        return e;
+    }
+    if (tok->kind == TOK_KW_SPAWN) {
+        advance(p);
+        QudsExpr *op = parse_unary(p);
+        QudsExpr *e = make_expr(p, EXPR_SPAWN, quds_span_merge(tok->span, op->span));
+        e->as.spawn_expr.closure = op;
+        return e;
+    }
     if (tok->kind == TOK_MINUS) {
         advance(p);
         QudsExpr *op = parse_unary(p);
@@ -1076,6 +1092,22 @@ static QudsStmt *parse_stmt(Parser *p) {
         QudsBlock body = parse_suite(p);
         QudsStmt *st = make_stmt(p, STMT_UNSAFE, quds_span_merge(start, body.span));
         st->as.unsafe_stmt.body = body;
+        return st;
+    }
+    if (tok->kind == TOK_KW_TASK_GROUP) {
+        QudsSpan start = tok->span;
+        advance(p);
+        if (!check(p, TOK_IDENT)) {
+            quds_diag_errorf(p->diags, cur(p)->span, "E104", "expected group name after 'task_group'");
+            sync_to_newline(p);
+            return make_stmt(p, STMT_BREAK, start);
+        }
+        const QudsToken *ntok = advance(p);
+        expect(p, TOK_COLON, "expected ':' after task_group name");
+        QudsBlock body = parse_suite(p);
+        QudsStmt *st = make_stmt(p, STMT_TASK_GROUP, quds_span_merge(start, body.span));
+        st->as.task_group.var_name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+        st->as.task_group.body = body;
         return st;
     }
     if (tok->kind == TOK_KW_MATCH) {
@@ -1799,6 +1831,7 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
     p.arena = arena;
     p.diags = diags;
 
+    QudsUseDecl *uses = NULL;             size_t ucount = 0, ucap = 0;
     QudsValueClassDecl **vclasses = NULL; size_t vcount = 0, vcap = 0;
     QudsInterfaceDecl **ifaces = NULL;    size_t icount = 0, icap = 0;
     QudsClassDecl **classes = NULL;       size_t clcount = 0, clcap = 0;
@@ -1811,17 +1844,61 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         skip_newlines(&p);
         if (check(&p, TOK_EOF)) break;
 
+        if (check(&p, TOK_KW_USE)) {
+            QudsSpan ustart = cur(&p)->span;
+            advance(&p);
+            QudsStrView upath = quds_sv_from_parts("", 0);
+            if (check(&p, TOK_STRING_LIT)) {
+                const QudsToken *st = advance(&p);
+                upath = quds_sv_from_parts(st->str_val, st->str_len);
+            } else if (check(&p, TOK_IDENT)) {
+                QudsBuf pb;
+                quds_buf_init(&pb);
+                for (;;) {
+                    if (!check(&p, TOK_IDENT)) break;
+                    const QudsToken *seg = advance(&p);
+                    quds_buf_append_n(&pb, seg->lexeme.data, seg->lexeme.len);
+                    if (match(&p, TOK_SLASH) || match(&p, TOK_DOT)) {
+                        quds_buf_push_char(&pb, '/');
+                    } else {
+                        break;
+                    }
+                }
+                upath = quds_sv_from_cstr(quds_arena_strdup(arena, pb.data, pb.len));
+                quds_buf_free(&pb);
+            } else {
+                quds_diag_errorf(diags, cur(&p)->span, "E117", "expected module path after 'use'");
+                sync_to_newline(&p);
+                continue;
+            }
+            if (check(&p, TOK_NEWLINE)) advance(&p);
+            if (ucount >= ucap) {
+                size_t nc = ucap ? ucap * 2 : 4;
+                QudsUseDecl *next = QUDS_ARENA_NEW_ARRAY(arena, QudsUseDecl, nc);
+                if (ucount > 0) memcpy(next, uses, sizeof(QudsUseDecl) * ucount);
+                uses = next; ucap = nc;
+            }
+            uses[ucount].path = upath;
+            uses[ucount].span = ustart;
+            ucount++;
+            continue;
+        }
+
         bool is_noalloc = false;
         while (match(&p, TOK_AT)) {
             if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "noalloc")) {
                 advance(&p);
                 is_noalloc = true;
+            } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "test")) {
+                advance(&p);
             } else {
                 quds_diag_errorf(diags, cur(&p)->span, "E114", "unknown annotation");
                 if (check(&p, TOK_IDENT)) advance(&p);
             }
             skip_newlines(&p);
         }
+
+        bool is_async = match(&p, TOK_KW_ASYNC);
 
         if (check(&p, TOK_KW_VALUE)) {
             QudsValueClassDecl *vc = parse_value_class(&p);
@@ -1891,6 +1968,7 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             }
         } else if (is_top_func_start(&p)) {
             QudsFuncDecl *fn = parse_func_decl(&p, NULL, NULL, is_noalloc, false, false);
+            fn->is_async = is_async;
             if (fcount >= fcap) {
                 size_t nc = fcap ? fcap * 2 : 8;
                 QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsFuncDecl *, nc);
@@ -1907,6 +1985,7 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         }
     }
 
+    out->uses = uses; out->use_count = ucount;
     out->vclasses = vclasses; out->vclass_count = vcount;
     out->interfaces = ifaces; out->iface_count = icount;
     out->classes = classes; out->class_count = clcount;

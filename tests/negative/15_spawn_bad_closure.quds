@@ -1,0 +1,4 @@
+# Negative test: E272 — spawn expects zero-arg () -> int closure
+main():
+  t = spawn ((x: int) -> int => x + 1)
+  print t.join()
