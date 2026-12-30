@@ -1,0 +1,6 @@
+# EXPECT_ERROR: E262
+
+const MISSING = embed_bytes("assets/does_not_exist_12345.bin")
+
+main() -> int:
+  return MISSING.length

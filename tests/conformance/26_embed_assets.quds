@@ -1,0 +1,25 @@
+# EXPECT: 8
+# EXPECT: 81
+# EXPECT: 68
+# EXPECT: 327
+# EXPECT: true
+# EXPECT: true
+
+const MAGIC = embed_bytes("assets/magic.bin")
+const GREETING = embed_text("assets/greeting.txt")
+
+@noalloc
+sum_magic() -> int:
+  var acc = 0
+  for i in 0..<MAGIC.length:
+    acc += MAGIC[i] to int
+  return acc
+
+main() -> int:
+  print MAGIC.length
+  print MAGIC[0] to int
+  print MAGIC[2] to int
+  print sum_magic()
+  print GREETING.contains("قدس")
+  print GREETING.contains("Quds Asset OK")
+  return 0

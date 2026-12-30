@@ -1,5 +1,7 @@
 #include "sema.h"
 
+#include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1042,7 +1044,7 @@ static bool eval_const_int(const QudsExpr *e, int64_t *out) {
 static bool is_const_expr(const QudsExpr *e) {
     if (!e) return false;
     switch (e->kind) {
-        case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: case EXPR_STRING: return true;
+        case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: case EXPR_STRING: case EXPR_EMBED_BYTES: return true;
         case EXPR_IDENT:
             return e->as.ident.is_top_const &&
                    !(e->as.ident.resolved_const && e->as.ident.resolved_const->is_static_var);
@@ -1058,7 +1060,7 @@ static bool is_const_expr(const QudsExpr *e) {
 static bool is_static_init_expr(const QudsExpr *e) {
     if (!e) return false;
     switch (e->kind) {
-        case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: return true;
+        case EXPR_INT: case EXPR_FLOAT: case EXPR_BOOL: case EXPR_EMBED_BYTES: return true;
         case EXPR_IDENT:
             if (e->as.ident.is_unit_variant) return true;
             return e->as.ident.is_top_const &&
@@ -1461,6 +1463,111 @@ static QudsType check_match_arms(Sema *s, QudsExpr *subject, QudsMatchArm *arms,
     return result_t;
 }
 
+static bool try_read_asset_file(const char *path, QudsArena *arena, uint8_t **out_data, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long sz = ftell(fp);
+    if (sz < 0 || sz > 32 * 1024 * 1024L) {
+        fclose(fp);
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return false;
+    }
+    size_t ulen = (size_t)sz;
+    uint8_t *buf = (uint8_t *)quds_arena_alloc(arena, ulen + 1, 1);
+    if (!buf) {
+        fclose(fp);
+        return false;
+    }
+    if (ulen > 0 && fread(buf, 1, ulen, fp) != ulen) {
+        fclose(fp);
+        return false;
+    }
+    buf[ulen] = 0;
+    fclose(fp);
+    *out_data = buf;
+    *out_len = ulen;
+    return true;
+}
+
+static bool dir_of_path(const char *path, char *out, size_t out_sz) {
+    if (!path || !path[0]) return false;
+    const char *sep = strrchr(path, '/');
+    const char *bsep = strrchr(path, '\\');
+    if (bsep && (!sep || bsep > sep)) sep = bsep;
+    if (!sep) return false;
+    size_t len = (size_t)(sep - path);
+    if (len == 0) {
+        snprintf(out, out_sz, "/");
+        return true;
+    }
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return true;
+}
+
+static bool sema_load_embed_asset(Sema *s, QudsSpan span, const char *fn_name,
+                                  const char *rel_path, size_t rel_len, bool allow_empty,
+                                  uint8_t **out_data, size_t *out_len) {
+    if (!rel_path || rel_len == 0 || rel_len >= 512) {
+        quds_diag_errorf(s->diags, span, "E262", "%s() requires a non-empty asset path string literal", fn_name);
+        return false;
+    }
+    char rel[512];
+    memcpy(rel, rel_path, rel_len);
+    rel[rel_len] = '\0';
+
+    bool loaded = false;
+    bool is_abs = (rel[0] == '/' || rel[0] == '\\' ||
+                   (rel_len >= 2 && isalpha((unsigned char)rel[0]) && rel[1] == ':'));
+    if (is_abs) {
+        loaded = try_read_asset_file(rel, s->arena, out_data, out_len);
+    } else {
+        /* 1. Resolve relative to current module directory and its parent (project root) */
+        const char *mod_path = NULL;
+        const char *entry_path = NULL;
+        uint32_t cur_mod = sema_cur_mod(s);
+        for (size_t i = 0; i < s->prog->module_count; i++) {
+            if (s->prog->modules[i].mod_id == cur_mod) mod_path = s->prog->modules[i].path.data;
+            if (s->prog->modules[i].mod_id == 0) entry_path = s->prog->modules[i].path.data;
+        }
+        const char *bases[2] = { mod_path, entry_path };
+        for (int b = 0; b < 2 && !loaded; b++) {
+            if (!bases[b] || !bases[b][0]) continue;
+            char dir1[512], dir2[512], cand[1040];
+            if (dir_of_path(bases[b], dir1, sizeof(dir1))) {
+                snprintf(cand, sizeof(cand), "%s/%s", dir1, rel);
+                loaded = try_read_asset_file(cand, s->arena, out_data, out_len);
+                if (!loaded && dir_of_path(dir1, dir2, sizeof(dir2))) {
+                    snprintf(cand, sizeof(cand), "%s/%s", dir2, rel);
+                    loaded = try_read_asset_file(cand, s->arena, out_data, out_len);
+                }
+            }
+        }
+        /* 2. Fallback to current working directory */
+        if (!loaded) {
+            loaded = try_read_asset_file(rel, s->arena, out_data, out_len);
+        }
+    }
+
+    if (!loaded) {
+        quds_diag_errorf(s->diags, span, "E262", "%s(): cannot read asset '%s'", fn_name, rel);
+        return false;
+    }
+    if (!allow_empty && *out_len == 0) {
+        quds_diag_errorf(s->diags, span, "E262", "%s(): asset '%s' cannot be empty (0 bytes)", fn_name, rel);
+        return false;
+    }
+    return true;
+}
+
 static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
     if (!e) return quds_type_primitive(TY_ERROR);
 
@@ -1469,6 +1576,12 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
         case EXPR_FLOAT: e->type = quds_type_primitive(TY_F64); return e->type;
         case EXPR_BOOL: e->type = quds_type_primitive(TY_BOOL); return e->type;
         case EXPR_STRING: e->type = quds_type_primitive(TY_STRING); return e->type;
+        case EXPR_EMBED_BYTES:
+            if (e->type.kind == TY_UNKNOWN || e->type.kind == TY_ERROR) {
+                e->type = quds_type_array(s->arena, quds_type_primitive(TY_U8), (int64_t)e->as.embed_bytes.len);
+                register_mono_array(s, e->type);
+            }
+            return e->type;
         case EXPR_NULL:
             if (expected_hint.kind == TY_OPTIONAL || expected_hint.kind == TY_WEAK) {
                 e->type = expected_hint;
@@ -2455,6 +2568,50 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 if (quds_sv_eq_cstr(callee->as.ident.name, "chr") && e->as.call.arg_count == 1) {
                     check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
                     e->as.call.builtin_method = BM_CHR; e->type = quds_type_primitive(TY_STRING); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "embed_bytes") && e->as.call.arg_count == 1) {
+                    QudsExpr *arg = e->as.call.args[0].value;
+                    if (arg->kind != EXPR_STRING) {
+                        quds_diag_errorf(s->diags, arg->span, "E262",
+                                         "embed_bytes() requires a compile-time string literal path");
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    uint8_t *data = NULL;
+                    size_t len = 0;
+                    if (!sema_load_embed_asset(s, e->span, "embed_bytes",
+                                               arg->as.str_val.data, arg->as.str_val.len, false, &data, &len)) {
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    QudsType arr_t = quds_type_array(s->arena, quds_type_primitive(TY_U8), (int64_t)len);
+                    register_mono_array(s, arr_t);
+                    e->kind = EXPR_EMBED_BYTES;
+                    e->as.embed_bytes.data = data;
+                    e->as.embed_bytes.len = len;
+                    e->type = arr_t;
+                    return arr_t;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "embed_text") && e->as.call.arg_count == 1) {
+                    QudsExpr *arg = e->as.call.args[0].value;
+                    if (arg->kind != EXPR_STRING) {
+                        quds_diag_errorf(s->diags, arg->span, "E262",
+                                         "embed_text() requires a compile-time string literal path");
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    uint8_t *data = NULL;
+                    size_t len = 0;
+                    if (!sema_load_embed_asset(s, e->span, "embed_text",
+                                               arg->as.str_val.data, arg->as.str_val.len, true, &data, &len)) {
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    e->kind = EXPR_STRING;
+                    e->as.str_val.data = (const char *)data;
+                    e->as.str_val.len = len;
+                    e->type = quds_type_primitive(TY_STRING);
+                    return e->type;
                 }
                 if (quds_sv_eq_cstr(callee->as.ident.name, "cli_argc") && e->as.call.arg_count == 0) {
                     e->as.call.builtin_method = BM_CLI_ARGC; e->type = quds_type_primitive(TY_I64); return e->type;

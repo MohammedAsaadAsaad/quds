@@ -772,9 +772,45 @@ static bool is_zero_const_expr(const QudsExpr *e) {
     }
 }
 
+static void emit_embed_bytes_init(Emitter *em, const uint8_t *data, size_t len) {
+    quds_buf_append(em->out, "{ .data = {\n");
+    for (size_t i = 0; i < len; i++) {
+        if ((i & 15U) == 0) quds_buf_append(em->out, "  ");
+        quds_buf_appendf(em->out, "0x%02xU", (unsigned)data[i]);
+        if (i + 1 < len) quds_buf_append(em->out, ", ");
+        if ((i & 15U) == 15U || i + 1 == len) quds_buf_push_char(em->out, '\n');
+    }
+    quds_buf_append(em->out, "} }");
+}
+
+static void emit_c_str_data(Emitter *em, const char *data, size_t len) {
+    if (len <= 2048) {
+        emit_escaped_c_str(em->out, data, len);
+        return;
+    }
+    /* Emit large embedded UTF-8 text as a C11 compound byte array to avoid -Woverlength-strings */
+    quds_buf_append(em->out, "(const char *)(const unsigned char[]){\n");
+    for (size_t i = 0; i < len; i++) {
+        if ((i & 15U) == 0) quds_buf_append(em->out, "  ");
+        quds_buf_appendf(em->out, "0x%02xU, ", (unsigned)(unsigned char)data[i]);
+        if ((i & 15U) == 15U) quds_buf_push_char(em->out, '\n');
+    }
+    quds_buf_append(em->out, "0x00U\n}");
+}
+
 static void emit_static_init_expr(Emitter *em, const QudsExpr *e) {
     if (!e) {
         quds_buf_append(em->out, "0");
+        return;
+    }
+    if (e->kind == EXPR_STRING) {
+        quds_buf_append(em->out, "{ .tag = 0, .inline_len = 0, .u = { .lit = { .data = ");
+        emit_c_str_data(em, e->as.str_val.data, e->as.str_val.len);
+        quds_buf_appendf(em->out, ", .byte_len = %" PRId64 " } } }", (int64_t)e->as.str_val.len);
+        return;
+    }
+    if (e->kind == EXPR_EMBED_BYTES) {
+        emit_embed_bytes_init(em, e->as.embed_bytes.data, e->as.embed_bytes.len);
         return;
     }
     if (is_zero_const_expr(e)) {
@@ -925,8 +961,15 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
         case EXPR_BOOL: quds_buf_append(em->out, e->as.bool_val ? "true" : "false"); break;
         case EXPR_STRING:
             quds_buf_append(em->out, "quds_str_lit(");
-            emit_escaped_c_str(em->out, e->as.str_val.data, e->as.str_val.len);
+            emit_c_str_data(em, e->as.str_val.data, e->as.str_val.len);
             quds_buf_appendf(em->out, ", %" PRId64 ")", (int64_t)e->as.str_val.len);
+            break;
+        case EXPR_EMBED_BYTES:
+            quds_buf_append(em->out, "((");
+            emit_c_type(em, e->type);
+            quds_buf_push_char(em->out, ')');
+            emit_embed_bytes_init(em, e->as.embed_bytes.data, e->as.embed_bytes.len);
+            quds_buf_push_char(em->out, ')');
             break;
         case EXPR_NULL:
             if (e->type.kind == TY_WEAK) quds_buf_append(em->out, "(QudsWeakRef){ NULL }");

@@ -86,6 +86,7 @@ run_conformance "tests/conformance/22_tiered_stdlib_core_alloc_std_net.quds" "$(
 run_conformance "tests/conformance/23_namespaces_pub_temp_drops.quds" "$(printf '100\n200\n111\n250\ntrue\nns:pub:drops\n14\nsecond')"
 run_conformance "tests/conformance/24_qualified_types_case_clear_return_borrow.quds" "ok_24"
 run_conformance "tests/conformance/25_fixed_arrays_and_static_var.quds" "ok_25"
+run_conformance "tests/conformance/26_embed_assets.quds" "$(printf '8\n81\n68\n327\ntrue\ntrue')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -136,6 +137,7 @@ run_negative "tests/negative/17_ptr_outside_unsafe.quds" "E261"
 run_negative "tests/negative/18_private_module_symbol.quds" "E274"
 run_negative "tests/negative/19_static_var_heap_type.quds" "E222"
 run_negative "tests/negative/20_immutable_fixed_array.quds" "E223"
+run_negative "tests/negative/21_embed_missing_asset.quds" "E262"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'

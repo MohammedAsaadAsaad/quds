@@ -181,6 +181,7 @@ typedef enum QudsExprKind {
     EXPR_INTERP,
     EXPR_LIST_LIT,
     EXPR_ARRAY_REPEAT,
+    EXPR_EMBED_BYTES,
     EXPR_MAP_LIT,
     EXPR_IDENT,
     EXPR_UNARY,
@@ -330,6 +331,10 @@ struct QudsExpr {
             QudsExpr *count_expr;
             int64_t resolved_count;
         } array_repeat;
+        struct {
+            const uint8_t *data;
+            size_t len;
+        } embed_bytes;
         struct {
             QudsMapEntry *entries;
             size_t count;
