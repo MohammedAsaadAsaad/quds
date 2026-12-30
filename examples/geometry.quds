@@ -1,0 +1,22 @@
+value class Vec2:
+  x: double
+  y: double = 0.0
+
+  dot(other: Vec2) -> double:
+    return x * other.x + y * other.y
+
+  lengthSq() = dot(Vec2(x, y))
+
+scaleInPlace(mut v: Vec2, factor: double):
+  v.x *= factor
+  v.y *= factor
+
+main():
+  var a = Vec2(x: 3.0, y: 4.0)
+  b = Vec2(1.0)
+  print a
+  print a.lengthSq()
+  print a.dot(b)
+  scaleInPlace(a, 2.0)
+  print a
+  print a == Vec2(6.0, 8.0)

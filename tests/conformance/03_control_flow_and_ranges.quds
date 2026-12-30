@@ -1,0 +1,35 @@
+main():
+  # Inclusive range 1..5
+  var s1 = 0
+  for i in 1..5:
+    s1 += i
+  print s1
+
+  # Exclusive range 1..<5
+  var s2 = 0
+  for i in 1..<5:
+    s2 += i
+  print s2
+
+  # Downward range with negative step
+  var s3 = 0
+  for i in 10..0 step -2:
+    s3 += i
+  print s3
+
+  # Repeat & break/continue
+  var hits = 0
+  repeat 4:
+    hits += 1
+  print hits
+
+  var w = 0
+  var oddSum = 0
+  while w < 10:
+    w += 1
+    if w % 2 == 0:
+      continue
+    if w > 7:
+      break
+    oddSum += w
+  print oddSum

@@ -1,0 +1,9 @@
+greet(name: String):
+  print name
+
+square(x: int) = x * x
+
+main():
+  greet "Hello from Native Quds!"
+  greet "مرحبا من لغة القدس!"
+  print square(7)

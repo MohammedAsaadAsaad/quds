@@ -1,0 +1,961 @@
+#include "parser.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Parser {
+    const QudsToken *tokens;
+    size_t count;
+    size_t pos;
+    QudsArena *arena;
+    QudsDiagList *diags;
+} Parser;
+
+static const QudsToken *peek(const Parser *p, size_t delta) {
+    if (p->pos + delta >= p->count) {
+        return &p->tokens[p->count - 1];
+    }
+    return &p->tokens[p->pos + delta];
+}
+
+static const QudsToken *cur(const Parser *p) {
+    return peek(p, 0);
+}
+
+static const QudsToken *advance(Parser *p) {
+    const QudsToken *t = cur(p);
+    if (p->pos + 1 < p->count) {
+        p->pos++;
+    }
+    return t;
+}
+
+static bool check(const Parser *p, QudsTokenKind kind) {
+    return cur(p)->kind == kind;
+}
+
+static bool match(Parser *p, QudsTokenKind kind) {
+    if (check(p, kind)) {
+        advance(p);
+        return true;
+    }
+    return false;
+}
+
+static bool expect(Parser *p, QudsTokenKind kind, const char *msg) {
+    if (check(p, kind)) {
+        advance(p);
+        return true;
+    }
+    quds_diag_errorf(p->diags, cur(p)->span, "E100",
+                     "%s (found '%s')", msg, quds_token_kind_name(cur(p)->kind));
+    return false;
+}
+
+static void skip_newlines(Parser *p) {
+    while (check(p, TOK_NEWLINE)) {
+        advance(p);
+    }
+}
+
+static void sync_to_newline(Parser *p) {
+    while (!check(p, TOK_EOF) && !check(p, TOK_NEWLINE) && !check(p, TOK_DEDENT)) {
+        advance(p);
+    }
+    if (check(p, TOK_NEWLINE)) {
+        advance(p);
+    }
+}
+
+static QudsExpr *parse_expr(Parser *p);
+static QudsStmt *parse_stmt(Parser *p);
+static QudsBlock parse_suite(Parser *p);
+
+static QudsTypeRef parse_type_ref(Parser *p) {
+    QudsTypeRef tr;
+    memset(&tr, 0, sizeof(tr));
+    if (check(p, TOK_IDENT) || check(p, TOK_KW_VOID)) {
+        const QudsToken *tok = advance(p);
+        tr.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, tok->lexeme.data, tok->lexeme.len));
+        tr.span = tok->span;
+    } else {
+        quds_diag_errorf(p->diags, cur(p)->span, "E101",
+                         "expected type name (found '%s')", quds_token_kind_name(cur(p)->kind));
+        tr.name = quds_sv_from_cstr("");
+        tr.span = cur(p)->span;
+    }
+    return tr;
+}
+
+static bool can_start_juxtaposed_arg(QudsTokenKind k) {
+    switch (k) {
+        case TOK_INT_LIT:
+        case TOK_FLOAT_LIT:
+        case TOK_STRING_LIT:
+        case TOK_KW_TRUE:
+        case TOK_KW_FALSE:
+        case TOK_IDENT:
+        case TOK_KW_NOT:
+        case TOK_BANG:
+        case TOK_TILDE:
+        case TOK_KW_IF:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static QudsExpr *make_expr(Parser *p, QudsExprKind kind, QudsSpan span) {
+    QudsExpr *e = QUDS_ARENA_NEW(p->arena, QudsExpr);
+    e->kind = kind;
+    e->span = span;
+    e->type = quds_type_primitive(TY_UNKNOWN);
+    return e;
+}
+
+static QudsStmt *make_stmt(Parser *p, QudsStmtKind kind, QudsSpan span) {
+    QudsStmt *s = QUDS_ARENA_NEW(p->arena, QudsStmt);
+    s->kind = kind;
+    s->span = span;
+    return s;
+}
+
+static QudsExpr *parse_primary(Parser *p) {
+    const QudsToken *tok = cur(p);
+
+    if (tok->kind == TOK_INT_LIT) {
+        advance(p);
+        QudsExpr *e = make_expr(p, EXPR_INT, tok->span);
+        e->as.int_val = tok->int_val;
+        return e;
+    }
+    if (tok->kind == TOK_FLOAT_LIT) {
+        advance(p);
+        QudsExpr *e = make_expr(p, EXPR_FLOAT, tok->span);
+        e->as.float_val = tok->float_val;
+        return e;
+    }
+    if (tok->kind == TOK_KW_TRUE || tok->kind == TOK_KW_FALSE) {
+        advance(p);
+        QudsExpr *e = make_expr(p, EXPR_BOOL, tok->span);
+        e->as.bool_val = (tok->kind == TOK_KW_TRUE);
+        return e;
+    }
+    if (tok->kind == TOK_STRING_LIT) {
+        advance(p);
+        QudsExpr *e = make_expr(p, EXPR_STRING, tok->span);
+        e->as.str_val.data = tok->str_val;
+        e->as.str_val.len = tok->str_len;
+        return e;
+    }
+    if (tok->kind == TOK_IDENT) {
+        advance(p);
+        QudsExpr *e = make_expr(p, EXPR_IDENT, tok->span);
+        e->as.ident.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, tok->lexeme.data, tok->lexeme.len));
+        return e;
+    }
+    if (tok->kind == TOK_LPAREN) {
+        advance(p);
+        QudsExpr *inner = parse_expr(p);
+        expect(p, TOK_RPAREN, "expected ')' after expression");
+        return inner;
+    }
+    if (tok->kind == TOK_KW_IF) {
+        QudsSpan start = tok->span;
+        advance(p);
+        QudsExpr *cond = parse_expr(p);
+        expect(p, TOK_COLON, "expected ':' after if-expression condition");
+        QudsExpr *then_e = parse_expr(p);
+        expect(p, TOK_KW_ELSE, "if-expression requires 'else' branch");
+        expect(p, TOK_COLON, "expected ':' after 'else' in if-expression");
+        QudsExpr *else_e = parse_expr(p);
+        QudsExpr *e = make_expr(p, EXPR_IF, quds_span_merge(start, else_e->span));
+        e->as.if_expr.cond = cond;
+        e->as.if_expr.then_expr = then_e;
+        e->as.if_expr.else_expr = else_e;
+        return e;
+    }
+
+    quds_diag_errorf(p->diags, tok->span, "E102",
+                     "expected expression (found '%s')", quds_token_kind_name(tok->kind));
+    QudsExpr *err = make_expr(p, EXPR_INT, tok->span);
+    err->type = quds_type_primitive(TY_ERROR);
+    if (!check(p, TOK_EOF) && !check(p, TOK_NEWLINE) && !check(p, TOK_DEDENT)) {
+        advance(p);
+    }
+    return err;
+}
+
+static QudsExpr *parse_call_args(Parser *p, QudsExpr *callee) {
+    QudsSpan start = callee->span;
+    advance(p); /* '(' */
+
+    QudsArg *args = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+
+    if (!check(p, TOK_RPAREN)) {
+        for (;;) {
+            QudsArg arg;
+            memset(&arg, 0, sizeof(arg));
+            if (check(p, TOK_IDENT) && peek(p, 1)->kind == TOK_COLON) {
+                const QudsToken *ntok = advance(p);
+                advance(p); /* ':' */
+                arg.is_named = true;
+                arg.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+                arg.value = parse_expr(p);
+                arg.span = quds_span_merge(ntok->span, arg.value->span);
+            } else {
+                arg.is_named = false;
+                arg.value = parse_expr(p);
+                arg.span = arg.value->span;
+            }
+            if (count >= cap) {
+                size_t next_cap = cap ? cap * 2 : 4;
+                QudsArg *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsArg, next_cap);
+                if (count > 0) {
+                    memcpy(next, args, sizeof(QudsArg) * count);
+                }
+                args = next;
+                cap = next_cap;
+            }
+            args[count++] = arg;
+            if (!match(p, TOK_COMMA)) {
+                break;
+            }
+            if (check(p, TOK_RPAREN)) {
+                break; /* allow trailing comma */
+            }
+        }
+    }
+
+    const QudsToken *rp = cur(p);
+    expect(p, TOK_RPAREN, "expected ')' after argument list");
+    QudsExpr *call = make_expr(p, EXPR_CALL, quds_span_merge(start, rp->span));
+    call->as.call.callee = callee;
+    call->as.call.args = args;
+    call->as.call.arg_count = count;
+    return call;
+}
+
+static QudsExpr *parse_postfix(Parser *p) {
+    QudsExpr *expr = parse_primary(p);
+    for (;;) {
+        if (check(p, TOK_LPAREN)) {
+            expr = parse_call_args(p, expr);
+        } else if (match(p, TOK_DOT)) {
+            if (!check(p, TOK_IDENT)) {
+                quds_diag_errorf(p->diags, cur(p)->span, "E103", "expected field or method name after '.'");
+                break;
+            }
+            const QudsToken *ftok = advance(p);
+            QudsExpr *f = make_expr(p, EXPR_FIELD, quds_span_merge(expr->span, ftok->span));
+            f->as.field.object = expr;
+            f->as.field.field_name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ftok->lexeme.data, ftok->lexeme.len));
+            f->as.field.field_index = -1;
+            expr = f;
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+static QudsExpr *parse_unary(Parser *p) {
+    const QudsToken *tok = cur(p);
+    if (tok->kind == TOK_MINUS) {
+        advance(p);
+        QudsExpr *op = parse_unary(p);
+        QudsExpr *e = make_expr(p, EXPR_UNARY, quds_span_merge(tok->span, op->span));
+        e->as.unary.op = UNOP_NEG;
+        e->as.unary.operand = op;
+        return e;
+    }
+    if (tok->kind == TOK_KW_NOT || tok->kind == TOK_BANG) {
+        advance(p);
+        QudsExpr *op = parse_unary(p);
+        QudsExpr *e = make_expr(p, EXPR_UNARY, quds_span_merge(tok->span, op->span));
+        e->as.unary.op = UNOP_NOT;
+        e->as.unary.operand = op;
+        return e;
+    }
+    if (tok->kind == TOK_TILDE) {
+        advance(p);
+        QudsExpr *op = parse_unary(p);
+        QudsExpr *e = make_expr(p, EXPR_UNARY, quds_span_merge(tok->span, op->span));
+        e->as.unary.op = UNOP_BITNOT;
+        e->as.unary.operand = op;
+        return e;
+    }
+    return parse_postfix(p);
+}
+
+static QudsExpr *parse_cast(Parser *p) {
+    QudsExpr *expr = parse_unary(p);
+    while (match(p, TOK_KW_TO)) {
+        QudsTypeRef tr = parse_type_ref(p);
+        QudsExpr *c = make_expr(p, EXPR_CAST, quds_span_merge(expr->span, tr.span));
+        c->as.cast.expr = expr;
+        c->as.cast.target = tr;
+        expr = c;
+    }
+    return expr;
+}
+
+static int binop_precedence(QudsTokenKind kind, QudsBinOp *out_op) {
+    switch (kind) {
+        case TOK_KW_OR: *out_op = BINOP_OR; return 1;
+        case TOK_KW_AND: *out_op = BINOP_AND; return 2;
+        case TOK_EQ: *out_op = BINOP_EQ; return 3;
+        case TOK_NEQ: *out_op = BINOP_NEQ; return 3;
+        case TOK_LT: *out_op = BINOP_LT; return 4;
+        case TOK_LTE: *out_op = BINOP_LTE; return 4;
+        case TOK_GT: *out_op = BINOP_GT; return 4;
+        case TOK_GTE: *out_op = BINOP_GTE; return 4;
+        case TOK_PIPE: *out_op = BINOP_BITOR; return 5;
+        case TOK_CARET: *out_op = BINOP_BITXOR; return 6;
+        case TOK_AMP: *out_op = BINOP_BITAND; return 7;
+        case TOK_LSHIFT: *out_op = BINOP_SHL; return 8;
+        case TOK_RSHIFT: *out_op = BINOP_SHR; return 8;
+        case TOK_PLUS: *out_op = BINOP_ADD; return 9;
+        case TOK_MINUS: *out_op = BINOP_SUB; return 9;
+        case TOK_STAR: *out_op = BINOP_MUL; return 10;
+        case TOK_SLASH: *out_op = BINOP_DIV; return 10;
+        case TOK_TILDE_SLASH: *out_op = BINOP_IDIV; return 10;
+        case TOK_PERCENT: *out_op = BINOP_MOD; return 10;
+        default: return 0;
+    }
+}
+
+static QudsExpr *parse_binary(Parser *p, int min_prec) {
+    QudsExpr *lhs = parse_cast(p);
+    for (;;) {
+        QudsBinOp op;
+        int prec = binop_precedence(cur(p)->kind, &op);
+        if (prec < min_prec || prec == 0) {
+            break;
+        }
+        advance(p);
+        QudsExpr *rhs = parse_binary(p, prec + 1);
+        QudsExpr *bin = make_expr(p, EXPR_BINARY, quds_span_merge(lhs->span, rhs->span));
+        bin->as.binary.op = op;
+        bin->as.binary.left = lhs;
+        bin->as.binary.right = rhs;
+        lhs = bin;
+    }
+    return lhs;
+}
+
+static QudsExpr *parse_expr(Parser *p) {
+    QudsExpr *lhs = parse_binary(p, 1);
+    /* Pipeline operator |> (QUDS-105): lhs |> fn  or  lhs |> fn(args...) */
+    while (match(p, TOK_PIPELINE)) {
+        QudsExpr *rhs = parse_binary(p, 1);
+        if (rhs->kind == EXPR_CALL) {
+            /* Prepend lhs to existing argument list */
+            size_t new_count = rhs->as.call.arg_count + 1;
+            QudsArg *new_args = QUDS_ARENA_NEW_ARRAY(p->arena, QudsArg, new_count);
+            new_args[0].is_named = false;
+            new_args[0].name = quds_sv_from_cstr("");
+            new_args[0].value = lhs;
+            new_args[0].span = lhs->span;
+            for (size_t i = 0; i < rhs->as.call.arg_count; i++) {
+                new_args[i + 1] = rhs->as.call.args[i];
+            }
+            rhs->as.call.args = new_args;
+            rhs->as.call.arg_count = new_count;
+            rhs->span = quds_span_merge(lhs->span, rhs->span);
+            lhs = rhs;
+        } else {
+            QudsExpr *call = make_expr(p, EXPR_CALL, quds_span_merge(lhs->span, rhs->span));
+            call->as.call.callee = rhs;
+            call->as.call.args = QUDS_ARENA_NEW_ARRAY(p->arena, QudsArg, 1);
+            call->as.call.args[0].is_named = false;
+            call->as.call.args[0].name = quds_sv_from_cstr("");
+            call->as.call.args[0].value = lhs;
+            call->as.call.args[0].span = lhs->span;
+            call->as.call.arg_count = 1;
+            lhs = call;
+        }
+    }
+    return lhs;
+}
+
+static QudsBlock parse_suite(Parser *p) {
+    QudsBlock block;
+    memset(&block, 0, sizeof(block));
+    block.span = cur(p)->span;
+
+    /* Single-line suite: `if cond: return 1` */
+    if (!check(p, TOK_NEWLINE)) {
+        QudsStmt *single = parse_stmt(p);
+        block.stmts = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStmt *, 1);
+        block.stmts[0] = single;
+        block.count = 1;
+        block.span = single->span;
+        return block;
+    }
+
+    skip_newlines(p);
+    if (!expect(p, TOK_INDENT, "expected indented block after ':'")) {
+        return block;
+    }
+
+    QudsStmt **list = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+
+    while (!check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
+        skip_newlines(p);
+        if (check(p, TOK_EOF) || check(p, TOK_DEDENT)) {
+            break;
+        }
+        QudsStmt *st = parse_stmt(p);
+        if (count >= cap) {
+            size_t next_cap = cap ? cap * 2 : 8;
+            QudsStmt **next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStmt *, next_cap);
+            if (count > 0) {
+                memcpy(next, list, sizeof(QudsStmt *) * count);
+            }
+            list = next;
+            cap = next_cap;
+        }
+        list[count++] = st;
+    }
+
+    expect(p, TOK_DEDENT, "expected dedent at end of block");
+    block.stmts = list;
+    block.count = count;
+    if (count > 0) {
+        block.span = quds_span_merge(list[0]->span, list[count - 1]->span);
+    }
+    return block;
+}
+
+static bool is_compound_assign(QudsTokenKind k, QudsAssignOp *out_op) {
+    switch (k) {
+        case TOK_PLUS_ASSIGN: *out_op = ASSIGN_ADD; return true;
+        case TOK_MINUS_ASSIGN: *out_op = ASSIGN_SUB; return true;
+        case TOK_STAR_ASSIGN: *out_op = ASSIGN_MUL; return true;
+        case TOK_SLASH_ASSIGN: *out_op = ASSIGN_DIV; return true;
+        case TOK_PERCENT_ASSIGN: *out_op = ASSIGN_MOD; return true;
+        default: return false;
+    }
+}
+
+static QudsStmt *parse_binding_stmt(Parser *p, bool is_shadow, bool is_var, bool is_const, QudsSpan start) {
+    if (!check(p, TOK_IDENT)) {
+        quds_diag_errorf(p->diags, cur(p)->span, "E104", "expected variable name in declaration");
+        sync_to_newline(p);
+        return make_stmt(p, STMT_BREAK, start);
+    }
+    const QudsToken *ntok = advance(p);
+    QudsStrView name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+    bool has_type = false;
+    QudsTypeRef tr;
+    memset(&tr, 0, sizeof(tr));
+    if (match(p, TOK_COLON)) {
+        has_type = true;
+        tr = parse_type_ref(p);
+    }
+    expect(p, TOK_ASSIGN, "expected '=' in binding declaration");
+    QudsExpr *init = parse_expr(p);
+    if (check(p, TOK_NEWLINE)) {
+        advance(p);
+    }
+    QudsStmt *st = make_stmt(p, STMT_BINDING, quds_span_merge(start, init->span));
+    st->as.binding.name = name;
+    st->as.binding.is_var = is_var;
+    st->as.binding.is_const = is_const;
+    st->as.binding.is_shadow = is_shadow;
+    st->as.binding.is_bare = (!is_var && !is_const && !is_shadow && !has_type);
+    st->as.binding.has_type = has_type;
+    st->as.binding.type_ref = tr;
+    st->as.binding.init = init;
+    return st;
+}
+
+static QudsStmt *parse_if_stmt(Parser *p) {
+    QudsSpan start = cur(p)->span;
+    QudsIfBranch *branches = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+
+    advance(p); /* 'if' */
+    for (;;) {
+        QudsIfBranch br;
+        memset(&br, 0, sizeof(br));
+        br.span = cur(p)->span;
+        br.cond = parse_expr(p);
+        expect(p, TOK_COLON, "expected ':' after if condition");
+        br.body = parse_suite(p);
+        br.span = quds_span_merge(br.cond->span, br.body.span);
+
+        if (count >= cap) {
+            size_t next_cap = cap ? cap * 2 : 4;
+            QudsIfBranch *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsIfBranch, next_cap);
+            if (count > 0) memcpy(next, branches, sizeof(QudsIfBranch) * count);
+            branches = next;
+            cap = next_cap;
+        }
+        branches[count++] = br;
+
+        skip_newlines(p);
+        if (!check(p, TOK_KW_ELSE)) {
+            break;
+        }
+        advance(p); /* 'else' */
+        if (match(p, TOK_KW_IF)) {
+            continue;
+        }
+        QudsIfBranch else_br;
+        memset(&else_br, 0, sizeof(else_br));
+        else_br.cond = NULL;
+        expect(p, TOK_COLON, "expected ':' after 'else'");
+        else_br.body = parse_suite(p);
+        else_br.span = else_br.body.span;
+        if (count >= cap) {
+            size_t next_cap = cap ? cap * 2 : 4;
+            QudsIfBranch *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsIfBranch, next_cap);
+            if (count > 0) memcpy(next, branches, sizeof(QudsIfBranch) * count);
+            branches = next;
+            cap = next_cap;
+        }
+        branches[count++] = else_br;
+        break;
+    }
+
+    QudsStmt *st = make_stmt(p, STMT_IF, quds_span_merge(start, branches[count - 1].span));
+    st->as.if_stmt.branches = branches;
+    st->as.if_stmt.branch_count = count;
+    return st;
+}
+
+static QudsStmt *parse_stmt(Parser *p) {
+    const QudsToken *tok = cur(p);
+
+    if (tok->kind == TOK_KW_SHADOW) {
+        QudsSpan start = tok->span;
+        advance(p);
+        bool is_var = match(p, TOK_KW_VAR);
+        bool is_const = !is_var && match(p, TOK_KW_CONST);
+        return parse_binding_stmt(p, true, is_var, is_const, start);
+    }
+    if (tok->kind == TOK_KW_VAR) {
+        QudsSpan start = tok->span;
+        advance(p);
+        return parse_binding_stmt(p, false, true, false, start);
+    }
+    if (tok->kind == TOK_KW_CONST) {
+        QudsSpan start = tok->span;
+        advance(p);
+        return parse_binding_stmt(p, false, false, true, start);
+    }
+    if (tok->kind == TOK_KW_IF) {
+        return parse_if_stmt(p);
+    }
+    if (tok->kind == TOK_KW_WHILE) {
+        QudsSpan start = tok->span;
+        advance(p);
+        QudsExpr *cond = parse_expr(p);
+        expect(p, TOK_COLON, "expected ':' after while condition");
+        QudsBlock body = parse_suite(p);
+        QudsStmt *st = make_stmt(p, STMT_WHILE, quds_span_merge(start, body.span));
+        st->as.while_stmt.cond = cond;
+        st->as.while_stmt.body = body;
+        return st;
+    }
+    if (tok->kind == TOK_KW_FOR) {
+        QudsSpan start = tok->span;
+        advance(p);
+        if (!check(p, TOK_IDENT)) {
+            quds_diag_errorf(p->diags, cur(p)->span, "E105", "expected loop variable name after 'for'");
+            sync_to_newline(p);
+            return make_stmt(p, STMT_BREAK, start);
+        }
+        const QudsToken *vtok = advance(p);
+        QudsStrView vname = quds_sv_from_cstr(quds_arena_strdup(p->arena, vtok->lexeme.data, vtok->lexeme.len));
+        expect(p, TOK_KW_IN, "expected 'in' after loop variable");
+        QudsExpr *range_start = parse_expr(p);
+        bool inclusive = true;
+        if (match(p, TOK_DOT_DOT)) {
+            inclusive = true;
+        } else if (match(p, TOK_DOT_DOT_LT)) {
+            inclusive = false;
+        } else {
+            quds_diag_errorf(p->diags, cur(p)->span, "E106",
+                             "expected '..' or '..<' range operator in for-loop");
+        }
+        QudsExpr *range_end = parse_expr(p);
+        QudsExpr *step_expr = NULL;
+        if (match(p, TOK_KW_STEP)) {
+            step_expr = parse_expr(p);
+        }
+        expect(p, TOK_COLON, "expected ':' after for-loop header");
+        QudsBlock body = parse_suite(p);
+        QudsStmt *st = make_stmt(p, STMT_FOR_RANGE, quds_span_merge(start, body.span));
+        st->as.for_range.var_name = vname;
+        st->as.for_range.start = range_start;
+        st->as.for_range.end = range_end;
+        st->as.for_range.step = step_expr;
+        st->as.for_range.inclusive = inclusive;
+        st->as.for_range.body = body;
+        return st;
+    }
+    if (tok->kind == TOK_KW_REPEAT) {
+        QudsSpan start = tok->span;
+        advance(p);
+        QudsExpr *count = parse_expr(p);
+        expect(p, TOK_COLON, "expected ':' after repeat count");
+        QudsBlock body = parse_suite(p);
+        QudsStmt *st = make_stmt(p, STMT_REPEAT, quds_span_merge(start, body.span));
+        st->as.repeat_stmt.count = count;
+        st->as.repeat_stmt.body = body;
+        return st;
+    }
+    if (tok->kind == TOK_KW_RETURN) {
+        QudsSpan start = tok->span;
+        advance(p);
+        QudsExpr *val = NULL;
+        if (!check(p, TOK_NEWLINE) && !check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
+            val = parse_expr(p);
+        }
+        if (check(p, TOK_NEWLINE)) advance(p);
+        QudsStmt *st = make_stmt(p, STMT_RETURN, val ? quds_span_merge(start, val->span) : start);
+        st->as.ret.value = val;
+        return st;
+    }
+    if (tok->kind == TOK_KW_BREAK) {
+        QudsSpan start = tok->span;
+        advance(p);
+        if (check(p, TOK_NEWLINE)) advance(p);
+        return make_stmt(p, STMT_BREAK, start);
+    }
+    if (tok->kind == TOK_KW_CONTINUE) {
+        QudsSpan start = tok->span;
+        advance(p);
+        if (check(p, TOK_NEWLINE)) advance(p);
+        return make_stmt(p, STMT_CONTINUE, start);
+    }
+    if (tok->kind == TOK_KW_PRINT) {
+        QudsSpan start = tok->span;
+        advance(p);
+        QudsExpr *val = NULL;
+        if (match(p, TOK_LPAREN)) {
+            val = parse_expr(p);
+            expect(p, TOK_RPAREN, "expected ')' after print argument");
+        } else {
+            val = parse_expr(p);
+        }
+        if (check(p, TOK_NEWLINE)) advance(p);
+        QudsStmt *st = make_stmt(p, STMT_PRINT, quds_span_merge(start, val->span));
+        st->as.print_stmt.value = val;
+        return st;
+    }
+    if (tok->kind == TOK_KW_PANIC) {
+        QudsSpan start = tok->span;
+        advance(p);
+        QudsExpr *val = NULL;
+        if (match(p, TOK_LPAREN)) {
+            val = parse_expr(p);
+            expect(p, TOK_RPAREN, "expected ')' after panic argument");
+        } else {
+            val = parse_expr(p);
+        }
+        if (check(p, TOK_NEWLINE)) advance(p);
+        QudsStmt *st = make_stmt(p, STMT_PANIC, quds_span_merge(start, val->span));
+        st->as.panic_stmt.value = val;
+        return st;
+    }
+
+    /* Typed or bare immutable binding: `name: Type = expr` or `name = expr` */
+    if (tok->kind == TOK_IDENT && (peek(p, 1)->kind == TOK_COLON || peek(p, 1)->kind == TOK_ASSIGN)) {
+        return parse_binding_stmt(p, false, false, false, tok->span);
+    }
+
+    /* Expression, juxtaposition call (`foo arg`), or assignment (`a.b = c`, `x += 1`) */
+    QudsExpr *lhs = parse_expr(p);
+
+    /* Juxtaposition single-argument call (QUDS-009): `greet "World"` */
+    if (lhs->kind == EXPR_IDENT && can_start_juxtaposed_arg(cur(p)->kind)) {
+        QudsExpr *arg_expr = parse_expr(p);
+        QudsExpr *call = make_expr(p, EXPR_CALL, quds_span_merge(lhs->span, arg_expr->span));
+        call->as.call.callee = lhs;
+        call->as.call.args = QUDS_ARENA_NEW_ARRAY(p->arena, QudsArg, 1);
+        call->as.call.args[0].is_named = false;
+        call->as.call.args[0].name = quds_sv_from_cstr("");
+        call->as.call.args[0].value = arg_expr;
+        call->as.call.args[0].span = arg_expr->span;
+        call->as.call.arg_count = 1;
+        lhs = call;
+    }
+
+    QudsAssignOp aop = ASSIGN_EQ;
+    if (match(p, TOK_ASSIGN)) {
+        QudsExpr *rhs = parse_expr(p);
+        if (check(p, TOK_NEWLINE)) advance(p);
+        QudsStmt *st = make_stmt(p, STMT_ASSIGN, quds_span_merge(lhs->span, rhs->span));
+        st->as.assign.target = lhs;
+        st->as.assign.op = ASSIGN_EQ;
+        st->as.assign.value = rhs;
+        return st;
+    }
+    if (is_compound_assign(cur(p)->kind, &aop)) {
+        advance(p);
+        QudsExpr *rhs = parse_expr(p);
+        if (check(p, TOK_NEWLINE)) advance(p);
+        QudsStmt *st = make_stmt(p, STMT_ASSIGN, quds_span_merge(lhs->span, rhs->span));
+        st->as.assign.target = lhs;
+        st->as.assign.op = aop;
+        st->as.assign.value = rhs;
+        return st;
+    }
+
+    if (check(p, TOK_NEWLINE)) advance(p);
+    QudsStmt *st = make_stmt(p, STMT_EXPR, lhs->span);
+    st->as.expr_stmt.expr = lhs;
+    return st;
+}
+
+static QudsFuncDecl *parse_func_decl(Parser *p, QudsValueClassDecl *owner) {
+    const QudsToken *ntok = advance(p);
+    QudsFuncDecl *fn = QUDS_ARENA_NEW(p->arena, QudsFuncDecl);
+    fn->name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+    fn->owner_vclass = owner;
+    fn->span = ntok->span;
+    fn->resolved_return_type = quds_type_primitive(TY_UNKNOWN);
+
+    expect(p, TOK_LPAREN, "expected '(' after function name");
+    QudsParam *params = NULL;
+    size_t pcount = 0;
+    size_t pcap = 0;
+    if (!check(p, TOK_RPAREN)) {
+        for (;;) {
+            QudsParam param;
+            memset(&param, 0, sizeof(param));
+            QudsSpan pstart = cur(p)->span;
+            param.is_mut = match(p, TOK_KW_MUT);
+            if (!check(p, TOK_IDENT)) {
+                quds_diag_errorf(p->diags, cur(p)->span, "E107", "expected parameter name");
+                break;
+            }
+            const QudsToken *ptok = advance(p);
+            param.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ptok->lexeme.data, ptok->lexeme.len));
+            expect(p, TOK_COLON, "expected ':' after parameter name");
+            param.type_ref = parse_type_ref(p);
+            param.span = quds_span_merge(pstart, param.type_ref.span);
+
+            if (pcount >= pcap) {
+                size_t next_cap = pcap ? pcap * 2 : 4;
+                QudsParam *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsParam, next_cap);
+                if (pcount > 0) memcpy(next, params, sizeof(QudsParam) * pcount);
+                params = next;
+                pcap = next_cap;
+            }
+            params[pcount++] = param;
+            if (!match(p, TOK_COMMA)) {
+                break;
+            }
+            if (check(p, TOK_RPAREN)) {
+                break;
+            }
+        }
+    }
+    expect(p, TOK_RPAREN, "expected ')' after parameter list");
+    fn->params = params;
+    fn->param_count = pcount;
+
+    if (match(p, TOK_ARROW)) {
+        fn->has_return_type = true;
+        fn->return_type_ref = parse_type_ref(p);
+    }
+
+    if (match(p, TOK_ASSIGN)) {
+        fn->is_expr_body = true;
+        fn->expr_body = parse_expr(p);
+        fn->span = quds_span_merge(fn->span, fn->expr_body->span);
+        if (check(p, TOK_NEWLINE)) advance(p);
+    } else if (match(p, TOK_COLON)) {
+        fn->is_expr_body = false;
+        fn->block_body = parse_suite(p);
+        fn->span = quds_span_merge(fn->span, fn->block_body.span);
+    } else {
+        quds_diag_errorf(p->diags, cur(p)->span, "E108",
+                         "expected ':' or '=' to start function body");
+        sync_to_newline(p);
+    }
+    return fn;
+}
+
+static QudsValueClassDecl *parse_value_class(Parser *p) {
+    QudsSpan start = cur(p)->span;
+    advance(p); /* 'value' */
+    expect(p, TOK_KW_CLASS, "expected 'class' after 'value'");
+    if (!check(p, TOK_IDENT)) {
+        quds_diag_errorf(p->diags, cur(p)->span, "E109", "expected value class name");
+        sync_to_newline(p);
+        return NULL;
+    }
+    const QudsToken *ntok = advance(p);
+    QudsValueClassDecl *vc = QUDS_ARENA_NEW(p->arena, QudsValueClassDecl);
+    vc->name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+    vc->span = quds_span_merge(start, ntok->span);
+
+    expect(p, TOK_COLON, "expected ':' after value class name");
+    skip_newlines(p);
+    if (!expect(p, TOK_INDENT, "expected indented body for value class")) {
+        return vc;
+    }
+
+    QudsFieldDecl *fields = NULL;
+    size_t fcount = 0, fcap = 0;
+    QudsFuncDecl **methods = NULL;
+    size_t mcount = 0, mcap = 0;
+
+    while (!check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
+        skip_newlines(p);
+        if (check(p, TOK_EOF) || check(p, TOK_DEDENT)) {
+            break;
+        }
+        if (check(p, TOK_IDENT) && peek(p, 1)->kind == TOK_LPAREN) {
+            QudsFuncDecl *m = parse_func_decl(p, vc);
+            if (mcount >= mcap) {
+                size_t next_cap = mcap ? mcap * 2 : 4;
+                QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsFuncDecl *, next_cap);
+                if (mcount > 0) memcpy(next, methods, sizeof(QudsFuncDecl *) * mcount);
+                methods = next;
+                mcap = next_cap;
+            }
+            methods[mcount++] = m;
+        } else if (check(p, TOK_IDENT) && peek(p, 1)->kind == TOK_COLON) {
+            const QudsToken *ftok = advance(p);
+            advance(p); /* ':' */
+            QudsFieldDecl fd;
+            memset(&fd, 0, sizeof(fd));
+            fd.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ftok->lexeme.data, ftok->lexeme.len));
+            fd.type_ref = parse_type_ref(p);
+            fd.span = quds_span_merge(ftok->span, fd.type_ref.span);
+            if (match(p, TOK_ASSIGN)) {
+                fd.default_expr = parse_expr(p);
+                fd.span = quds_span_merge(fd.span, fd.default_expr->span);
+            }
+            if (check(p, TOK_NEWLINE)) advance(p);
+
+            if (fcount >= fcap) {
+                size_t next_cap = fcap ? fcap * 2 : 4;
+                QudsFieldDecl *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsFieldDecl, next_cap);
+                if (fcount > 0) memcpy(next, fields, sizeof(QudsFieldDecl) * fcount);
+                fields = next;
+                fcap = next_cap;
+            }
+            fields[fcount++] = fd;
+        } else {
+            quds_diag_errorf(p->diags, cur(p)->span, "E110",
+                             "expected field or method declaration inside value class '%s'",
+                             vc->name.data);
+            sync_to_newline(p);
+        }
+    }
+
+    expect(p, TOK_DEDENT, "expected dedent after value class body");
+    vc->fields = fields;
+    vc->field_count = fcount;
+    vc->methods = methods;
+    vc->method_count = mcount;
+    return vc;
+}
+
+static QudsConstDecl *parse_top_const(Parser *p) {
+    QudsSpan start = cur(p)->span;
+    advance(p); /* 'const' */
+    if (!check(p, TOK_IDENT)) {
+        quds_diag_errorf(p->diags, cur(p)->span, "E111", "expected constant name after 'const'");
+        sync_to_newline(p);
+        return NULL;
+    }
+    const QudsToken *ntok = advance(p);
+    QudsConstDecl *cd = QUDS_ARENA_NEW(p->arena, QudsConstDecl);
+    cd->name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+    cd->resolved_type = quds_type_primitive(TY_UNKNOWN);
+    if (match(p, TOK_COLON)) {
+        cd->has_type = true;
+        cd->type_ref = parse_type_ref(p);
+    }
+    expect(p, TOK_ASSIGN, "expected '=' in const declaration");
+    cd->init = parse_expr(p);
+    cd->span = quds_span_merge(start, cd->init->span);
+    if (check(p, TOK_NEWLINE)) advance(p);
+    return cd;
+}
+
+bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *diags, QudsProgram *out) {
+    memset(out, 0, sizeof(*out));
+    Parser p;
+    p.tokens = tokens->items;
+    p.count = tokens->count;
+    p.pos = 0;
+    p.arena = arena;
+    p.diags = diags;
+
+    QudsValueClassDecl **vclasses = NULL;
+    size_t vcount = 0, vcap = 0;
+    QudsConstDecl **consts = NULL;
+    size_t ccount = 0, ccap = 0;
+    QudsFuncDecl **funcs = NULL;
+    size_t fcount = 0, fcap = 0;
+
+    while (!check(&p, TOK_EOF)) {
+        skip_newlines(&p);
+        if (check(&p, TOK_EOF)) {
+            break;
+        }
+        if (check(&p, TOK_KW_VALUE)) {
+            QudsValueClassDecl *vc = parse_value_class(&p);
+            if (vc) {
+                if (vcount >= vcap) {
+                    size_t next_cap = vcap ? vcap * 2 : 4;
+                    QudsValueClassDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsValueClassDecl *, next_cap);
+                    if (vcount > 0) memcpy(next, vclasses, sizeof(QudsValueClassDecl *) * vcount);
+                    vclasses = next;
+                    vcap = next_cap;
+                }
+                vclasses[vcount++] = vc;
+            }
+        } else if (check(&p, TOK_KW_CONST)) {
+            QudsConstDecl *cd = parse_top_const(&p);
+            if (cd) {
+                if (ccount >= ccap) {
+                    size_t next_cap = ccap ? ccap * 2 : 4;
+                    QudsConstDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsConstDecl *, next_cap);
+                    if (ccount > 0) memcpy(next, consts, sizeof(QudsConstDecl *) * ccount);
+                    consts = next;
+                    ccap = next_cap;
+                }
+                consts[ccount++] = cd;
+            }
+        } else if (check(&p, TOK_IDENT) && peek(&p, 1)->kind == TOK_LPAREN) {
+            QudsFuncDecl *fn = parse_func_decl(&p, NULL);
+            if (fcount >= fcap) {
+                size_t next_cap = fcap ? fcap * 2 : 8;
+                QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsFuncDecl *, next_cap);
+                if (fcount > 0) memcpy(next, funcs, sizeof(QudsFuncDecl *) * fcount);
+                funcs = next;
+                fcap = next_cap;
+            }
+            funcs[fcount++] = fn;
+        } else {
+            quds_diag_errorf(diags, cur(&p)->span, "E112",
+                             "unexpected token '%s' at top level (expected function, value class, or const)",
+                             quds_token_kind_name(cur(&p)->kind));
+            sync_to_newline(&p);
+        }
+    }
+
+    out->vclasses = vclasses;
+    out->vclass_count = vcount;
+    out->consts = consts;
+    out->const_count = ccount;
+    out->funcs = funcs;
+    out->func_count = fcount;
+    return !quds_diag_has_errors(diags);
+}

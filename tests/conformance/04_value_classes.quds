@@ -1,0 +1,26 @@
+value class Point:
+  x: int
+  y: int = 10
+
+  manhattan() -> int:
+    return x + y
+
+value class Segment:
+  start: Point
+  end: Point
+
+  dx() = end.x - start.x
+
+shiftX(mut p: Point, dx: int):
+  p.x += dx
+
+main():
+  var a = Point(3)
+  b = Point(y: 10, x: 3)
+  print a == b
+  print a.manhattan()
+  shiftX(a, 7)
+  print a == b
+  print a
+  seg = Segment(start: b, end: a)
+  print seg.dx()

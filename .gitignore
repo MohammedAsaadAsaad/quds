@@ -1,0 +1,19 @@
+# Build outputs
+build/
+.quds_cache/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.dSYM/
+*.pdb
+
+# Generated test artifacts
+tests/**/*.gen.c
+tests/**/*.bin
+*.tmp

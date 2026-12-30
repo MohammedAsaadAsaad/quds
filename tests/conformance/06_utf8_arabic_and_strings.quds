@@ -1,0 +1,9 @@
+main():
+  city = "القدس"
+  other = "القدس"
+  ascii = "Quds"
+  print city
+  print city.byteLength
+  print city == other
+  print ascii < "Zebra"
+  print ascii == "Quds"

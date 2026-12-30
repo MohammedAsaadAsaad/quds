@@ -1,0 +1,4 @@
+main():
+  a: int = 1
+  b: double = 2.5
+  c = a + b

@@ -1,0 +1,16 @@
+main():
+  a: u8 = 200
+  b: u8 = 55
+  c: u8 = a + b
+  print c
+
+  n: i32 = -17
+  q: i32 = n ~/ 4
+  print q
+
+  f: f32 = 2.5
+  d: double = (f to double) + (c to double)
+  print d
+
+  mask: u32 = (1 to u32) << (4 to u32)
+  print mask

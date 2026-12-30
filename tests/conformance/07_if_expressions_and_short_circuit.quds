@@ -1,0 +1,12 @@
+boom() -> bool:
+  panic "short-circuit failed!"
+
+main():
+  a = false and boom()
+  b = true or boom()
+  print a
+  print b
+
+  score = 82
+  grade = if score >= 80: "A" else: "B"
+  print grade

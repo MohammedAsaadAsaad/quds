@@ -1,0 +1,16 @@
+const baseValue = 100
+
+addInPlace(mut target: int, delta: int):
+  target += delta
+
+main():
+  immutable = 10
+  var count = 5
+  if true:
+    count = 20          # QUDS-090: modifies outer mutable var
+    shadow immutable = 99
+    print immutable
+  print immutable
+  print count
+  addInPlace(count, baseValue)
+  print count
