@@ -83,6 +83,15 @@ QudsType quds_type_array(QudsArena *arena, QudsType elem, int64_t len) {
     return t;
 }
 
+QudsType quds_type_slice(QudsArena *arena, QudsType elem) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_SLICE;
+    t.elem = QUDS_ARENA_NEW(arena, QudsType);
+    *t.elem = elem;
+    return t;
+}
+
 QudsType quds_type_list(QudsArena *arena, QudsType elem) {
     QudsType t;
     memset(&t, 0, sizeof(t));
@@ -217,6 +226,7 @@ bool quds_type_eq(QudsType a, QudsType b) {
         case TY_ARRAY:
             return a.array_len == b.array_len && a.elem && b.elem && quds_type_eq(*a.elem, *b.elem);
         case TY_PTR:
+        case TY_SLICE:
         case TY_LIST:
         case TY_OPTIONAL:
         case TY_FUTURE:
@@ -267,6 +277,7 @@ const char *quds_type_name(QudsType t) {
         case TY_TASK: return "Task";
         case TY_TASK_GROUP: return "TaskGroup";
         case TY_ARRAY: return "[...; N]";
+        case TY_SLICE: return "Slice<...>";
         case TY_LIST: return "List<...>";
         case TY_MAP: return "Map<..., ...>";
         case TY_OPTIONAL: return "Optional<...>";
@@ -289,6 +300,11 @@ void quds_type_format(QudsType t, QudsBuf *out) {
             quds_buf_push_char(out, '[');
             if (t.elem) quds_type_format(*t.elem, out);
             quds_buf_appendf(out, "; %lld]", (long long)t.array_len);
+            break;
+        case TY_SLICE:
+            quds_buf_append(out, "Slice<");
+            if (t.elem) quds_type_format(*t.elem, out);
+            quds_buf_push_char(out, '>');
             break;
         case TY_LIST:
             quds_buf_append(out, "List<");
@@ -399,6 +415,10 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
             quds_buf_append(out, "arr_");
             if (t.elem) quds_type_mangle(*t.elem, out);
             quds_buf_appendf(out, "_%lld", (long long)t.array_len);
+            break;
+        case TY_SLICE:
+            quds_buf_append(out, "slice_");
+            if (t.elem) quds_type_mangle(*t.elem, out);
             break;
         case TY_FUNC:
             quds_buf_append(out, "fn_");

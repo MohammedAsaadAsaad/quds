@@ -11,6 +11,22 @@ typedef struct QudsManifestDep {
     char path[512];
 } QudsManifestDep;
 
+typedef struct QudsTargetConfig {
+    char cc[128];
+    char links[16][128];
+    size_t link_count;
+    char include_dirs[16][256];
+    size_t include_dir_count;
+    char c_sources[16][256];
+    size_t c_source_count;
+    char asm_sources[16][256];
+    size_t asm_source_count;
+    char cflags[16][128];
+    size_t cflag_count;
+    char ldflags[16][128];
+    size_t ldflag_count;
+} QudsTargetConfig;
+
 typedef struct QudsManifest {
     char name[256];
     char version[64];
@@ -35,6 +51,9 @@ typedef struct QudsManifest {
     size_t cflag_count;
     char ldflags[16][128];
     size_t ldflag_count;
+    QudsTargetConfig target_linux;
+    QudsTargetConfig target_windows;
+    QudsTargetConfig target_macos;
     QudsManifestDep deps[32];
     size_t dep_count;
 } QudsManifest;

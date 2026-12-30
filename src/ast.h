@@ -60,6 +60,7 @@ typedef enum QudsTypeKind {
     TY_FUNC,
     TY_PTR,
     TY_ARRAY,
+    TY_SLICE,
     TY_LIST,
     TY_MAP,
     TY_OPTIONAL,
@@ -85,7 +86,7 @@ struct QudsType {
     QudsInterfaceDecl *iface;   /* TY_INTERFACE */
     QudsSealedDecl *sealed;     /* TY_SEALED */
     QudsFuncType *fn_type;      /* TY_FUNC */
-    QudsType *elem;             /* TY_ARRAY, TY_LIST, TY_OPTIONAL, TY_PTR */
+    QudsType *elem;             /* TY_ARRAY, TY_SLICE, TY_LIST, TY_OPTIONAL, TY_PTR */
     int64_t array_len;          /* TY_ARRAY fixed length N */
     QudsType *key;              /* TY_MAP */
     QudsType *val;              /* TY_MAP */
@@ -238,7 +239,9 @@ typedef enum QudsBuiltinMethod {
     BM_STR_STARTS_WITH,
     BM_STR_ENDS_WITH,
     BM_STR_SLICE,
+    BM_STR_CHAR_SLICE,
     BM_STR_BYTE_AT,
+    BM_STR_CODEPOINT_AT,
     BM_STR_INDEX_OF,
     BM_STR_REPLACE,
     BM_STR_TRIM,
@@ -246,6 +249,7 @@ typedef enum QudsBuiltinMethod {
     BM_STR_TO_UPPER,
     BM_STR_TO_INT,
     BM_CHR,
+    BM_UTF8_CHR,
     BM_CLI_ARGC,
     BM_CLI_ARG,
     BM_FS_READ,
@@ -267,7 +271,11 @@ typedef enum QudsBuiltinMethod {
     BM_LIST_ADD,
     BM_LIST_POP,
     BM_LIST_CLEAR,
+    BM_LIST_AS_SLICE,
     BM_ARR_AS_PTR,
+    BM_ARR_AS_SLICE,
+    BM_SLICE_SUB,
+    BM_SLICE_AS_PTR,
     BM_MAP_SET,
     BM_MAP_CONTAINS,
     BM_MAP_REMOVE,
@@ -294,6 +302,7 @@ typedef enum QudsBuiltinProp {
     BP_STR_GRAPHEME_LEN,
     BP_STR_IS_SSO,
     BP_ARR_LEN,
+    BP_SLICE_LEN,
     BP_LIST_LEN,
     BP_LIST_IS_EMPTY,
     BP_MAP_LEN,
@@ -751,6 +760,10 @@ typedef struct QudsProgram {
     size_t mono_array_count;
     size_t mono_array_cap;
 
+    QudsType *mono_slices;
+    size_t mono_slice_count;
+    size_t mono_slice_cap;
+
     QudsType *mono_lists;
     size_t mono_list_count;
     size_t mono_list_cap;
@@ -796,6 +809,7 @@ QudsType quds_type_interface(QudsInterfaceDecl *iface);
 QudsType quds_type_sealed(QudsSealedDecl *sd);
 QudsType quds_type_ptr(QudsArena *arena, QudsType elem);
 QudsType quds_type_array(QudsArena *arena, QudsType elem, int64_t len);
+QudsType quds_type_slice(QudsArena *arena, QudsType elem);
 QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, QudsType ret);
 QudsType quds_type_list(QudsArena *arena, QudsType elem);
 QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);

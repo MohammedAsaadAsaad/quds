@@ -61,6 +61,7 @@ static bool compile_snippet(const char *code, QudsDiagList *diags, QudsBuf *out_
     if (ok) ok = quds_sema_check(&prog, &arena, diags);
     if (ok && out_c) {
         QudsCodegenOptions opts;
+        memset(&opts, 0, sizeof(opts));
         opts.emit_line_directives = true;
         opts.leak_check = true;
         quds_codegen_c(&prog, &src, opts, out_c);
@@ -845,6 +846,72 @@ static int test_tree_shaking_eliminates_dead_functions(void) {
     return 1;
 }
 
+static int test_target_manifest_and_utf8_runtime(void) {
+    /* 1. Multi-target quds.toml parsing */
+    const char *toml_path = "build/test_targets.toml";
+    FILE *f = fopen(toml_path, "wb");
+    ASSERT_TRUE(f != NULL);
+    fputs("[package]\n"
+          "name = \"cross_app\"\n"
+          "entry = \"src/main.quds\"\n"
+          "[build]\n"
+          "include_dirs = [\"native\"]\n"
+          "[target.linux]\n"
+          "links = [\"X11\", \"freetype\"]\n"
+          "c_sources = [\"native/linux.c\"]\n"
+          "[target.windows]\n"
+          "cc = \"x86_64-w64-mingw32-gcc\"\n"
+          "links = [\"gdi32\", \"user32\"]\n"
+          "ldflags = [\"-mwindows\"]\n", f);
+    fclose(f);
+
+    QudsManifest m;
+    memset(&m, 0, sizeof(m));
+    ASSERT_TRUE(quds_manifest_load(toml_path, &m));
+    ASSERT_EQ_INT(m.target_linux.link_count, 2);
+    ASSERT_TRUE(strcmp(m.target_linux.links[0], "X11") == 0);
+    ASSERT_EQ_INT(m.target_linux.c_source_count, 1);
+    ASSERT_TRUE(strcmp(m.target_linux.c_sources[0], "native/linux.c") == 0);
+    ASSERT_TRUE(strcmp(m.target_windows.cc, "x86_64-w64-mingw32-gcc") == 0);
+    ASSERT_EQ_INT(m.target_windows.link_count, 2);
+    ASSERT_TRUE(strcmp(m.target_windows.links[0], "gdi32") == 0);
+    ASSERT_EQ_INT(m.target_windows.ldflag_count, 1);
+    ASSERT_TRUE(strcmp(m.target_windows.ldflags[0], "-mwindows") == 0);
+    remove(toml_path);
+
+    /* 2. UTF-8 runtime helpers (zero-leak SSO/heap) */
+    QudsMemStats before = quds_rt_mem_stats();
+    QudsString qaf = quds_str_from_codepoint(0x0642); /* ق */
+    ASSERT_TRUE(quds_str_is_sso(qaf));
+    ASSERT_EQ_INT(quds_str_len(qaf), 2);
+    ASSERT_EQ_INT(quds_str_codepoint_at(qaf, 0), 0x0642);
+    ASSERT_EQ_INT(quds_str_codepoint_at(qaf, 1), -1);
+    quds_str_release(qaf);
+
+    QudsString ar = quds_str_lit("\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7\xd9\x8b \xd9\x82\xd8\xaf\xd8\xb3", 19);
+    QudsString sub = quds_str_char_slice(ar, 7, 10);
+    ASSERT_EQ_INT(quds_str_char_count(sub), 3);
+    ASSERT_EQ_INT(quds_str_codepoint_at(sub, 0), 0x0642);
+    quds_str_release(sub);
+    ASSERT_EQ_INT(quds_rt_mem_stats().live_allocs, before.live_allocs);
+
+    /* 3. Slice<T> indexing mutation rejected */
+    {
+        const char *bad =
+            "f(s: Slice<u8>):\n"
+            "  s[0] = 1 to u8\n"
+            "main():\n"
+            "  arr: [u8; 2] = [1, 2]\n"
+            "  f(arr)\n";
+        QudsDiagList d;
+        quds_diag_init(&d);
+        ASSERT_TRUE(!compile_snippet(bad, &d, NULL));
+        ASSERT_TRUE(has_diag_code(&d, "E223"));
+        quds_diag_free(&d);
+    }
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -863,6 +930,7 @@ int main(void) {
     RUN_TEST(test_manifest_toml_parser);
     RUN_TEST(test_phase5_systems_and_freestanding_codegen);
     RUN_TEST(test_tree_shaking_eliminates_dead_functions);
+    RUN_TEST(test_target_manifest_and_utf8_runtime);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

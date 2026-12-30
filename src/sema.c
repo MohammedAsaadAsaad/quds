@@ -430,9 +430,25 @@ static void register_mono_array(Sema *s, QudsType t) {
     s->prog->mono_arrays[s->prog->mono_array_count++] = t;
 }
 
+static void register_mono_slice(Sema *s, QudsType t) {
+    if (t.elem) register_mono_type(s, *t.elem);
+    for (size_t i = 0; i < s->prog->mono_slice_count; i++) {
+        if (quds_type_eq(s->prog->mono_slices[i], t)) return;
+    }
+    if (s->prog->mono_slice_count >= s->prog->mono_slice_cap) {
+        size_t nc = s->prog->mono_slice_cap ? s->prog->mono_slice_cap * 2 : 8;
+        QudsType *next = QUDS_ARENA_NEW_ARRAY(s->arena, QudsType, nc);
+        if (s->prog->mono_slice_count > 0) memcpy(next, s->prog->mono_slices, sizeof(QudsType) * s->prog->mono_slice_count);
+        s->prog->mono_slices = next;
+        s->prog->mono_slice_cap = nc;
+    }
+    s->prog->mono_slices[s->prog->mono_slice_count++] = t;
+}
+
 static void register_mono_type(Sema *s, QudsType t) {
     switch (t.kind) {
         case TY_ARRAY: register_mono_array(s, t); break;
+        case TY_SLICE: register_mono_slice(s, t); break;
         case TY_LIST: register_mono_list(s, t); break;
         case TY_MAP: register_mono_map(s, t); break;
         case TY_OPTIONAL: register_mono_opt(s, t); break;
@@ -908,6 +924,12 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
                 register_mono_opt(s, quds_type_optional(s->arena, target));
             }
         }
+    } else if (quds_sv_eq_cstr(n, "Slice")) {
+        if (tr->type_arg_count != 1) quds_diag_errorf(s->diags, tr->span, "E200", "Slice<T> requires 1 type argument");
+        else {
+            out = quds_type_slice(s->arena, resolve_type_ref(s, &tr->type_args[0]));
+            register_mono_slice(s, out);
+        }
     } else if (quds_sv_eq_cstr(n, "List")) {
         if (tr->type_arg_count != 1) quds_diag_errorf(s->diags, tr->span, "E200", "List<T> requires 1 type argument");
         else {
@@ -1053,6 +1075,12 @@ static bool is_const_expr(const QudsExpr *e) {
         case EXPR_UNARY: return is_const_expr(e->as.unary.operand);
         case EXPR_BINARY: return is_const_expr(e->as.binary.left) && is_const_expr(e->as.binary.right);
         case EXPR_CAST: return is_const_expr(e->as.cast.expr);
+        case EXPR_LIST_LIT:
+            if (e->type.kind != TY_ARRAY) return false;
+            for (size_t i = 0; i < e->as.list_lit.count; i++) {
+                if (!is_const_expr(e->as.list_lit.items[i])) return false;
+            }
+            return true;
         default: return false;
     }
 }
@@ -1094,6 +1122,11 @@ static bool is_static_init_expr(const QudsExpr *e) {
 static bool check_assignable(QudsExpr *expr, QudsType target) {
     if (expr->type.kind == TY_ERROR || target.kind == TY_ERROR) return true;
     if (quds_type_eq(expr->type, target)) return true;
+    /* Implicit [T; N] -> Slice<T> zero-copy view coercion */
+    if (target.kind == TY_SLICE && expr->type.kind == TY_ARRAY &&
+        target.elem && expr->type.elem && quds_type_eq(*expr->type.elem, *target.elem)) {
+        return true;
+    }
     /* Implicit class -> interface fat-pointer conversion */
     if (target.kind == TY_INTERFACE && expr->type.kind == TY_CLASS &&
         class_implements(expr->type.cls, target.iface)) {
@@ -1238,6 +1271,10 @@ static bool is_mutable_lvalue(Sema *s, const QudsExpr *e, bool *out_is_immutable
             }
             return is_mutable_lvalue(s, e->as.field.object, out_is_immutable);
         case EXPR_INDEX:
+            if (e->as.index_expr.object->type.kind == TY_SLICE) {
+                if (out_is_immutable) *out_is_immutable = true;
+                return false;
+            }
             if (e->as.index_expr.object->type.kind == TY_LIST ||
                 e->as.index_expr.object->type.kind == TY_ARRAY) {
                 return is_mutable_lvalue(s, e->as.index_expr.object, out_is_immutable);
@@ -1997,11 +2034,12 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
         }
         case EXPR_INDEX: {
             QudsType obj_t = check_expr(s, e->as.index_expr.object, quds_type_primitive(TY_UNKNOWN));
-            if ((obj_t.kind == TY_LIST || obj_t.kind == TY_ARRAY) && obj_t.elem) {
+            if ((obj_t.kind == TY_LIST || obj_t.kind == TY_ARRAY || obj_t.kind == TY_SLICE) && obj_t.elem) {
                 QudsType it = check_expr(s, e->as.index_expr.index, quds_type_primitive(TY_I64));
                 if (it.kind != TY_ERROR && !quds_type_is_int(it)) {
                     quds_diag_errorf(s->diags, e->as.index_expr.index->span, "E230",
-                                     obj_t.kind == TY_ARRAY ? "Array index must be integer" : "List index must be integer");
+                                     obj_t.kind == TY_ARRAY ? "Array index must be integer"
+                                     : (obj_t.kind == TY_SLICE ? "Slice index must be integer" : "List index must be integer"));
                 }
                 e->type = *obj_t.elem;
                 return e->type;
@@ -2110,6 +2148,8 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 if (quds_sv_eq_cstr(fn, "isSso")) { e->as.field.builtin_prop = BP_STR_IS_SSO; e->type = quds_type_primitive(TY_BOOL); return e->type; }
             } else if (obj_t.kind == TY_ARRAY) {
                 if (quds_sv_eq_cstr(fn, "length") || quds_sv_eq_cstr(fn, "len")) { e->as.field.builtin_prop = BP_ARR_LEN; e->type = quds_type_primitive(TY_I64); return e->type; }
+            } else if (obj_t.kind == TY_SLICE) {
+                if (quds_sv_eq_cstr(fn, "length") || quds_sv_eq_cstr(fn, "len")) { e->as.field.builtin_prop = BP_SLICE_LEN; e->type = quds_type_primitive(TY_I64); return e->type; }
             } else if (obj_t.kind == TY_LIST) {
                 if (quds_sv_eq_cstr(fn, "length") || quds_sv_eq_cstr(fn, "len")) { e->as.field.builtin_prop = BP_LIST_LEN; e->type = quds_type_primitive(TY_I64); return e->type; }
                 if (quds_sv_eq_cstr(fn, "isEmpty")) { e->as.field.builtin_prop = BP_LIST_IS_EMPTY; e->type = quds_type_primitive(TY_BOOL); return e->type; }
@@ -2250,9 +2290,18 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_I64));
                         e->as.call.builtin_method = BM_STR_SLICE; e->type = quds_type_primitive(TY_STRING); return e->type;
                     }
+                    if (quds_sv_eq_cstr(mname, "charSlice") && e->as.call.arg_count == 2) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_STR_CHAR_SLICE; e->type = quds_type_primitive(TY_STRING); return e->type;
+                    }
                     if (quds_sv_eq_cstr(mname, "byteAt") && e->as.call.arg_count == 1) {
                         check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
                         e->as.call.builtin_method = BM_STR_BYTE_AT; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "codepointAt") && e->as.call.arg_count == 1) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_STR_CODEPOINT_AT; e->type = quds_type_primitive(TY_I64); return e->type;
                     }
                     if (quds_sv_eq_cstr(mname, "indexOf") && e->as.call.arg_count == 2) {
                         check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
@@ -2338,6 +2387,32 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         e->type = quds_type_ptr(s->arena, *recv_t.elem);
                         return e->type;
                     }
+                    if ((quds_sv_eq_cstr(mname, "asSlice") || quds_sv_eq_cstr(mname, "as_slice")) && e->as.call.arg_count == 0) {
+                        if (recv->kind != EXPR_IDENT && recv->kind != EXPR_FIELD && recv->kind != EXPR_INDEX) {
+                            quds_diag_errorf(s->diags, recv->span, "E261", "Array.asSlice() requires an addressable array storage location");
+                        }
+                        e->as.call.builtin_method = BM_ARR_AS_SLICE;
+                        e->type = quds_type_slice(s->arena, *recv_t.elem);
+                        register_mono_slice(s, e->type);
+                        return e->type;
+                    }
+                } else if (recv_t.kind == TY_SLICE && recv_t.elem) {
+                    if (quds_sv_eq_cstr(mname, "slice") && e->as.call.arg_count == 2) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_I64));
+                        e->as.call.builtin_method = BM_SLICE_SUB;
+                        e->type = recv_t;
+                        register_mono_slice(s, e->type);
+                        return e->type;
+                    }
+                    if ((quds_sv_eq_cstr(mname, "asPtr") || quds_sv_eq_cstr(mname, "as_ptr")) && e->as.call.arg_count == 0) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Slice.asPtr() requires an 'unsafe:' block");
+                        }
+                        e->as.call.builtin_method = BM_SLICE_AS_PTR;
+                        e->type = quds_type_ptr(s->arena, *recv_t.elem);
+                        return e->type;
+                    }
                 } else if (recv_t.kind == TY_LIST && recv_t.elem) {
                     if (quds_sv_eq_cstr(mname, "add") && e->as.call.arg_count == 1) {
                         check_noalloc_violation(s, e->span, "List.add allocation");
@@ -2356,6 +2431,12 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     if (quds_sv_eq_cstr(mname, "clear") && e->as.call.arg_count == 0) {
                         require_mutable_receiver(s, recv, e->span, "clear");
                         e->as.call.builtin_method = BM_LIST_CLEAR; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                    if ((quds_sv_eq_cstr(mname, "asSlice") || quds_sv_eq_cstr(mname, "as_slice")) && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_LIST_AS_SLICE;
+                        e->type = quds_type_slice(s->arena, *recv_t.elem);
+                        register_mono_slice(s, e->type);
+                        return e->type;
                     }
                 } else if (recv_t.kind == TY_MAP && recv_t.key && recv_t.val) {
                     if (quds_sv_eq_cstr(mname, "set") && e->as.call.arg_count == 2) {
@@ -2568,6 +2649,10 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 if (quds_sv_eq_cstr(callee->as.ident.name, "chr") && e->as.call.arg_count == 1) {
                     check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
                     e->as.call.builtin_method = BM_CHR; e->type = quds_type_primitive(TY_STRING); return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "utf8_chr") && e->as.call.arg_count == 1) {
+                    check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                    e->as.call.builtin_method = BM_UTF8_CHR; e->type = quds_type_primitive(TY_STRING); return e->type;
                 }
                 if (quds_sv_eq_cstr(callee->as.ident.name, "embed_bytes") && e->as.call.arg_count == 1) {
                     QudsExpr *arg = e->as.call.args[0].value;
@@ -3030,8 +3115,8 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
         case STMT_FOR_IN: {
             QudsType it = check_expr(s, st->as.for_in.iterable, quds_type_primitive(TY_UNKNOWN));
             QudsType elem = quds_type_primitive(TY_ERROR);
-            if ((it.kind == TY_LIST || it.kind == TY_ARRAY) && it.elem) elem = *it.elem;
-            else if (it.kind != TY_ERROR) quds_diag_errorf(s->diags, st->as.for_in.iterable->span, "E230", "'for ... in' expects List<T> or [T; N]");
+            if ((it.kind == TY_LIST || it.kind == TY_ARRAY || it.kind == TY_SLICE) && it.elem) elem = *it.elem;
+            else if (it.kind != TY_ERROR) quds_diag_errorf(s->diags, st->as.for_in.iterable->span, "E230", "'for ... in' expects List<T>, [T; N], or Slice<T>");
             s->loop_depth++; push_scope(s);
             Symbol *v = scope_add(s, st->as.for_in.var_name, elem, false, false, false, false, false,
                                   quds_type_needs_drop(elem) ? MEM_BORROWED : MEM_STACK, st->span);

@@ -157,6 +157,9 @@ QudsString quds_str_concat(QudsString a, QudsString b);
 /* Perceus in-place reuse concat when caller transfers ownership of `a` (rc==1) */
 QudsString quds_str_concat_owned(QudsString a, QudsString b);
 QudsString quds_str_slice_copy(QudsString s, int64_t start, int64_t end);
+QudsString quds_str_char_slice(QudsString s, int64_t start_char, int64_t end_char);
+QudsString quds_str_from_codepoint(int64_t cp);
+int64_t quds_str_codepoint_at(QudsString s, int64_t char_idx);
 QudsStringView quds_str_view(const QudsString *s, int64_t start, int64_t end);
 
 int64_t quds_str_char_count(QudsString s);

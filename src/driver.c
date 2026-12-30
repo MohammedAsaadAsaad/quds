@@ -177,19 +177,35 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     } else {
         char rt_buf[512];
         const char *rt_dir = resolve_runtime_dir(opts, rt_buf, sizeof(rt_buf));
-        const char *cc = opts->cc_path ? opts->cc_path : (getenv("CC") ? getenv("CC") : "cc");
+        bool is_win_target = false;
+        if (opts->target_triple) {
+            if (strstr(opts->target_triple, "windows") || strstr(opts->target_triple, "mingw") ||
+                strstr(opts->target_triple, "win64") || strstr(opts->target_triple, "win32")) {
+                is_win_target = true;
+            }
+        }
+        const char *cc = opts->cc_path ? opts->cc_path :
+                         (is_win_target ? "x86_64-w64-mingw32-gcc" :
+                         (getenv("CC") ? getenv("CC") : "cc"));
+        bool cc_is_clang = (strstr(cc, "clang") != NULL);
 
         pid_t pid = getpid();
         char c_path[512];
         char bin_path[512];
         if (opts->command == CMD_BUILD && opts->output_path) {
-            snprintf(bin_path, sizeof(bin_path), "%s", opts->output_path);
+            size_t olen = strlen(opts->output_path);
+            bool has_exe = (olen >= 4 && strcmp(opts->output_path + olen - 4, ".exe") == 0);
+            if (is_win_target && !opts->emit_obj && !has_exe) {
+                snprintf(bin_path, sizeof(bin_path), "%s.exe", opts->output_path);
+            } else {
+                snprintf(bin_path, sizeof(bin_path), "%s", opts->output_path);
+            }
             snprintf(c_path, sizeof(c_path), "%s.gen.c", opts->output_path);
         } else if (opts->command == CMD_BUILD && opts->emit_obj) {
             snprintf(bin_path, sizeof(bin_path), "a.o");
             snprintf(c_path, sizeof(c_path), "a.o.gen.c");
         } else if (opts->command == CMD_BUILD) {
-            snprintf(bin_path, sizeof(bin_path), "a.out");
+            snprintf(bin_path, sizeof(bin_path), is_win_target ? "a.exe" : "a.out");
             snprintf(c_path, sizeof(c_path), "a.out.gen.c");
         } else {
             snprintf(bin_path, sizeof(bin_path), "/tmp/quds_run_%ld.bin", (long)pid);
@@ -198,15 +214,16 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         const char *opt_flags = opts->release ? "-O3 -fno-math-errno -DNDEBUG" :
                                 opts->debug ? "-g -O0" : "-O2";
-        const char *san_flags = (opts->sanitize && !opts->freestanding) ?
+        const char *san_flags = (opts->sanitize && !opts->freestanding && !is_win_target) ?
                                 "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
         const char *mode_cflags = opts->freestanding ?
                                   "-ffreestanding -fno-builtin -ffunction-sections -fdata-sections -DQUDS_FREESTANDING" :
-                                  "-pthread -ffunction-sections -fdata-sections";
+                                  (is_win_target ? "-ffunction-sections -fdata-sections" :
+                                   "-pthread -ffunction-sections -fdata-sections");
 
         QudsBuf target_flag;
         quds_buf_init(&target_flag);
-        if (opts->target_triple) {
+        if (opts->target_triple && cc_is_clang) {
             quds_buf_appendf(&target_flag, "-target '%s'", opts->target_triple);
         }
 
@@ -226,7 +243,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         quds_buf_init(&link_flags);
         if (opts->freestanding) {
             quds_buf_append(&link_flags, " -ffreestanding -nostdlib");
-        } else {
+        } else if (!is_win_target) {
             quds_buf_append(&link_flags, " -pthread");
         }
 #if defined(__APPLE__)

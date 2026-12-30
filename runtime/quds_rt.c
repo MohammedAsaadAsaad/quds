@@ -482,6 +482,77 @@ int64_t quds_str_char_count(QudsString s) {
     return count;
 }
 
+QudsString quds_str_from_codepoint(int64_t cp) {
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        return quds_str_lit("", 0);
+    }
+    char buf[4];
+    int64_t n = 0;
+    uint32_t u = (uint32_t)cp;
+    if (u < 0x80) {
+        buf[0] = (char)u;
+        n = 1;
+    } else if (u < 0x800) {
+        buf[0] = (char)(0xC0 | (u >> 6));
+        buf[1] = (char)(0x80 | (u & 0x3F));
+        n = 2;
+    } else if (u < 0x10000) {
+        buf[0] = (char)(0xE0 | (u >> 12));
+        buf[1] = (char)(0x80 | ((u >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (u & 0x3F));
+        n = 3;
+    } else {
+        buf[0] = (char)(0xF0 | (u >> 18));
+        buf[1] = (char)(0x80 | ((u >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((u >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (u & 0x3F));
+        n = 4;
+    }
+    return quds_str_from_utf8(buf, n);
+}
+
+QudsString quds_str_char_slice(QudsString s, int64_t start_char, int64_t end_char) {
+    if (start_char < 0) start_char = 0;
+    if (end_char <= start_char) return quds_str_lit("", 0);
+    const unsigned char *p = (const unsigned char *)quds_str_data(&s);
+    size_t len = (size_t)quds_str_len(s);
+    size_t byte_start = len;
+    size_t byte_end = len;
+    int64_t idx = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (idx == start_char) byte_start = i;
+        if (idx == end_char) {
+            byte_end = i;
+            break;
+        }
+        size_t adv = 0;
+        (void)utf8_decode_one(p + i, len - i, &adv);
+        i += adv ? adv : 1;
+        idx++;
+    }
+    if (byte_start >= len || byte_end <= byte_start) {
+        return quds_str_lit("", 0);
+    }
+    return quds_str_from_utf8((const char *)(p + byte_start), (int64_t)(byte_end - byte_start));
+}
+
+int64_t quds_str_codepoint_at(QudsString s, int64_t char_idx) {
+    if (char_idx < 0) return -1;
+    const unsigned char *p = (const unsigned char *)quds_str_data(&s);
+    size_t len = (size_t)quds_str_len(s);
+    int64_t idx = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t adv = 0;
+        uint32_t cp = utf8_decode_one(p + i, len - i, &adv);
+        if (idx == char_idx) return (int64_t)cp;
+        i += adv ? adv : 1;
+        idx++;
+    }
+    return -1;
+}
+
 int64_t quds_str_grapheme_count(QudsString s) {
     const unsigned char *p = (const unsigned char *)quds_str_data(&s);
     size_t len = (size_t)quds_str_len(s);

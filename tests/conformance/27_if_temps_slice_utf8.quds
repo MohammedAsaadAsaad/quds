@@ -1,0 +1,56 @@
+const MAGIC: [u8; 8] = embed_bytes("assets/magic.bin")
+
+@noalloc
+sum_slice(s: Slice<u8>) -> int:
+  var acc = 0
+  for b in s:
+    acc += b to int
+  return acc
+
+make_long(tag: String) -> String:
+  return "prefix_heap_allocated_string_" + tag + "_suffix_123456"
+
+take_two(a: String, b: String) -> int:
+  return a.byteLength + b.byteLength
+
+main():
+  # 1. EXPR_IF returning owned heap Strings (must have 0 leaks under --leak-check)
+  var total_len = 0
+  for i in 0..20:
+    flag = (i % 2 == 0)
+    var s = if flag: make_long("even") else: make_long("odd_branch")
+    total_len += s.byteLength
+    total_len += take_two(if flag: make_long("a") else: make_long("b"),
+                          if !flag: make_long("c") else: make_long("d"))
+  print total_len
+
+  # 2. Zero-alloc Slice<T> from embed_bytes, [T; N], and List<int>
+  s_magic = MAGIC.asSlice()
+  print s_magic.length
+  print sum_slice(MAGIC)
+  sub = s_magic.slice(1, 5)
+  print sub.length
+  print sub[0] to int
+
+  var nums = [10, 20, 30, 40, 50]
+  ns = nums.asSlice().slice(1, 4)
+  var nsum = 0
+  for v in ns:
+    nsum += v
+  print nsum
+
+  var ptr_first = 0
+  unsafe:
+    p = sub.asPtr()
+    ptr_first = p.read() to int
+  print ptr_first
+
+  # 3. Unicode / UTF-8 String helpers
+  qaf = utf8_chr(1602)
+  print qaf
+  ar = "مرحباً قدس"
+  print ar.charSlice(0, 4)
+  print ar.charSlice(7, 10)
+  print ar.codepointAt(0)
+  print ar.codepointAt(7)
+  print ar.codepointAt(99)

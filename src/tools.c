@@ -162,7 +162,15 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
     QudsSource src;
     if (!quds_source_from_file(&src, toml_path)) return false;
 
-    enum { SEC_NONE = 0, SEC_PACKAGE, SEC_BUILD, SEC_DEPS } sec = SEC_NONE;
+    enum {
+        SEC_NONE = 0,
+        SEC_PACKAGE,
+        SEC_BUILD,
+        SEC_DEPS,
+        SEC_TARGET_LINUX,
+        SEC_TARGET_WINDOWS,
+        SEC_TARGET_MACOS
+    } sec = SEC_NONE;
 
     for (uint32_t ln = 1; ln <= src.line_count; ln++) {
         QudsStrView lv = quds_source_line(&src, ln);
@@ -176,7 +184,7 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
         size_t i = skip_ws(lv.data, len, 0);
         if (i >= len) continue;
 
-        /* Section header: [package], [build], [dependencies] */
+        /* Section header: [package], [build], [dependencies], [target.linux|windows|macos] */
         if (lv.data[i] == '[') {
             i++;
             size_t sstart = i;
@@ -185,6 +193,9 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             if (quds_sv_eq_cstr(sname, "package")) sec = SEC_PACKAGE;
             else if (quds_sv_eq_cstr(sname, "build")) sec = SEC_BUILD;
             else if (quds_sv_eq_cstr(sname, "dependencies")) sec = SEC_DEPS;
+            else if (quds_sv_eq_cstr(sname, "target.linux")) sec = SEC_TARGET_LINUX;
+            else if (quds_sv_eq_cstr(sname, "target.windows")) sec = SEC_TARGET_WINDOWS;
+            else if (quds_sv_eq_cstr(sname, "target.macos")) sec = SEC_TARGET_MACOS;
             else sec = SEC_NONE;
             continue;
         }
@@ -239,6 +250,22 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             } else if (quds_sv_eq_cstr(key, "ldflags")) {
                 parse_string_array(lv.data, len, i, &out->ldflags[0][0], sizeof(out->ldflags[0]), 16, &out->ldflag_count);
             }
+        } else if (sec == SEC_TARGET_LINUX || sec == SEC_TARGET_WINDOWS || sec == SEC_TARGET_MACOS) {
+            QudsTargetConfig *tc = (sec == SEC_TARGET_LINUX) ? &out->target_linux :
+                                   (sec == SEC_TARGET_WINDOWS) ? &out->target_windows : &out->target_macos;
+            if (quds_sv_eq_cstr(key, "cc")) parse_quoted_str(lv.data, len, &i, tc->cc, sizeof(tc->cc));
+            else if (quds_sv_eq_cstr(key, "links"))
+                parse_string_array(lv.data, len, i, &tc->links[0][0], sizeof(tc->links[0]), 16, &tc->link_count);
+            else if (quds_sv_eq_cstr(key, "include_dirs"))
+                parse_string_array(lv.data, len, i, &tc->include_dirs[0][0], sizeof(tc->include_dirs[0]), 16, &tc->include_dir_count);
+            else if (quds_sv_eq_cstr(key, "c_sources"))
+                parse_string_array(lv.data, len, i, &tc->c_sources[0][0], sizeof(tc->c_sources[0]), 16, &tc->c_source_count);
+            else if (quds_sv_eq_cstr(key, "asm_sources"))
+                parse_string_array(lv.data, len, i, &tc->asm_sources[0][0], sizeof(tc->asm_sources[0]), 16, &tc->asm_source_count);
+            else if (quds_sv_eq_cstr(key, "cflags"))
+                parse_string_array(lv.data, len, i, &tc->cflags[0][0], sizeof(tc->cflags[0]), 16, &tc->cflag_count);
+            else if (quds_sv_eq_cstr(key, "ldflags"))
+                parse_string_array(lv.data, len, i, &tc->ldflags[0][0], sizeof(tc->ldflags[0]), 16, &tc->ldflag_count);
         } else if (sec == SEC_DEPS && out->dep_count < 32) {
             char dep_path[512] = {0};
             if (i < len && lv.data[i] == '"') {

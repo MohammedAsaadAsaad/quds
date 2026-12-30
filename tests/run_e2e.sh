@@ -87,6 +87,7 @@ run_conformance "tests/conformance/23_namespaces_pub_temp_drops.quds" "$(printf 
 run_conformance "tests/conformance/24_qualified_types_case_clear_return_borrow.quds" "ok_24"
 run_conformance "tests/conformance/25_fixed_arrays_and_static_var.quds" "ok_25"
 run_conformance "tests/conformance/26_embed_assets.quds" "$(printf '8\n81\n68\n327\ntrue\ntrue')"
+run_conformance "tests/conformance/27_if_temps_slice_utf8.quds" "$(printf '2895\n8\n327\n4\n85\n90\n85\nق\nمرحب\nقدس\n1605\n1602\n-1')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
