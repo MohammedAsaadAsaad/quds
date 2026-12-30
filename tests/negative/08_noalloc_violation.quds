@@ -1,0 +1,7 @@
+@noalloc
+compute() -> int:
+  xs = [1, 2, 3]
+  return xs.length
+
+main():
+  print compute()

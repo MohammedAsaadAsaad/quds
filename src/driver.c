@@ -23,44 +23,30 @@ static bool file_exists(const char *path) {
 
 static bool write_text_file(const char *path, const char *data, size_t len) {
     FILE *fp = fopen(path, "wb");
-    if (!fp) {
-        return false;
-    }
+    if (!fp) return false;
     size_t written = len > 0 ? fwrite(data, 1, len, fp) : 0;
     fclose(fp);
     return written == len;
 }
 
 static const char *resolve_runtime_dir(const QudsDriverOptions *opts, char *buf, size_t buf_size) {
-    if (opts->runtime_dir && file_exists(opts->runtime_dir)) {
-        return opts->runtime_dir;
-    }
+    if (opts->runtime_dir && file_exists(opts->runtime_dir)) return opts->runtime_dir;
     const char *env_home = getenv("QUDS_HOME");
     if (env_home) {
         snprintf(buf, buf_size, "%s/runtime", env_home);
         char hdr[1024];
         snprintf(hdr, sizeof(hdr), "%s/quds_rt.h", buf);
-        if (file_exists(hdr)) {
-            return buf;
-        }
+        if (file_exists(hdr)) return buf;
     }
-    if (file_exists("runtime/quds_rt.h")) {
-        return "runtime";
-    }
-    if (file_exists("../runtime/quds_rt.h")) {
-        return "../runtime";
-    }
+    if (file_exists("runtime/quds_rt.h")) return "runtime";
+    if (file_exists("../runtime/quds_rt.h")) return "../runtime";
     return "runtime";
 }
 
 static int run_shell_exit_code(const char *cmd) {
     int status = system(cmd);
-    if (status == -1) {
-        return 1;
-    }
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
+    if (status == -1) return 1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
     return 1;
 }
 
@@ -82,22 +68,20 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
     QudsProgram prog;
     memset(&prog, 0, sizeof(prog));
-    if (ok) {
-        ok = quds_parse(&tokens, &arena, &diags, &prog);
-    }
-    if (ok) {
-        ok = quds_sema_check(&prog, &arena, &diags);
-    }
+    if (ok) ok = quds_parse(&tokens, &arena, &diags, &prog);
+    if (ok) ok = quds_sema_check(&prog, &arena, &diags);
 
-    if (diags.count > 0) {
-        quds_diag_print(&diags, &src, stderr);
-    }
+    if (diags.count > 0) quds_diag_print(&diags, &src, stderr);
     if (!ok || quds_diag_has_errors(&diags)) {
         quds_token_list_free(&tokens);
         quds_diag_free(&diags);
         quds_arena_free(&arena);
         quds_source_free(&src);
         return 1;
+    }
+
+    if (opts->memory_report) {
+        quds_sema_print_memory_report(&prog, stdout);
     }
 
     if (opts->command == CMD_CHECK) {
@@ -112,6 +96,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     quds_buf_init(&c_out);
     QudsCodegenOptions cg_opts;
     cg_opts.emit_line_directives = opts->emit_line_directives;
+    cg_opts.leak_check = opts->leak_check || opts->sanitize;
     quds_codegen_c(&prog, &src, cg_opts, &c_out);
 
     int exit_code = 0;
@@ -157,9 +142,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                              cc, opt_flags, san_flags, rt_dir, c_path, rt_dir, bin_path);
             exit_code = run_shell_exit_code(cmd.data);
             quds_buf_free(&cmd);
-            if (!opts->keep_c) {
-                remove(c_path);
-            }
+            if (!opts->keep_c) remove(c_path);
             if (exit_code == 0 && opts->command == CMD_RUN) {
                 QudsBuf run_cmd;
                 quds_buf_init(&run_cmd);

@@ -9,6 +9,7 @@
 
 typedef struct QudsCodegenOptions {
     bool emit_line_directives;
+    bool leak_check;
 } QudsCodegenOptions;
 
 bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,

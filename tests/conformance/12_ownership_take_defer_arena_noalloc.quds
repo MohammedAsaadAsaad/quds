@@ -1,0 +1,27 @@
+@noalloc
+fastAdd(a: int, b: int) -> int:
+  return a + b
+
+consumeString(take s: String) -> int:
+  return s.byteLength
+
+testDefer(early: bool) -> int:
+  defer print "defer-1"
+  defer print "defer-2"
+  if early:
+    print "returning-early"
+    return 1
+  print "normal-end"
+  return 2
+
+main():
+  print fastAdd(20, 22)
+  owned = "This is a heap-allocated owned string for take transfer!"
+  n = consumeString(owned)
+  print n
+
+  print testDefer(true)
+  print testDefer(false)
+
+  using scratch = Arena():
+    print scratch.usedBytes

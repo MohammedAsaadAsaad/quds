@@ -9,40 +9,200 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Phase 1 UTF-8 String view (trailing NUL guaranteed on literals & owned strings) */
+#if defined(__GNUC__) || defined(__clang__)
+#define QUDS_UNUSED __attribute__((unused))
+#else
+#define QUDS_UNUSED
+#endif
+
+/* =========================================================================
+ * Allocation Tracking & Memory Metrics
+ * ========================================================================= */
+typedef struct QudsMemStats {
+    uint64_t total_allocs;
+    uint64_t total_frees;
+    uint64_t live_allocs;
+    uint64_t live_bytes;
+    uint64_t peak_bytes;
+    uint64_t in_place_reuses;
+} QudsMemStats;
+
+void *quds_rt_alloc(size_t size);
+void *quds_rt_realloc(void *ptr, size_t old_size, size_t new_size);
+void quds_rt_free(void *ptr, size_t size);
+QudsMemStats quds_rt_mem_stats(void);
+void quds_rt_record_reuse(void);
+void quds_rt_assert_no_leaks(void);
+
+/* =========================================================================
+ * Scoped Linear Arena Allocator (`using arena = Arena():`)
+ * ========================================================================= */
+typedef struct QudsRtArenaChunk {
+    struct QudsRtArenaChunk *next;
+    size_t cap;
+    size_t used;
+    unsigned char data[];
+} QudsRtArenaChunk;
+
+typedef struct QudsRtArena {
+    QudsRtArenaChunk *head;
+    size_t default_chunk_size;
+    size_t total_bytes;
+} QudsRtArena;
+
+QudsRtArena quds_rt_arena_new(size_t chunk_size);
+void *quds_rt_arena_alloc(QudsRtArena *arena, size_t size, size_t align);
+void quds_rt_arena_reset(QudsRtArena *arena);
+void quds_rt_arena_destroy(QudsRtArena *arena);
+
+/* =========================================================================
+ * UTF-8 String with Small-String Optimization (SSO), Trailing NUL, RC & Reuse
+ *
+ * Layout (24 bytes on 64-bit):
+ *   tag == 0: Static/Literal view (zero heap alloc, zero RC)
+ *   tag == 1: Inline SSO (up to 22 UTF-8 bytes + trailing '\0', ZERO heap alloc!)
+ *   tag == 2: Heap RC buffer (always '\0'-terminated, Perceus in-place reuse!)
+ * ========================================================================= */
+#define QUDS_STR_SSO_MAX 22
+
+typedef struct QudsStrHeap {
+    uint32_t rc;
+    uint32_t flags;
+    size_t cap;
+    int64_t byte_len;
+    char data[]; /* byte_len + 1 bytes (always NUL-terminated) */
+} QudsStrHeap;
+
 typedef struct QudsString {
+    uint8_t tag;
+    uint8_t inline_len;
+    union {
+        struct {
+            const char *data;
+            int64_t byte_len;
+        } lit;
+        char sso[QUDS_STR_SSO_MAX + 1]; /* +1 for trailing NUL */
+        QudsStrHeap *heap;
+    } u;
+} QudsString;
+
+/* Zero-copy slice view into a UTF-8 String */
+typedef struct QudsStringView {
     const char *data;
     int64_t byte_len;
-} QudsString;
+} QudsStringView;
 
 static inline QudsString quds_str_lit(const char *data, int64_t byte_len) {
     QudsString s;
-    s.data = data;
-    s.byte_len = byte_len;
+    memset(&s, 0, sizeof(s));
+    if (byte_len <= QUDS_STR_SSO_MAX) {
+        s.tag = 1;
+        s.inline_len = (uint8_t)byte_len;
+        if (byte_len > 0 && data) {
+            memcpy(s.u.sso, data, (size_t)byte_len);
+        }
+        s.u.sso[byte_len] = '\0';
+    } else {
+        s.tag = 0;
+        s.u.lit.data = data ? data : "";
+        s.u.lit.byte_len = byte_len;
+    }
     return s;
 }
 
+static inline const char *quds_str_data(const QudsString *s) {
+    if (s->tag == 1) return s->u.sso;
+    if (s->tag == 2) return s->u.heap->data;
+    return s->u.lit.data ? s->u.lit.data : "";
+}
+
+static inline int64_t quds_str_len(QudsString s) {
+    if (s.tag == 1) return (int64_t)s.inline_len;
+    if (s.tag == 2) return s.u.heap->byte_len;
+    return s.u.lit.byte_len;
+}
+
+static inline const char *quds_str_cstr(const QudsString *s) {
+    return quds_str_data(s);
+}
+
+static inline bool quds_str_is_sso(QudsString s) {
+    return s.tag == 1;
+}
+
+QudsString quds_str_from_utf8(const char *data, int64_t byte_len);
+QudsString quds_str_retain(QudsString s);
+void quds_str_release(QudsString s);
+QudsString quds_str_concat(QudsString a, QudsString b);
+/* Perceus in-place reuse concat when caller transfers ownership of `a` (rc==1) */
+QudsString quds_str_concat_owned(QudsString a, QudsString b);
+QudsString quds_str_slice_copy(QudsString s, int64_t start, int64_t end);
+QudsStringView quds_str_view(const QudsString *s, int64_t start, int64_t end);
+
+int64_t quds_str_char_count(QudsString s);
+int64_t quds_str_grapheme_count(QudsString s);
+bool quds_str_contains(QudsString s, QudsString sub);
+bool quds_str_starts_with(QudsString s, QudsString prefix);
+bool quds_str_ends_with(QudsString s, QudsString suffix);
+
+QudsString quds_i64_to_str(int64_t v);
+QudsString quds_u64_to_str(uint64_t v);
+QudsString quds_f64_to_str(double v);
+QudsString quds_bool_to_str(bool v);
+
 static inline bool quds_str_eq(QudsString a, QudsString b) {
-    if (a.byte_len != b.byte_len) {
+    int64_t la = quds_str_len(a);
+    int64_t lb = quds_str_len(b);
+    if (la != lb) {
         return false;
     }
-    if (a.byte_len == 0) {
+    if (la == 0) {
         return true;
     }
-    return memcmp(a.data, b.data, (size_t)a.byte_len) == 0;
+    return memcmp(quds_str_data(&a), quds_str_data(&b), (size_t)la) == 0;
 }
 
 static inline int quds_str_cmp(QudsString a, QudsString b) {
-    int64_t min_len = a.byte_len < b.byte_len ? a.byte_len : b.byte_len;
-    int cmp = min_len > 0 ? memcmp(a.data, b.data, (size_t)min_len) : 0;
+    int64_t la = quds_str_len(a);
+    int64_t lb = quds_str_len(b);
+    int64_t min_len = la < lb ? la : lb;
+    int cmp = min_len > 0 ? memcmp(quds_str_data(&a), quds_str_data(&b), (size_t)min_len) : 0;
     if (cmp != 0) {
         return cmp;
     }
-    if (a.byte_len < b.byte_len) return -1;
-    if (a.byte_len > b.byte_len) return 1;
+    if (la < lb) return -1;
+    if (la > lb) return 1;
     return 0;
 }
 
+static inline uint64_t quds_hash_bytes(const void *data, size_t len) {
+    /* FNV-1a 64-bit */
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h ? h : 1;
+}
+
+static inline uint64_t quds_hash_str(QudsString s) {
+    return quds_hash_bytes(quds_str_data(&s), (size_t)quds_str_len(s));
+}
+
+static inline uint64_t quds_hash_i64(int64_t v) {
+    uint64_t x = (uint64_t)v;
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x ? x : 1;
+}
+
+/* =========================================================================
+ * I/O, Bounds & Runtime Safety Checks
+ * ========================================================================= */
 void quds_print_i64(int64_t v);
 void quds_print_u64(uint64_t v);
 void quds_print_f64(double v);
@@ -55,15 +215,10 @@ void quds_write_f64(double v);
 void quds_write_bool(bool v);
 void quds_write_str(QudsString v);
 
-#if defined(__GNUC__) || defined(__clang__)
-#define QUDS_UNUSED __attribute__((unused))
-#else
-#define QUDS_UNUSED
-#endif
-
 _Noreturn void quds_panic(const char *file, uint32_t line, QudsString msg);
 void quds_check_step(const char *file, uint32_t line, int64_t step);
 void quds_check_repeat(const char *file, uint32_t line, int64_t count);
+void quds_check_bounds(const char *file, uint32_t line, int64_t idx, int64_t len);
 int64_t quds_idiv_i64(const char *file, uint32_t line, int64_t a, int64_t b);
 int64_t quds_mod_i64(const char *file, uint32_t line, int64_t a, int64_t b);
 

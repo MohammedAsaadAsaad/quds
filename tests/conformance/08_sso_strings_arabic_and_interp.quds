@@ -1,0 +1,25 @@
+main():
+  city = "القدس"
+  print city.isSso
+  print city.byteLength
+  print city.charLength
+
+  # Arabic word with tashkeel diacritics: 5 code points, 3 visual graphemes
+  voweled = "قُدْس"
+  print voweled.charLength
+  print voweled.graphemeLength
+
+  # String interpolation (QUDS-020)
+  n = 41
+  msg = "City={city}, answer={n + 1}"
+  print msg
+  print msg.contains("42")
+  print msg.startsWith("City=")
+
+  # Perceus in-place reuse on owned heap string append
+  var buf = "0123456789012345678901234"
+  print buf.isSso
+  for i in 1..5:
+    buf += "!"
+  print buf.byteLength
+  print buf.endsWith("!!!!!")

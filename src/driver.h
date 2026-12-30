@@ -21,6 +21,8 @@ typedef struct QudsDriverOptions {
     bool sanitize;
     bool keep_c;
     bool emit_line_directives;
+    bool memory_report;
+    bool leak_check;
 } QudsDriverOptions;
 
 int quds_driver_run(const QudsDriverOptions *opts);

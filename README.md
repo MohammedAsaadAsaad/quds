@@ -29,7 +29,8 @@ make test
 ## Status
 
 - **Phase 0 (Formal Specifications):** Complete.
-- **Phase 1 (Pure C11 Vertical Slice — `qudsc` v0.1):** Complete and verified (unit tests, ASan/UBSan, gcc & clang conformance tests, negative diagnostics, GDB `#line` debugging, CMake/CTest, and C-parity benchmark).
-- **Phase 2 (Ownership Engine, SSO UTF-8 Strings, Monomorphized Generics, `List`/`Map`, `Result<T, E>`):** Next.
+- **Phase 1 (Pure C11 Vertical Slice — `qudsc` v0.1):** Complete.
+- **Phase 2 (Ownership Engine, SSO UTF-8 Strings, Monomorphized Generics, `List`/`Map`, `Optional`, `Result`/`?`/`try`/`catch`, `defer`, `Arena`, `@noalloc`, `--memory-report`):** Complete and verified (10/10 unit + ASan/UBSan, 41/41 E2E with zero leaks).
+- **Phase 3 (Classes + RC/ORC + `weak`, `interface`, `sealed`/`match`, closures + `capture`, `extern "C"` + `unsafe:` + `bindgen`, incremental cache, `--profile`, pretty-printers):** Next.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the exact scope implemented and planned in each milestone.

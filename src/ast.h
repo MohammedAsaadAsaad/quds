@@ -14,6 +14,18 @@ typedef struct QudsFuncDecl QudsFuncDecl;
 typedef struct QudsConstDecl QudsConstDecl;
 typedef struct QudsStmt QudsStmt;
 typedef struct QudsExpr QudsExpr;
+typedef struct QudsType QudsType;
+typedef struct QudsTypeRef QudsTypeRef;
+
+typedef enum QudsMemTier {
+    MEM_STACK = 0,
+    MEM_BORROWED,
+    MEM_OWNED,
+    MEM_MOVED,
+    MEM_RC,
+    MEM_REUSED,
+    MEM_ARENA
+} QudsMemTier;
 
 typedef enum QudsTypeKind {
     TY_UNKNOWN = 0,
@@ -33,24 +45,41 @@ typedef enum QudsTypeKind {
     TY_F32,
     TY_F64,
     TY_STRING,
-    TY_VALUE_CLASS
+    TY_ARENA,
+    TY_VALUE_CLASS,
+    TY_LIST,
+    TY_MAP,
+    TY_OPTIONAL,
+    TY_RESULT,
+    TY_GENERIC_PARAM
 } QudsTypeKind;
 
-typedef struct QudsType {
+struct QudsType {
     QudsTypeKind kind;
-    QudsValueClassDecl *vclass; /* non-NULL when kind == TY_VALUE_CLASS */
-} QudsType;
+    QudsValueClassDecl *vclass; /* TY_VALUE_CLASS (always concrete after specialization) */
+    QudsType *elem;             /* TY_LIST, TY_OPTIONAL */
+    QudsType *key;              /* TY_MAP */
+    QudsType *val;              /* TY_MAP */
+    QudsType *ok;               /* TY_RESULT */
+    QudsType *err;              /* TY_RESULT */
+    QudsStrView generic_name;   /* TY_GENERIC_PARAM */
+};
 
-typedef struct QudsTypeRef {
+struct QudsTypeRef {
     QudsStrView name;
+    QudsTypeRef *type_args;
+    size_t type_arg_count;
+    bool is_optional_suffix; /* T? shorthand for Optional<T> */
     QudsSpan span;
     QudsType resolved;
-} QudsTypeRef;
+};
 
 typedef struct QudsParam {
     QudsStrView name;
     QudsTypeRef type_ref;
     bool is_mut;
+    bool is_take;
+    QudsMemTier mem_tier;
     QudsSpan span;
 } QudsParam;
 
@@ -68,18 +97,36 @@ typedef struct QudsArg {
     QudsSpan span;
 } QudsArg;
 
+typedef struct QudsMapEntry {
+    QudsExpr *key;
+    QudsExpr *value;
+    QudsSpan span;
+} QudsMapEntry;
+
 typedef enum QudsExprKind {
     EXPR_INT = 0,
     EXPR_FLOAT,
     EXPR_BOOL,
     EXPR_STRING,
+    EXPR_NULL,
+    EXPR_INTERP,
+    EXPR_LIST_LIT,
+    EXPR_MAP_LIT,
     EXPR_IDENT,
     EXPR_UNARY,
     EXPR_BINARY,
     EXPR_CAST,
     EXPR_CALL,
     EXPR_FIELD,
-    EXPR_IF
+    EXPR_INDEX,
+    EXPR_IF,
+    EXPR_COALESCE,
+    EXPR_TRY_PROP,
+    EXPR_TRY_ELSE,
+    EXPR_OK,
+    EXPR_ERR,
+    EXPR_MOVE,
+    EXPR_ARENA_NEW
 } QudsExprKind;
 
 typedef enum QudsUnaryOp {
@@ -110,10 +157,44 @@ typedef enum QudsBinOp {
     BINOP_SHR
 } QudsBinOp;
 
+typedef enum QudsBuiltinMethod {
+    BM_NONE = 0,
+    BM_STR_CONTAINS,
+    BM_STR_STARTS_WITH,
+    BM_STR_ENDS_WITH,
+    BM_STR_SLICE,
+    BM_LIST_ADD,
+    BM_LIST_POP,
+    BM_MAP_SET,
+    BM_MAP_CONTAINS,
+    BM_MAP_REMOVE,
+    BM_MAP_GET_OR,
+    BM_RES_UNWRAP_OR,
+    BM_OPT_UNWRAP_OR
+} QudsBuiltinMethod;
+
+typedef enum QudsBuiltinProp {
+    BP_NONE = 0,
+    BP_STR_BYTE_LEN,
+    BP_STR_CHAR_LEN,
+    BP_STR_GRAPHEME_LEN,
+    BP_STR_IS_SSO,
+    BP_LIST_LEN,
+    BP_LIST_IS_EMPTY,
+    BP_MAP_LEN,
+    BP_MAP_IS_EMPTY,
+    BP_RES_IS_OK,
+    BP_RES_IS_ERR,
+    BP_OPT_IS_PRESENT,
+    BP_OPT_IS_MISSING,
+    BP_ARENA_USED
+} QudsBuiltinProp;
+
 struct QudsExpr {
     QudsExprKind kind;
     QudsSpan span;
     QudsType type;
+    bool is_perceus_reuse; /* marked when string/list update reuses memory in-place */
     union {
         int64_t int_val;
         double float_val;
@@ -123,8 +204,20 @@ struct QudsExpr {
             size_t len;
         } str_val;
         struct {
+            QudsExpr **parts;
+            size_t count;
+        } interp;
+        struct {
+            QudsExpr **items;
+            size_t count;
+        } list_lit;
+        struct {
+            QudsMapEntry *entries;
+            size_t count;
+        } map_lit;
+        struct {
             QudsStrView name;
-            uint32_t sym_id; /* populated by sema for unique C variable naming */
+            uint32_t sym_id;
             bool is_field_of_self;
             bool is_mut_param;
             bool is_top_const;
@@ -144,14 +237,16 @@ struct QudsExpr {
         } cast;
         struct {
             QudsExpr *callee;
+            QudsTypeRef *type_args;
+            size_t type_arg_count;
             QudsArg *args;
             size_t arg_count;
             /* Resolved by sema: */
             QudsFuncDecl *resolved_func;
             QudsValueClassDecl *resolved_ctor;
+            QudsBuiltinMethod builtin_method;
             bool is_method_call;
             QudsExpr *method_receiver;
-            /* Reordered argument index map for named/default ctor or func calls */
             int *arg_order;
             size_t param_count;
         } call;
@@ -159,12 +254,36 @@ struct QudsExpr {
             QudsExpr *object;
             QudsStrView field_name;
             int field_index;
+            QudsBuiltinProp builtin_prop;
         } field;
+        struct {
+            QudsExpr *object;
+            QudsExpr *index;
+        } index_expr;
         struct {
             QudsExpr *cond;
             QudsExpr *then_expr;
             QudsExpr *else_expr;
         } if_expr;
+        struct {
+            QudsExpr *left;
+            QudsExpr *right;
+        } coalesce;
+        struct {
+            QudsExpr *inner;
+            QudsType err_type;
+            bool inside_try_catch;
+        } try_prop;
+        struct {
+            QudsExpr *inner;
+            QudsExpr *fallback;
+        } try_else;
+        struct {
+            QudsExpr *value;
+        } wrap;
+        struct {
+            QudsExpr *inner;
+        } move_expr;
     } as;
 };
 
@@ -172,12 +291,17 @@ typedef enum QudsStmtKind {
     STMT_BINDING = 0,
     STMT_ASSIGN,
     STMT_IF,
+    STMT_IF_LET,
     STMT_WHILE,
     STMT_FOR_RANGE,
+    STMT_FOR_IN,
     STMT_REPEAT,
     STMT_RETURN,
     STMT_BREAK,
     STMT_CONTINUE,
+    STMT_DEFER,
+    STMT_USING_ARENA,
+    STMT_TRY_CATCH,
     STMT_PRINT,
     STMT_PANIC,
     STMT_EXPR
@@ -213,25 +337,37 @@ struct QudsStmt {
             bool is_var;
             bool is_const;
             bool is_shadow;
-            bool is_bare; /* true when written as `x = expr` without var/const/shadow/type */
+            bool is_bare;
             bool has_type;
             QudsTypeRef type_ref;
             QudsExpr *init;
             /* Resolved by sema: */
-            bool resolved_as_assign; /* QUDS-090: assigned to existing outer mutable var */
+            bool resolved_as_assign;
+            bool is_perceus_string_reuse;
             uint32_t sym_id;
             bool target_is_mut_param;
             QudsType resolved_type;
+            QudsMemTier mem_tier;
         } binding;
         struct {
             QudsExpr *target;
             QudsAssignOp op;
             QudsExpr *value;
+            bool is_perceus_string_reuse;
         } assign;
         struct {
             QudsIfBranch *branches;
             size_t branch_count;
         } if_stmt;
+        struct {
+            QudsStrView var_name;
+            uint32_t sym_id;
+            QudsType bound_type;
+            QudsExpr *opt_expr;
+            QudsBlock then_body;
+            bool has_else;
+            QudsBlock else_body;
+        } if_let;
         struct {
             QudsExpr *cond;
             QudsBlock body;
@@ -241,17 +377,39 @@ struct QudsStmt {
             uint32_t sym_id;
             QudsExpr *start;
             QudsExpr *end;
-            QudsExpr *step; /* optional */
-            bool inclusive; /* true for .., false for ..< */
+            QudsExpr *step;
+            bool inclusive;
             QudsBlock body;
         } for_range;
+        struct {
+            QudsStrView var_name;
+            uint32_t sym_id;
+            QudsType elem_type;
+            QudsExpr *iterable;
+            QudsBlock body;
+        } for_in;
         struct {
             QudsExpr *count;
             QudsBlock body;
         } repeat_stmt;
         struct {
-            QudsExpr *value; /* NULL for bare return */
+            QudsExpr *value;
         } ret;
+        struct {
+            QudsBlock body;
+        } defer_stmt;
+        struct {
+            QudsStrView var_name;
+            uint32_t sym_id;
+            QudsBlock body;
+        } using_arena;
+        struct {
+            QudsBlock try_body;
+            QudsStrView err_name;
+            uint32_t err_sym_id;
+            QudsType err_type;
+            QudsBlock catch_body;
+        } try_catch;
         struct {
             QudsExpr *value;
         } print_stmt;
@@ -266,21 +424,29 @@ struct QudsStmt {
 
 struct QudsFuncDecl {
     QudsStrView name;
+    QudsStrView mangled_name; /* set for generic specializations */
+    QudsStrView *type_params;
+    size_t type_param_count;
     QudsParam *params;
     size_t param_count;
     bool has_return_type;
     QudsTypeRef return_type_ref;
     QudsType resolved_return_type;
     bool is_expr_body;
+    bool is_noalloc;
+    bool is_checked;
     QudsExpr *expr_body;
     QudsBlock block_body;
-    QudsValueClassDecl *owner_vclass; /* NULL for top-level functions */
-    uint32_t *param_sym_ids;          /* populated by sema */
+    QudsValueClassDecl *owner_vclass;
+    uint32_t *param_sym_ids;
     QudsSpan span;
 };
 
 struct QudsValueClassDecl {
     QudsStrView name;
+    QudsStrView mangled_name;
+    QudsStrView *type_params;
+    size_t type_param_count;
     QudsFieldDecl *fields;
     size_t field_count;
     QudsFuncDecl **methods;
@@ -305,17 +471,52 @@ typedef struct QudsProgram {
     size_t const_count;
     QudsFuncDecl **funcs;
     size_t func_count;
+
+    /* Monomorphized instantiations populated by sema: */
+    QudsValueClassDecl **mono_vclasses;
+    size_t mono_vclass_count;
+    size_t mono_vclass_cap;
+
+    QudsFuncDecl **mono_funcs;
+    size_t mono_func_count;
+    size_t mono_func_cap;
+
+    QudsType *mono_lists;
+    size_t mono_list_count;
+    size_t mono_list_cap;
+
+    QudsType *mono_maps;
+    size_t mono_map_count;
+    size_t mono_map_cap;
+
+    QudsType *mono_optionals;
+    size_t mono_opt_count;
+    size_t mono_opt_cap;
+
+    QudsType *mono_results;
+    size_t mono_res_count;
+    size_t mono_res_cap;
 } QudsProgram;
 
-/* Type helper functions */
+/* Type constructors & helpers */
 QudsType quds_type_primitive(QudsTypeKind kind);
 QudsType quds_type_vclass(QudsValueClassDecl *vc);
+QudsType quds_type_list(QudsArena *arena, QudsType elem);
+QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);
+QudsType quds_type_optional(QudsArena *arena, QudsType elem);
+QudsType quds_type_result(QudsArena *arena, QudsType ok, QudsType err);
+QudsType quds_type_generic_param(QudsStrView name);
+
 bool quds_type_is_signed_int(QudsType t);
 bool quds_type_is_unsigned_int(QudsType t);
 bool quds_type_is_int(QudsType t);
 bool quds_type_is_float(QudsType t);
 bool quds_type_is_numeric(QudsType t);
+bool quds_type_needs_drop(QudsType t);
 bool quds_type_eq(QudsType a, QudsType b);
 const char *quds_type_name(QudsType t);
+void quds_type_format(QudsType t, QudsBuf *out);
+void quds_type_mangle(QudsType t, QudsBuf *out);
+const char *quds_mem_tier_name(QudsMemTier tier);
 
 #endif /* QUDS_AST_H */

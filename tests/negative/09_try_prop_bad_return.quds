@@ -1,0 +1,6 @@
+load() -> Result<int, String>:
+  return Ok(1)
+
+main():
+  x = load()?
+  print x

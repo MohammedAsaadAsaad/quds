@@ -20,6 +20,9 @@ typedef enum QudsTokenKind {
     TOK_INT_LIT,
     TOK_FLOAT_LIT,
     TOK_STRING_LIT,
+    TOK_STR_INTERP_START, /* "prefix{ */
+    TOK_STR_INTERP_MID,   /* }middle{ */
+    TOK_STR_INTERP_END,   /* }suffix" */
 
     /* Keywords */
     TOK_KW_VAR,
@@ -29,10 +32,12 @@ typedef enum QudsTokenKind {
     TOK_KW_CLASS,
     TOK_KW_MUT,
     TOK_KW_TAKE,
+    TOK_KW_MOVE,
     TOK_KW_WEAK,
     TOK_KW_READONLY,
     TOK_KW_IF,
     TOK_KW_ELSE,
+    TOK_KW_LET,
     TOK_KW_FOR,
     TOK_KW_IN,
     TOK_KW_STEP,
@@ -41,6 +46,12 @@ typedef enum QudsTokenKind {
     TOK_KW_BREAK,
     TOK_KW_CONTINUE,
     TOK_KW_RETURN,
+    TOK_KW_DEFER,
+    TOK_KW_USING,
+    TOK_KW_TRY,
+    TOK_KW_CATCH,
+    TOK_KW_MAP,
+    TOK_KW_MISSING,
     TOK_KW_AND,
     TOK_KW_OR,
     TOK_KW_NOT,
@@ -83,6 +94,8 @@ typedef enum QudsTokenKind {
     TOK_PERCENT,
     TOK_BANG,
     TOK_QUESTION,
+    TOK_QQ,
+    TOK_AT,
     TOK_AMP,
     TOK_PIPE,
     TOK_CARET,

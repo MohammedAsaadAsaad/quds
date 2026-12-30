@@ -33,5 +33,5 @@ target_include_directories(quds_rt PUBLIC runtime)
 
 enable_testing()
 add_executable(test_unit tests/test_unit.c)
-target_link_libraries(test_unit PRIVATE quds_core)
+target_link_libraries(test_unit PRIVATE quds_core quds_rt)
 add_test(NAME quds_unit_tests COMMAND test_unit)

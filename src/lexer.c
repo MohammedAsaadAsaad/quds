@@ -17,6 +17,8 @@ typedef struct Lexer {
     uint32_t indent_stack[256];
     size_t indent_top;
     int paren_depth;
+    int interp_depth;
+    int interp_brace_stack[64];
     bool at_line_start;
     bool last_was_newline;
 } Lexer;
@@ -78,8 +80,8 @@ static void skip_block_comment(Lexer *lx) {
     uint32_t start_off = (uint32_t)lx->pos;
     uint32_t start_line = lx->line;
     uint32_t start_col = lx->col;
-    advance(lx); /* / */
-    advance(lx); /* * */
+    advance(lx);
+    advance(lx);
     int depth = 1;
     while (lx->pos < lx->src->length && depth > 0) {
         if (peek_at(lx, 0) == '/' && peek_at(lx, 1) == '*') {
@@ -131,9 +133,7 @@ static void handle_line_start(Lexer *lx) {
         char next = peek_at(lx, 0);
         if (next == '\r') {
             advance(lx);
-            if (peek_at(lx, 0) == '\n') {
-                advance(lx);
-            }
+            if (peek_at(lx, 0) == '\n') advance(lx);
             continue;
         }
         if (next == '\n') {
@@ -142,30 +142,20 @@ static void handle_line_start(Lexer *lx) {
         }
         if (next == '#') {
             skip_line_comment(lx);
-            if (peek_at(lx, 0) == '\n') {
-                advance(lx);
-            }
+            if (peek_at(lx, 0) == '\n') advance(lx);
             continue;
         }
         if (next == '/' && peek_at(lx, 1) == '*') {
             skip_block_comment(lx);
-            while (peek_at(lx, 0) == ' ' || peek_at(lx, 0) == '\t') {
-                advance(lx);
-            }
-            if (peek_at(lx, 0) == '\r') {
-                advance(lx);
-            }
+            while (peek_at(lx, 0) == ' ' || peek_at(lx, 0) == '\t') advance(lx);
+            if (peek_at(lx, 0) == '\r') advance(lx);
             if (peek_at(lx, 0) == '\n') {
                 advance(lx);
                 continue;
             }
-            if (peek_at(lx, 0) == '\0') {
-                break;
-            }
+            if (peek_at(lx, 0) == '\0') break;
         }
-        if (next == '\0') {
-            break;
-        }
+        if (next == '\0') break;
 
         if (has_tab) {
             quds_diag_errorf(lx->diags,
@@ -173,7 +163,7 @@ static void handle_line_start(Lexer *lx) {
                              "E001", "tabs are not allowed in indentation; use spaces");
         }
 
-        if (lx->paren_depth > 0) {
+        if (lx->paren_depth > 0 || lx->interp_depth > 0) {
             lx->at_line_start = false;
             return;
         }
@@ -215,10 +205,12 @@ static QudsTokenKind classify_keyword(QudsStrView sv) {
     if (quds_sv_eq_cstr(sv, "class")) return TOK_KW_CLASS;
     if (quds_sv_eq_cstr(sv, "mut")) return TOK_KW_MUT;
     if (quds_sv_eq_cstr(sv, "take")) return TOK_KW_TAKE;
+    if (quds_sv_eq_cstr(sv, "move")) return TOK_KW_MOVE;
     if (quds_sv_eq_cstr(sv, "weak")) return TOK_KW_WEAK;
     if (quds_sv_eq_cstr(sv, "readonly")) return TOK_KW_READONLY;
     if (quds_sv_eq_cstr(sv, "if")) return TOK_KW_IF;
     if (quds_sv_eq_cstr(sv, "else")) return TOK_KW_ELSE;
+    if (quds_sv_eq_cstr(sv, "let")) return TOK_KW_LET;
     if (quds_sv_eq_cstr(sv, "for")) return TOK_KW_FOR;
     if (quds_sv_eq_cstr(sv, "in")) return TOK_KW_IN;
     if (quds_sv_eq_cstr(sv, "step")) return TOK_KW_STEP;
@@ -227,6 +219,12 @@ static QudsTokenKind classify_keyword(QudsStrView sv) {
     if (quds_sv_eq_cstr(sv, "break")) return TOK_KW_BREAK;
     if (quds_sv_eq_cstr(sv, "continue")) return TOK_KW_CONTINUE;
     if (quds_sv_eq_cstr(sv, "return")) return TOK_KW_RETURN;
+    if (quds_sv_eq_cstr(sv, "defer")) return TOK_KW_DEFER;
+    if (quds_sv_eq_cstr(sv, "using")) return TOK_KW_USING;
+    if (quds_sv_eq_cstr(sv, "try")) return TOK_KW_TRY;
+    if (quds_sv_eq_cstr(sv, "catch")) return TOK_KW_CATCH;
+    if (quds_sv_eq_cstr(sv, "map")) return TOK_KW_MAP;
+    if (quds_sv_eq_cstr(sv, "missing")) return TOK_KW_MISSING;
     if (quds_sv_eq_cstr(sv, "and")) return TOK_KW_AND;
     if (quds_sv_eq_cstr(sv, "or")) return TOK_KW_OR;
     if (quds_sv_eq_cstr(sv, "not")) return TOK_KW_NOT;
@@ -251,51 +249,34 @@ static void lex_number(Lexer *lx) {
         base = 16;
         advance(lx);
         advance(lx);
-        while (isxdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') {
-            advance(lx);
-        }
+        while (isxdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') advance(lx);
     } else if (peek_at(lx, 0) == '0' && (peek_at(lx, 1) == 'b' || peek_at(lx, 1) == 'B')) {
         base = 2;
         advance(lx);
         advance(lx);
-        while (peek_at(lx, 0) == '0' || peek_at(lx, 0) == '1' || peek_at(lx, 0) == '_') {
-            advance(lx);
-        }
+        while (peek_at(lx, 0) == '0' || peek_at(lx, 0) == '1' || peek_at(lx, 0) == '_') advance(lx);
     } else {
-        while (isdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') {
-            advance(lx);
-        }
-        /* Careful: 1..5 is an integer followed by DOT_DOT, not a float! */
+        while (isdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') advance(lx);
         if (peek_at(lx, 0) == '.' && isdigit((unsigned char)peek_at(lx, 1))) {
             is_float = true;
             advance(lx);
-            while (isdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') {
-                advance(lx);
-            }
+            while (isdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') advance(lx);
         }
         if (peek_at(lx, 0) == 'e' || peek_at(lx, 0) == 'E') {
             is_float = true;
             advance(lx);
-            if (peek_at(lx, 0) == '+' || peek_at(lx, 0) == '-') {
-                advance(lx);
-            }
-            while (isdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') {
-                advance(lx);
-            }
+            if (peek_at(lx, 0) == '+' || peek_at(lx, 0) == '-') advance(lx);
+            while (isdigit((unsigned char)peek_at(lx, 0)) || peek_at(lx, 0) == '_') advance(lx);
         }
     }
 
     size_t len = lx->pos - start;
     QudsSpan sp = quds_span_make((uint32_t)start, (uint32_t)len, line, col);
-
-    /* Strip underscores into clean buffer for parsing */
     char clean[128];
     size_t ci = 0;
     size_t parse_start = (base == 16 || base == 2) ? start + 2 : start;
     for (size_t i = parse_start; i < lx->pos && ci + 1 < sizeof(clean); i++) {
-        if (lx->src->text[i] != '_') {
-            clean[ci++] = lx->src->text[i];
-        }
+        if (lx->src->text[i] != '_') clean[ci++] = lx->src->text[i];
     }
     clean[ci] = '\0';
 
@@ -303,9 +284,7 @@ static void lex_number(Lexer *lx) {
         QudsToken tok = make_tok(TOK_FLOAT_LIT, lx->src->text + start, len, sp);
         errno = 0;
         tok.float_val = strtod(clean, NULL);
-        if (errno == ERANGE) {
-            quds_diag_errorf(lx->diags, sp, "E004", "float literal out of range");
-        }
+        if (errno == ERANGE) quds_diag_errorf(lx->diags, sp, "E004", "float literal out of range");
         push_token(lx, tok);
     } else {
         QudsToken tok = make_tok(TOK_INT_LIT, lx->src->text + start, len, sp);
@@ -315,28 +294,31 @@ static void lex_number(Lexer *lx) {
             tok.int_val = 0;
         } else {
             tok.int_val = (int64_t)strtoull(clean, NULL, base);
-            if (errno == ERANGE) {
-                quds_diag_errorf(lx->diags, sp, "E004", "integer literal out of range");
-            }
+            if (errno == ERANGE) quds_diag_errorf(lx->diags, sp, "E004", "integer literal out of range");
         }
         push_token(lx, tok);
     }
 }
 
-static void lex_string(Lexer *lx) {
+static void lex_string_chunk(Lexer *lx, bool continuing_interp) {
     size_t start = lx->pos;
     uint32_t line = lx->line;
     uint32_t col = lx->col;
-    advance(lx); /* opening " */
+    advance(lx); /* opening '"' or closing '}' of previous interpolation */
 
     QudsBuf buf;
     quds_buf_init(&buf);
     bool closed = false;
+    bool hit_interp = false;
 
     while (lx->pos < lx->src->length) {
         char c = advance(lx);
         if (c == '"') {
             closed = true;
+            break;
+        }
+        if (c == '{') {
+            hit_interp = true;
             break;
         }
         if (c == '\n') {
@@ -346,9 +328,7 @@ static void lex_string(Lexer *lx) {
             break;
         }
         if (c == '\\') {
-            if (lx->pos >= lx->src->length) {
-                break;
-            }
+            if (lx->pos >= lx->src->length) break;
             char esc = advance(lx);
             switch (esc) {
                 case 'n': quds_buf_push_char(&buf, '\n'); break;
@@ -373,11 +353,21 @@ static void lex_string(Lexer *lx) {
 
     size_t len = lx->pos - start;
     QudsSpan sp = quds_span_make((uint32_t)start, (uint32_t)len, line, col);
-    if (!closed && lx->pos >= lx->src->length) {
+    if (!closed && !hit_interp && lx->pos >= lx->src->length) {
         quds_diag_errorf(lx->diags, sp, "E005", "unterminated string literal");
     }
 
-    QudsToken tok = make_tok(TOK_STRING_LIT, lx->src->text + start, len, sp);
+    QudsTokenKind kind = TOK_STRING_LIT;
+    if (hit_interp) {
+        kind = continuing_interp ? TOK_STR_INTERP_MID : TOK_STR_INTERP_START;
+        if (lx->interp_depth < 64) {
+            lx->interp_brace_stack[lx->interp_depth++] = 0;
+        }
+    } else if (continuing_interp) {
+        kind = TOK_STR_INTERP_END;
+    }
+
+    QudsToken tok = make_tok(kind, lx->src->text + start, len, sp);
     tok.str_val = quds_arena_strdup(lx->arena, buf.data ? buf.data : "", buf.len);
     tok.str_len = buf.len;
     quds_buf_free(&buf);
@@ -402,9 +392,7 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
     while (lx.pos < src->length) {
         if (lx.at_line_start) {
             handle_line_start(&lx);
-            if (lx.pos >= src->length) {
-                break;
-            }
+            if (lx.pos >= src->length) break;
         }
 
         char c = peek_at(&lx, 0);
@@ -425,11 +413,27 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
             uint32_t line = lx.line;
             uint32_t col = lx.col;
             advance(&lx);
-            if (lx.paren_depth == 0 && !lx.last_was_newline) {
+            if (lx.paren_depth == 0 && lx.interp_depth == 0 && !lx.last_was_newline) {
                 push_token(&lx, make_tok(TOK_NEWLINE, src->text + start, 1,
                                          quds_span_make((uint32_t)start, 1, line, col)));
             }
             lx.at_line_start = true;
+            continue;
+        }
+
+        if (c == '}' && lx.interp_depth > 0) {
+            if (lx.interp_brace_stack[lx.interp_depth - 1] == 0) {
+                lx.interp_depth--;
+                lex_string_chunk(&lx, true);
+                continue;
+            }
+            lx.interp_brace_stack[lx.interp_depth - 1]--;
+            advance(&lx);
+            continue;
+        }
+        if (c == '{' && lx.interp_depth > 0) {
+            lx.interp_brace_stack[lx.interp_depth - 1]++;
+            advance(&lx);
             continue;
         }
 
@@ -438,16 +442,14 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
             continue;
         }
         if (c == '"') {
-            lex_string(&lx);
+            lex_string_chunk(&lx, false);
             continue;
         }
         if (is_ident_start((unsigned char)c)) {
             size_t start = lx.pos;
             uint32_t line = lx.line;
             uint32_t col = lx.col;
-            while (is_ident_cont((unsigned char)peek_at(&lx, 0))) {
-                advance(&lx);
-            }
+            while (is_ident_cont((unsigned char)peek_at(&lx, 0))) advance(&lx);
             size_t len = lx.pos - start;
             QudsStrView sv = quds_sv_from_parts(src->text + start, len);
             QudsTokenKind kind = classify_keyword(sv);
@@ -489,6 +491,12 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
         if (c == '|' && c1 == '>') {
             advance(&lx); advance(&lx);
             push_token(&lx, make_tok(TOK_PIPELINE, src->text + start, 2,
+                                     quds_span_make((uint32_t)start, 2, line, col)));
+            continue;
+        }
+        if (c == '?' && c1 == '?') {
+            advance(&lx); advance(&lx);
+            push_token(&lx, make_tok(TOK_QQ, src->text + start, 2,
                                      quds_span_make((uint32_t)start, 2, line, col)));
             continue;
         }
@@ -580,6 +588,7 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
             case '%': single = TOK_PERCENT; break;
             case '!': single = TOK_BANG; break;
             case '?': single = TOK_QUESTION; break;
+            case '@': single = TOK_AT; break;
             case '&': single = TOK_AMP; break;
             case '|': single = TOK_PIPE; break;
             case '^': single = TOK_CARET; break;
@@ -622,6 +631,9 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_INT_LIT: return "INT_LIT";
         case TOK_FLOAT_LIT: return "FLOAT_LIT";
         case TOK_STRING_LIT: return "STRING_LIT";
+        case TOK_STR_INTERP_START: return "STR_INTERP_START";
+        case TOK_STR_INTERP_MID: return "STR_INTERP_MID";
+        case TOK_STR_INTERP_END: return "STR_INTERP_END";
         case TOK_KW_VAR: return "var";
         case TOK_KW_CONST: return "const";
         case TOK_KW_SHADOW: return "shadow";
@@ -629,10 +641,12 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_KW_CLASS: return "class";
         case TOK_KW_MUT: return "mut";
         case TOK_KW_TAKE: return "take";
+        case TOK_KW_MOVE: return "move";
         case TOK_KW_WEAK: return "weak";
         case TOK_KW_READONLY: return "readonly";
         case TOK_KW_IF: return "if";
         case TOK_KW_ELSE: return "else";
+        case TOK_KW_LET: return "let";
         case TOK_KW_FOR: return "for";
         case TOK_KW_IN: return "in";
         case TOK_KW_STEP: return "step";
@@ -641,6 +655,12 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_KW_BREAK: return "break";
         case TOK_KW_CONTINUE: return "continue";
         case TOK_KW_RETURN: return "return";
+        case TOK_KW_DEFER: return "defer";
+        case TOK_KW_USING: return "using";
+        case TOK_KW_TRY: return "try";
+        case TOK_KW_CATCH: return "catch";
+        case TOK_KW_MAP: return "map";
+        case TOK_KW_MISSING: return "missing";
         case TOK_KW_AND: return "and";
         case TOK_KW_OR: return "or";
         case TOK_KW_NOT: return "not";
@@ -681,6 +701,8 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_PERCENT: return "%";
         case TOK_BANG: return "!";
         case TOK_QUESTION: return "?";
+        case TOK_QQ: return "??";
+        case TOK_AT: return "@";
         case TOK_AMP: return "&";
         case TOK_PIPE: return "|";
         case TOK_CARET: return "^";

@@ -5,12 +5,12 @@
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Quds Native Compiler (v0.1 — Phase 1)\n"
+            "Quds Native Compiler (v0.2 — Phase 2)\n"
             "Usage:\n"
-            "  quds check  <file.quds>\n"
-            "  quds emit-c <file.quds> [-o out.c] [--no-line-directives]\n"
-            "  quds build  <file.quds> [-o out] [--debug | --release] [--sanitize] [--keep-c] [--cc <cc>] [--runtime-dir <dir>]\n"
-            "  quds run    <file.quds> [--debug | --release] [--sanitize] [--cc <cc>] [--runtime-dir <dir>]\n");
+            "  quds check  <file.quds> [--memory-report]\n"
+            "  quds emit-c <file.quds> [-o out.c] [--no-line-directives] [--leak-check]\n"
+            "  quds build  <file.quds> [-o out] [--debug | --release] [--sanitize] [--leak-check] [--memory-report] [--keep-c] [--cc <cc>] [--runtime-dir <dir>]\n"
+            "  quds run    <file.quds> [--debug | --release] [--sanitize] [--leak-check] [--memory-report] [--cc <cc>] [--runtime-dir <dir>]\n");
 }
 
 int main(int argc, char **argv) {
@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0) {
-        printf("quds 0.1.0-phase1 (native C11 backend)\n");
+        printf("quds 0.2.0-phase2 (native C11 backend)\n");
         return 0;
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
@@ -57,6 +57,10 @@ int main(int argc, char **argv) {
             opts.release = false;
         } else if (strcmp(argv[i], "--sanitize") == 0) {
             opts.sanitize = true;
+        } else if (strcmp(argv[i], "--leak-check") == 0) {
+            opts.leak_check = true;
+        } else if (strcmp(argv[i], "--memory-report") == 0) {
+            opts.memory_report = true;
         } else if (strcmp(argv[i], "--keep-c") == 0) {
             opts.keep_c = true;
         } else if (strcmp(argv[i], "--no-line-directives") == 0) {

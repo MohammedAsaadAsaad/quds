@@ -1,0 +1,7 @@
+consume(take s: String):
+  print s
+
+main():
+  msg = "owned heap string exceeding twenty-two bytes"
+  consume(msg)
+  print msg

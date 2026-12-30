@@ -4,6 +4,7 @@
 #include "diag.h"
 #include "lexer.h"
 #include "parser.h"
+#include "quds_rt.h"
 #include "sema.h"
 #include "source.h"
 
@@ -55,15 +56,12 @@ static bool compile_snippet(const char *code, QudsDiagList *diags, QudsBuf *out_
     bool ok = quds_lex(&src, &arena, diags, &tokens);
     QudsProgram prog;
     memset(&prog, 0, sizeof(prog));
-    if (ok) {
-        ok = quds_parse(&tokens, &arena, diags, &prog);
-    }
-    if (ok) {
-        ok = quds_sema_check(&prog, &arena, diags);
-    }
+    if (ok) ok = quds_parse(&tokens, &arena, diags, &prog);
+    if (ok) ok = quds_sema_check(&prog, &arena, diags);
     if (ok && out_c) {
         QudsCodegenOptions opts;
         opts.emit_line_directives = true;
+        opts.leak_check = true;
         quds_codegen_c(&prog, &src, opts, out_c);
     }
     quds_token_list_free(&tokens);
@@ -74,9 +72,7 @@ static bool compile_snippet(const char *code, QudsDiagList *diags, QudsBuf *out_
 
 static bool has_diag_code(const QudsDiagList *diags, const char *code) {
     for (size_t i = 0; i < diags->count; i++) {
-        if (strcmp(diags->items[i].code, code) == 0) {
-            return true;
-        }
+        if (strcmp(diags->items[i].code, code) == 0) return true;
     }
     return false;
 }
@@ -169,7 +165,7 @@ static int test_lexer_numbers_and_utf8_strings(void) {
         if (toks.items[i].kind == TOK_FLOAT_LIT) floats++;
         if (toks.items[i].kind == TOK_STRING_LIT) {
             strs++;
-            ASSERT_EQ_INT(toks.items[i].str_len, 11); /* "القدس" (10 UTF-8 bytes) + '\n' */
+            ASSERT_EQ_INT(toks.items[i].str_len, 11);
         }
     }
     ASSERT_EQ_INT(ints, 3);
@@ -187,7 +183,6 @@ static int test_lexer_numbers_and_utf8_strings(void) {
 }
 
 static int test_lexer_errors(void) {
-    /* Inconsistent dedent */
     {
         const char *code = "main():\n    x = 1\n  y = 2\n";
         QudsDiagList diags;
@@ -196,7 +191,6 @@ static int test_lexer_errors(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E002"));
         quds_diag_free(&diags);
     }
-    /* Tab in indentation */
     {
         const char *code = "main():\n\tx = 1\n";
         QudsDiagList diags;
@@ -205,7 +199,6 @@ static int test_lexer_errors(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E001"));
         quds_diag_free(&diags);
     }
-    /* Unterminated string */
     {
         const char *code = "main():\n  s = \"oops\n";
         QudsDiagList diags;
@@ -218,7 +211,6 @@ static int test_lexer_errors(void) {
 }
 
 static int test_sema_quds090_scope_and_shadow(void) {
-    /* Reassigning outer immutable binding fails with E223 */
     {
         const char *code = "main():\n  x = 1\n  if true:\n    x = 2\n";
         QudsDiagList diags;
@@ -227,7 +219,6 @@ static int test_sema_quds090_scope_and_shadow(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E223"));
         quds_diag_free(&diags);
     }
-    /* Shadowing outer binding without `shadow` fails with E225 */
     {
         const char *code = "main():\n  var x = 1\n  if true:\n    var x = 2\n";
         QudsDiagList diags;
@@ -236,7 +227,6 @@ static int test_sema_quds090_scope_and_shadow(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E225"));
         quds_diag_free(&diags);
     }
-    /* Explicit `shadow` succeeds */
     {
         const char *code = "main():\n  var x = 1\n  if true:\n    shadow x = 2\n    print x\n";
         QudsDiagList diags;
@@ -244,7 +234,6 @@ static int test_sema_quds090_scope_and_shadow(void) {
         ASSERT_TRUE(compile_snippet(code, &diags, NULL));
         quds_diag_free(&diags);
     }
-    /* Outer mutable assignment succeeds */
     {
         const char *code = "main():\n  var x = 1\n  if true:\n    x = 2\n  print x\n";
         QudsDiagList diags;
@@ -256,7 +245,6 @@ static int test_sema_quds090_scope_and_shadow(void) {
 }
 
 static int test_sema_quds032_and_strict_types(void) {
-    /* Missing return in multiline function (QUDS-032) */
     {
         const char *code = "foo(x: int) -> int:\n  if x > 0:\n    return 1\n";
         QudsDiagList diags;
@@ -265,7 +253,6 @@ static int test_sema_quds032_and_strict_types(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E236"));
         quds_diag_free(&diags);
     }
-    /* Mixing int and double without `to` fails */
     {
         const char *code = "main():\n  a: int = 1\n  b: double = 2.0\n  c = a + b\n";
         QudsDiagList diags;
@@ -274,7 +261,6 @@ static int test_sema_quds032_and_strict_types(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E206"));
         quds_diag_free(&diags);
     }
-    /* Explicit conversion with `to double` succeeds */
     {
         const char *code = "main():\n  a: int = 1\n  b: double = 2.0\n  c = (a to double) + b\n  print c\n";
         QudsDiagList diags;
@@ -282,7 +268,6 @@ static int test_sema_quds032_and_strict_types(void) {
         ASSERT_TRUE(compile_snippet(code, &diags, NULL));
         quds_diag_free(&diags);
     }
-    /* Constant step 0 fails with E231 */
     {
         const char *code = "main():\n  for i in 1..5 step 0:\n    print i\n";
         QudsDiagList diags;
@@ -291,7 +276,6 @@ static int test_sema_quds032_and_strict_types(void) {
         ASSERT_TRUE(has_diag_code(&diags, "E231"));
         quds_diag_free(&diags);
     }
-    /* Immutable passed to `mut` param fails with E215 */
     {
         const char *code = "inc(mut x: int):\n  x += 1\nmain():\n  a = 5\n  inc(a)\n";
         QudsDiagList diags;
@@ -334,6 +318,114 @@ static int test_codegen_c11_golden_patterns(void) {
     return 1;
 }
 
+static int test_phase2_runtime_sso_arabic_perceus_and_arena(void) {
+    QudsMemStats before = quds_rt_mem_stats();
+
+    /* 1. Short Arabic word "القدس" (10 UTF-8 bytes) fits inline SSO with ZERO heap allocation */
+    QudsString city = quds_str_from_utf8("القدس", 10);
+    ASSERT_TRUE(quds_str_is_sso(city));
+    ASSERT_EQ_INT(quds_str_len(city), 10);
+    ASSERT_EQ_INT(quds_str_char_count(city), 5);
+    ASSERT_EQ_INT(quds_rt_mem_stats().live_allocs, before.live_allocs);
+
+    /* 2. Arabic word with tashkeel diacritics: "قُدْس" = 5 code points, 3 visual graphemes! */
+    const char *voweled = "\xD9\x82\xD9\x8F\xD8\xAF\xD9\x92\xD8\xB3";
+    QudsString q = quds_str_from_utf8(voweled, (int64_t)strlen(voweled));
+    ASSERT_TRUE(quds_str_is_sso(q));
+    ASSERT_EQ_INT(quds_str_char_count(q), 5);
+    ASSERT_EQ_INT(quds_str_grapheme_count(q), 3);
+
+    /* 3. Heap string + Perceus in-place reuse when rc == 1 */
+    QudsString s = quds_str_from_utf8("01234567890123456789012345", 26);
+    ASSERT_TRUE(!quds_str_is_sso(s));
+    uint64_t reuses_before = quds_rt_mem_stats().in_place_reuses;
+    s = quds_str_concat_owned(s, quds_str_lit("_append", 7));
+    s = quds_str_concat_owned(s, quds_str_lit("_again", 6));
+    ASSERT_TRUE(quds_rt_mem_stats().in_place_reuses >= reuses_before + 2);
+    ASSERT_EQ_INT(quds_str_len(s), 39);
+    quds_str_release(s);
+
+    /* 4. Linear Arena bulk allocate & destroy with zero leaks */
+    QudsRtArena arena = quds_rt_arena_new(256);
+    void *p1 = quds_rt_arena_alloc(&arena, 64, 8);
+    void *p2 = quds_rt_arena_alloc(&arena, 128, 8);
+    ASSERT_TRUE(p1 != NULL && p2 != NULL);
+    ASSERT_EQ_INT(arena.total_bytes, 192);
+    quds_rt_arena_destroy(&arena);
+
+    ASSERT_EQ_INT(quds_rt_mem_stats().live_allocs, before.live_allocs);
+    return 1;
+}
+
+static int test_phase2_ownership_move_noalloc_and_try_errors(void) {
+    /* E250: use of moved value after passing to `take` param */
+    {
+        const char *code =
+            "consume(take s: String):\n"
+            "  print s\n"
+            "main():\n"
+            "  msg = \"hello world, longer than 22 bytes for heap test\"\n"
+            "  consume(msg)\n"
+            "  print msg\n";
+        QudsDiagList diags;
+        quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E250"));
+        quds_diag_free(&diags);
+    }
+    /* E251: allocation inside @noalloc function */
+    {
+        const char *code =
+            "@noalloc\n"
+            "bad() -> int:\n"
+            "  xs = [1, 2, 3]\n"
+            "  return xs.length\n";
+        QudsDiagList diags;
+        quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E251"));
+        quds_diag_free(&diags);
+    }
+    /* E252: `?` propagation in a function not returning Result */
+    {
+        const char *code =
+            "parse() -> Result<int, String>:\n"
+            "  return Ok(1)\n"
+            "main():\n"
+            "  x = parse()?\n"
+            "  print x\n";
+        QudsDiagList diags;
+        quds_diag_init(&diags);
+        ASSERT_TRUE(!compile_snippet(code, &diags, NULL));
+        ASSERT_TRUE(has_diag_code(&diags, "E252"));
+        quds_diag_free(&diags);
+    }
+    /* Monomorphized generic value class + generic function codegen */
+    {
+        const char *code =
+            "value class Pair<A, B>:\n"
+            "  first: A\n"
+            "  second: B\n"
+            "id<T>(x: T) -> T:\n"
+            "  return x\n"
+            "main():\n"
+            "  p = Pair<int, String>(1, \"ok\")\n"
+            "  print id(p.first)\n"
+            "  print id(p.second)\n";
+        QudsDiagList diags;
+        QudsBuf c_out;
+        quds_diag_init(&diags);
+        quds_buf_init(&c_out);
+        ASSERT_TRUE(compile_snippet(code, &diags, &c_out));
+        ASSERT_TRUE(strstr(c_out.data, "quds_t_Pair__i64__str") != NULL);
+        ASSERT_TRUE(strstr(c_out.data, "quds_fn_id__i64") != NULL);
+        ASSERT_TRUE(strstr(c_out.data, "quds_fn_id__str") != NULL);
+        quds_buf_free(&c_out);
+        quds_diag_free(&diags);
+    }
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -343,6 +435,8 @@ int main(void) {
     RUN_TEST(test_sema_quds090_scope_and_shadow);
     RUN_TEST(test_sema_quds032_and_strict_types);
     RUN_TEST(test_codegen_c11_golden_patterns);
+    RUN_TEST(test_phase2_runtime_sso_arabic_perceus_and_arena);
+    RUN_TEST(test_phase2_ownership_move_noalloc_and_try_errors);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

@@ -16,13 +16,13 @@ build/quds: $(CLI_SRCS) $(CORE_HDRS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Isrc $(CLI_SRCS) -o build/quds
 
-build/test_unit: $(CORE_SRCS) $(CORE_HDRS) tests/test_unit.c
+build/test_unit: $(CORE_SRCS) $(CORE_HDRS) runtime/quds_rt.c runtime/quds_rt.h tests/test_unit.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) -Isrc $(CORE_SRCS) tests/test_unit.c -o build/test_unit
+	$(CC) $(CFLAGS) -Isrc -Iruntime $(CORE_SRCS) runtime/quds_rt.c tests/test_unit.c -o build/test_unit
 
-build/test_unit_asan: $(CORE_SRCS) $(CORE_HDRS) tests/test_unit.c
+build/test_unit_asan: $(CORE_SRCS) $(CORE_HDRS) runtime/quds_rt.c runtime/quds_rt.h tests/test_unit.c
 	@mkdir -p build
-	$(CC) $(ASAN_FLAGS) -Isrc $(CORE_SRCS) tests/test_unit.c -o build/test_unit_asan
+	$(CC) $(ASAN_FLAGS) -Isrc -Iruntime $(CORE_SRCS) runtime/quds_rt.c tests/test_unit.c -o build/test_unit_asan
 
 build/quds_asan: $(CLI_SRCS) $(CORE_HDRS)
 	@mkdir -p build
