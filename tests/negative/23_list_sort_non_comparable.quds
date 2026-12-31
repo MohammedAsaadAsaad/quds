@@ -1,0 +1,6 @@
+value class Boxed:
+  x: int
+
+main():
+  var xs = [Boxed(x: 2), Boxed(x: 1)]
+  xs.sort()

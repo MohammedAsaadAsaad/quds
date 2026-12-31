@@ -450,6 +450,19 @@ bool quds_chan_send(QudsChannel ch, int64_t val);
 bool quds_chan_recv(QudsChannel ch, int64_t *out_val);
 void quds_chan_close(QudsChannel ch);
 
+typedef void (*QudsElemDropFn)(void *elem);
+typedef struct QudsGenChanData QudsGenChanData;
+typedef struct QudsGenChan {
+    QudsGenChanData *ptr;
+} QudsGenChan;
+
+QudsGenChan quds_gchan_new(int64_t capacity, size_t elem_size, QudsElemDropFn drop_elem);
+QudsGenChan quds_gchan_retain(QudsGenChan ch);
+void quds_gchan_release(QudsGenChan ch);
+bool quds_gchan_send(QudsGenChan ch, const void *src);
+bool quds_gchan_recv(QudsGenChan ch, void *dst);
+void quds_gchan_close(QudsGenChan ch);
+
 typedef int64_t (*QudsTaskEntryFn)(void *env);
 typedef void (*QudsTaskDropEnvFn)(void *env);
 
@@ -490,9 +503,13 @@ int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from);
 int64_t quds_str_last_index_of(QudsString s, QudsString sub);
 QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s);
 QudsString quds_str_trim(QudsString s);
+QudsString quds_str_trim_start(QudsString s);
+QudsString quds_str_trim_end(QudsString s);
+QudsString quds_str_repeat(QudsString s, int64_t count);
 QudsString quds_str_to_lower(QudsString s);
 QudsString quds_str_to_upper(QudsString s);
 bool quds_str_parse_i64(QudsString s, int64_t *out_val);
+bool quds_str_parse_f64(QudsString s, double *out_val);
 
 #ifndef QUDS_FREESTANDING
 QudsString quds_fs_read_file(QudsString path, bool *out_ok);

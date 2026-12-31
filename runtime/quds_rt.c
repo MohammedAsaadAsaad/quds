@@ -1393,6 +1393,119 @@ void quds_chan_close(QudsChannel ch) {
 }
 
 /* =========================================================================
+ * Generic Bounded Thread-Safe Channel<T> (any element size + drop callback)
+ * ========================================================================= */
+struct QudsGenChanData {
+    QudsOsMutex mtx;
+    QudsOsCond not_empty;
+    QudsOsCond not_full;
+    uint32_t rc;
+    uint8_t *buf;
+    size_t elem_size;
+    QudsElemDropFn drop_elem;
+    int64_t cap;
+    int64_t head;
+    int64_t tail;
+    int64_t count;
+    bool closed;
+};
+
+QudsGenChan quds_gchan_new(int64_t capacity, size_t elem_size, QudsElemDropFn drop_elem) {
+    if (capacity < 1) capacity = 1;
+    if (elem_size < 1) elem_size = 1;
+    QudsGenChanData *d = (QudsGenChanData *)quds_rt_alloc(sizeof(QudsGenChanData));
+    quds_os_mutex_init(&d->mtx);
+    quds_os_cond_init(&d->not_empty);
+    quds_os_cond_init(&d->not_full);
+    d->rc = 1;
+    d->elem_size = elem_size;
+    d->drop_elem = drop_elem;
+    d->cap = capacity;
+    d->head = 0;
+    d->tail = 0;
+    d->count = 0;
+    d->closed = false;
+    d->buf = (uint8_t *)quds_rt_alloc(elem_size * (size_t)capacity);
+    QudsGenChan ch = { d };
+    return ch;
+}
+
+QudsGenChan quds_gchan_retain(QudsGenChan ch) {
+    if (!ch.ptr) return ch;
+    quds_os_mutex_lock(&ch.ptr->mtx);
+    ch.ptr->rc++;
+    quds_os_mutex_unlock(&ch.ptr->mtx);
+    return ch;
+}
+
+void quds_gchan_release(QudsGenChan ch) {
+    if (!ch.ptr) return;
+    quds_os_mutex_lock(&ch.ptr->mtx);
+    uint32_t rem = --ch.ptr->rc;
+    quds_os_mutex_unlock(&ch.ptr->mtx);
+    if (rem == 0) {
+        QudsGenChanData *d = ch.ptr;
+        if (d->drop_elem) {
+            while (d->count > 0) {
+                d->drop_elem(d->buf + ((size_t)d->head * d->elem_size));
+                d->head = (d->head + 1) % d->cap;
+                d->count--;
+            }
+        }
+        quds_os_cond_destroy(&d->not_empty);
+        quds_os_cond_destroy(&d->not_full);
+        quds_os_mutex_destroy(&d->mtx);
+        quds_rt_free(d->buf, d->elem_size * (size_t)d->cap);
+        quds_rt_free(d, sizeof(QudsGenChanData));
+    }
+}
+
+bool quds_gchan_send(QudsGenChan ch, const void *src) {
+    QudsGenChanData *d = ch.ptr;
+    quds_os_mutex_lock(&d->mtx);
+    while (d->count == d->cap && !d->closed) {
+        quds_os_cond_wait(&d->not_full, &d->mtx);
+    }
+    if (d->closed) {
+        quds_os_mutex_unlock(&d->mtx);
+        return false;
+    }
+    memcpy(d->buf + ((size_t)d->tail * d->elem_size), src, d->elem_size);
+    d->tail = (d->tail + 1) % d->cap;
+    d->count++;
+    quds_os_cond_signal(&d->not_empty);
+    quds_os_mutex_unlock(&d->mtx);
+    return true;
+}
+
+bool quds_gchan_recv(QudsGenChan ch, void *dst) {
+    QudsGenChanData *d = ch.ptr;
+    quds_os_mutex_lock(&d->mtx);
+    while (d->count == 0 && !d->closed) {
+        quds_os_cond_wait(&d->not_empty, &d->mtx);
+    }
+    if (d->count == 0 && d->closed) {
+        quds_os_mutex_unlock(&d->mtx);
+        return false;
+    }
+    if (dst) memcpy(dst, d->buf + ((size_t)d->head * d->elem_size), d->elem_size);
+    d->head = (d->head + 1) % d->cap;
+    d->count--;
+    quds_os_cond_signal(&d->not_full);
+    quds_os_mutex_unlock(&d->mtx);
+    return true;
+}
+
+void quds_gchan_close(QudsGenChan ch) {
+    QudsGenChanData *d = ch.ptr;
+    quds_os_mutex_lock(&d->mtx);
+    d->closed = true;
+    quds_os_cond_broadcast(&d->not_empty);
+    quds_os_cond_broadcast(&d->not_full);
+    quds_os_mutex_unlock(&d->mtx);
+}
+
+/* =========================================================================
  * Phase 4: OS Thread Tasks & Structured TaskGroup
  * ========================================================================= */
 struct QudsTaskData {
@@ -1643,6 +1756,40 @@ QudsString quds_str_trim(QudsString s) {
     return quds_str_from_utf8(d + start, end - start);
 }
 
+QudsString quds_str_trim_start(QudsString s) {
+    int64_t len = quds_str_len(s);
+    const char *d = quds_str_data(&s);
+    int64_t start = 0;
+    while (start < len && (d[start] == ' ' || d[start] == '\t' || d[start] == '\r' || d[start] == '\n')) start++;
+    return quds_str_from_utf8(d + start, len - start);
+}
+
+QudsString quds_str_trim_end(QudsString s) {
+    int64_t len = quds_str_len(s);
+    const char *d = quds_str_data(&s);
+    int64_t end = len;
+    while (end > 0 && (d[end - 1] == ' ' || d[end - 1] == '\t' || d[end - 1] == '\r' || d[end - 1] == '\n')) end--;
+    return quds_str_from_utf8(d, end);
+}
+
+QudsString quds_str_repeat(QudsString s, int64_t count) {
+    int64_t len = quds_str_len(s);
+    if (count <= 0 || len <= 0) return quds_str_lit("", 0);
+    const char *d = quds_str_data(&s);
+    if (count > 0 && len > (INT64_MAX / count)) {
+        quds_panic(__FILE__, (uint32_t)__LINE__, quds_str_lit("String.repeat size overflow", 27));
+    }
+    int64_t total = len * count;
+    char stack_buf[64] = {0};
+    char *buf = (total < (int64_t)sizeof(stack_buf)) ? stack_buf : (char *)quds_rt_alloc((size_t)total);
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(buf + (size_t)(i * len), d, (size_t)len);
+    }
+    QudsString res = quds_str_from_utf8(buf, total);
+    if (buf != stack_buf) quds_rt_free(buf, (size_t)total);
+    return res;
+}
+
 QudsString quds_str_to_lower(QudsString s) {
     int64_t len = quds_str_len(s);
     if (len <= 0) return quds_str_lit("", 0);
@@ -1691,6 +1838,62 @@ bool quds_str_parse_i64(QudsString s, int64_t *out_val) {
     while (i < len && (d[i] == ' ' || d[i] == '\t')) i++;
     if (i != len) return false;
     if (out_val) *out_val = neg ? -(int64_t)acc : (int64_t)acc;
+    return true;
+}
+
+bool quds_str_parse_f64(QudsString s, double *out_val) {
+    int64_t len = quds_str_len(s);
+    const char *d = quds_str_data(&s);
+    int64_t i = 0;
+    while (i < len && (d[i] == ' ' || d[i] == '\t')) i++;
+    if (i >= len) return false;
+    bool neg = false;
+    if (d[i] == '-') { neg = true; i++; }
+    else if (d[i] == '+') { i++; }
+    bool has_digits = false;
+    double val = 0.0;
+    while (i < len && d[i] >= '0' && d[i] <= '9') {
+        val = val * 10.0 + (double)(d[i] - '0');
+        has_digits = true;
+        i++;
+    }
+    if (i < len && d[i] == '.') {
+        i++;
+        double frac = 0.0;
+        double div = 1.0;
+        while (i < len && d[i] >= '0' && d[i] <= '9') {
+            frac = frac * 10.0 + (double)(d[i] - '0');
+            div *= 10.0;
+            has_digits = true;
+            i++;
+        }
+        val += frac / div;
+    }
+    if (!has_digits) return false;
+    if (i < len && (d[i] == 'e' || d[i] == 'E')) {
+        i++;
+        bool exp_neg = false;
+        if (i < len && d[i] == '-') { exp_neg = true; i++; }
+        else if (i < len && d[i] == '+') { i++; }
+        if (i >= len || d[i] < '0' || d[i] > '9') return false;
+        int64_t exp_val = 0;
+        while (i < len && d[i] >= '0' && d[i] <= '9') {
+            if (exp_val < 1000) exp_val = exp_val * 10 + (int64_t)(d[i] - '0');
+            i++;
+        }
+        double p10 = 1.0;
+        double base = 10.0;
+        int64_t e = exp_val > 308 ? 308 : exp_val;
+        while (e > 0) {
+            if (e & 1) p10 *= base;
+            base *= base;
+            e >>= 1;
+        }
+        val = exp_neg ? (val / p10) : (val * p10);
+    }
+    while (i < len && (d[i] == ' ' || d[i] == '\t')) i++;
+    if (i != len) return false;
+    if (out_val) *out_val = neg ? -val : val;
     return true;
 }
 

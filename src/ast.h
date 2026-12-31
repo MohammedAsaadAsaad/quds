@@ -247,9 +247,14 @@ typedef enum QudsBuiltinMethod {
     BM_STR_LAST_INDEX_OF,
     BM_STR_REPLACE,
     BM_STR_TRIM,
+    BM_STR_TRIM_START,
+    BM_STR_TRIM_END,
+    BM_STR_REPEAT,
     BM_STR_TO_LOWER,
     BM_STR_TO_UPPER,
     BM_STR_TO_INT,
+    BM_STR_TO_FLOAT,
+    BM_STR_SPLIT,
     BM_CHR,
     BM_UTF8_CHR,
     BM_CLI_ARGC,
@@ -277,6 +282,15 @@ typedef enum QudsBuiltinMethod {
     BM_LIST_REMOVE_AT,
     BM_LIST_POP,
     BM_LIST_CLEAR,
+    BM_LIST_CONTAINS,
+    BM_LIST_INDEX_OF,
+    BM_LIST_REVERSE,
+    BM_LIST_CLONE,
+    BM_LIST_EXTEND,
+    BM_LIST_FIRST,
+    BM_LIST_LAST,
+    BM_LIST_SORT,
+    BM_LIST_SORT_BY,
     BM_LIST_RESIZE,
     BM_LIST_RESERVE,
     BM_LIST_AS_SLICE,
@@ -285,12 +299,21 @@ typedef enum QudsBuiltinMethod {
     BM_ARR_AS_SLICE,
     BM_SLICE_SUB,
     BM_SLICE_AS_PTR,
+    BM_MAP_NEW,
     BM_MAP_SET,
     BM_MAP_CONTAINS,
     BM_MAP_REMOVE,
     BM_MAP_GET_OR,
+    BM_MAP_KEYS,
+    BM_MAP_VALUES,
+    BM_MAP_CLEAR,
     BM_RES_UNWRAP_OR,
+    BM_RES_UNWRAP,
+    BM_RES_EXPECT,
+    BM_RES_UNWRAP_ERR,
     BM_OPT_UNWRAP_OR,
+    BM_OPT_UNWRAP,
+    BM_OPT_EXPECT,
     BM_WEAK_UPGRADE,
     BM_ORC_COLLECT,
     BM_PTR_READ,
@@ -310,6 +333,7 @@ typedef enum QudsBuiltinProp {
     BP_STR_CHAR_LEN,
     BP_STR_GRAPHEME_LEN,
     BP_STR_IS_SSO,
+    BP_STR_IS_EMPTY,
     BP_ARR_LEN,
     BP_SLICE_LEN,
     BP_LIST_LEN,
@@ -793,6 +817,10 @@ typedef struct QudsProgram {
     QudsType *mono_func_types;
     size_t mono_fn_type_count;
     size_t mono_fn_type_cap;
+
+    QudsType *mono_channels;
+    size_t mono_chan_count;
+    size_t mono_chan_cap;
 } QudsProgram;
 
 struct QudsConstDecl {
@@ -826,7 +854,12 @@ QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);
 QudsType quds_type_optional(QudsArena *arena, QudsType elem);
 QudsType quds_type_result(QudsArena *arena, QudsType ok, QudsType err);
 QudsType quds_type_future(QudsArena *arena, QudsType elem);
+QudsType quds_type_channel(QudsArena *arena, QudsType elem);
 QudsType quds_type_generic_param(QudsStrView name);
+
+static inline bool quds_type_is_generic_channel(QudsType t) {
+    return t.kind == TY_CHANNEL && t.elem != NULL && t.elem->kind != TY_I64;
+}
 
 bool quds_type_is_signed_int(QudsType t);
 bool quds_type_is_unsigned_int(QudsType t);

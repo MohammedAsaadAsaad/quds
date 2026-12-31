@@ -1,0 +1,143 @@
+value class Item:
+  name: String
+  score: int
+
+send_strings(ch: Channel<String>) -> int:
+  ok1 = ch.send("msg_one_heap_channel_0123456789")
+  ok2 = ch.send("msg_two_heap_channel_0123456789")
+  ok3 = ch.send("رسالة_ثالثة_عبر_القناة_قدس")
+  ch.close()
+  if ok1 and ok2 and ok3:
+    return 3
+  return 0
+
+send_item(ch: Channel<Item>) -> int:
+  ok = ch.send(Item(name: "item_payload_heap_0123456789", score: 77))
+  ch.close()
+  if ok:
+    return 1
+  return 0
+
+test_unread_channel_drop():
+  ch = Channel<String>(4)
+  s1 = ch.send("unread_heap_msg_alpha_0123456789")
+  s2 = ch.send("unread_heap_msg_beta_0123456789")
+  ch.close()
+  rejected = ch.send("rejected_closed_heap_msg_0123456789")
+  print s1 and s2 and not rejected
+
+main():
+  # 1. String built-ins
+  print "".isEmpty
+  print "قدس".isEmpty
+  print "hello world world".indexOf("world")
+  print "hello world world".indexOf("world", 7)
+  print "hello".indexOf("xyz")
+  ts = "  \t قدس \n ".trimStart()
+  te = "  \t قدس \n ".trimEnd()
+  print ts.startsWith("قدس") and ts.endsWith(" ")
+  print te.startsWith("  ") and te.endsWith("قدس")
+  print "ab".repeat(4)
+  print "قدس!".repeat(2)
+  print "x".repeat(0).isEmpty
+  f1 = "3.5".toFloat().unwrap()
+  f2 = "-1.25e2".toFloat().unwrap()
+  print f1 == 3.5 and f2 == -125.0
+  print "not_a_float".toFloat().isMissing
+  parts = "alpha,beta,,gamma".split(",")
+  print parts.length
+  print parts[0]
+  print parts[2].isEmpty
+  print parts[3]
+  ar_parts = "قدس-عربي-أصيل".split("-")
+  print ar_parts.length
+  print ar_parts[0]
+  print ar_parts[2]
+  chars = "قدس".split("")
+  print chars.length
+  print chars[1]
+
+  # 2. Map<K, V> empty constructor, keys(), values(), clear()
+  var m = Map<String, String>()
+  var m2: Map<int, int> = Map()
+  print m.isEmpty and m2.isEmpty
+  m.set("k2_long_heap_key_0123456789", "v2_long_heap_val_0123456789")
+  m.set("k1_long_heap_key_0123456789", "v1_long_heap_val_0123456789")
+  var ks = m.keys()
+  var vs = m.values()
+  ks.sort()
+  vs.sort()
+  print ks.length
+  print ks[0]
+  print vs[1]
+  m.clear()
+  print m.isEmpty and m.length == 0 and not m.contains("k1_long_heap_key_0123456789")
+  m.set("reused_after_clear", "ok_after_clear")
+  print m.length
+
+  # 3. List<T> search, reverse, clone, extend, first, last, sort, sortBy
+  var nums = [42, 7, 19, 7, 100, -3]
+  print nums.contains(19) and not nums.contains(999)
+  print nums.indexOf(7)
+  print nums.indexOf(999)
+  print nums.first().unwrap()
+  print nums.last().unwrap()
+  var empty_nums: List<int> = []
+  print empty_nums.first().isMissing and empty_nums.last().isMissing
+  var copy = nums.clone()
+  nums.sort()
+  print nums[0]
+  print nums[5]
+  print copy[0]
+  nums.reverse()
+  print nums[0]
+  print nums[5]
+
+  var words = ["zeta_heap_string_0123456789", "alpha_heap_string_0123456789", "mid_heap_string_0123456789"]
+  words.sort()
+  print words.first().unwrap()
+  print words.last().unwrap()
+  var extra = ["omega_heap_string_0123456789"]
+  words.extend(extra)
+  print words.length
+  var self_ex = ["heap_self_extend_item_0123456789"]
+  self_ex.extend(self_ex)
+  print self_ex.length
+  print self_ex[0] == self_ex[1]
+
+  var items = [
+    Item(name: "low_heap_item_0123456789", score: 10),
+    Item(name: "top_heap_item_0123456789", score: 95),
+    Item(name: "mid_heap_item_0123456789", score: 50)
+  ]
+  items.sortBy((a: Item, b: Item) -> int => b.score - a.score)
+  print items[0].name
+  print items[2].score
+
+  # 4. Optional & Result unwrap / expect / unwrapErr
+  o: String? = "present_heap_string_0123456789"
+  print o.unwrap()
+  print o.expect("must exist")
+  r_ok: Result<String, String> = Ok("ok_heap_payload_0123456789")
+  print r_ok.unwrap()
+  print r_ok.expect("must be ok")
+  r_err: Result<int, String> = Error("err_heap_payload_0123456789")
+  print r_err.unwrapErr()
+
+  # 5. Generic Channel<String> and Channel<Item> with spawn + unread drop check
+  ch_s = Channel<String>(2)
+  t1 = spawn capture(ch_s) () -> int => send_strings(ch_s)
+  print ch_s.recv().unwrap()
+  print ch_s.recv().unwrap()
+  print ch_s.recv().unwrap()
+  print ch_s.recv().isMissing
+  print t1.join()
+
+  ch_i: Channel<Item> = Channel(2)
+  t2 = spawn capture(ch_i) () -> int => send_item(ch_i)
+  got = ch_i.recv().expect("expected item")
+  print got.name
+  print got.score
+  print t2.join()
+
+  test_unread_channel_drop()

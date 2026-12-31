@@ -141,6 +141,15 @@ QudsType quds_type_future(QudsArena *arena, QudsType elem) {
     return t;
 }
 
+QudsType quds_type_channel(QudsArena *arena, QudsType elem) {
+    QudsType t;
+    memset(&t, 0, sizeof(t));
+    t.kind = TY_CHANNEL;
+    t.elem = QUDS_ARENA_NEW(arena, QudsType);
+    *t.elem = elem;
+    return t;
+}
+
 QudsType quds_type_generic_param(QudsStrView name) {
     QudsType t;
     memset(&t, 0, sizeof(t));
@@ -231,6 +240,12 @@ bool quds_type_eq(QudsType a, QudsType b) {
         case TY_OPTIONAL:
         case TY_FUTURE:
             return a.elem && b.elem && quds_type_eq(*a.elem, *b.elem);
+        case TY_CHANNEL: {
+            QudsTypeKind ak = a.elem ? a.elem->kind : TY_I64;
+            QudsTypeKind bk = b.elem ? b.elem->kind : TY_I64;
+            if (ak == TY_I64 && bk == TY_I64) return true;
+            return a.elem && b.elem && quds_type_eq(*a.elem, *b.elem);
+        }
         case TY_MAP:
             return a.key && b.key && a.val && b.val &&
                    quds_type_eq(*a.key, *b.key) && quds_type_eq(*a.val, *b.val);
@@ -334,6 +349,15 @@ void quds_type_format(QudsType t, QudsBuf *out) {
             if (t.elem) quds_type_format(*t.elem, out);
             quds_buf_push_char(out, '>');
             break;
+        case TY_CHANNEL:
+            if (t.elem && t.elem->kind != TY_I64) {
+                quds_buf_append(out, "Channel<");
+                quds_type_format(*t.elem, out);
+                quds_buf_push_char(out, '>');
+            } else {
+                quds_buf_append(out, "Channel");
+            }
+            break;
         case TY_PTR:
             quds_buf_append(out, "Ptr<");
             if (t.elem) quds_type_format(*t.elem, out);
@@ -378,7 +402,14 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
         case TY_STRING: quds_buf_append(out, "str"); break;
         case TY_ARENA: quds_buf_append(out, "arena"); break;
         case TY_MUTEX: quds_buf_append(out, "mutex"); break;
-        case TY_CHANNEL: quds_buf_append(out, "chan"); break;
+        case TY_CHANNEL:
+            if (t.elem && t.elem->kind != TY_I64) {
+                quds_buf_append(out, "chan_");
+                quds_type_mangle(*t.elem, out);
+            } else {
+                quds_buf_append(out, "chan");
+            }
+            break;
         case TY_TASK: quds_buf_append(out, "task"); break;
         case TY_TASK_GROUP: quds_buf_append(out, "tgroup"); break;
         case TY_FUTURE:

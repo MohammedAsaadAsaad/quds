@@ -768,7 +768,7 @@ static QudsExpr *parse_postfix(Parser *p) {
         } else if (check(p, TOK_LPAREN)) {
             expr = parse_call_args(p, expr, NULL, 0);
         } else if (match(p, TOK_DOT)) {
-            if (!check(p, TOK_IDENT) && !check(p, TOK_KW_SPAWN)) {
+            if (!check(p, TOK_IDENT) && !check(p, TOK_KW_SPAWN) && !check(p, TOK_KW_REPEAT)) {
                 quds_diag_errorf(p->diags, cur(p)->span, "E103", "expected field or method name after '.'");
                 break;
             }
