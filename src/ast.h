@@ -142,6 +142,7 @@ typedef struct QudsFieldDecl {
     QudsExpr *default_expr; /* optional */
     bool is_var;
     bool is_weak;
+    uint32_t mod_id;
     QudsSpan span;
 } QudsFieldDecl;
 
@@ -723,6 +724,7 @@ struct QudsFuncDecl {
     QudsBlock block_body;
     QudsValueClassDecl *owner_vclass;
     QudsClassDecl *owner_class;
+    uint32_t self_sym_id;
     uint32_t *param_sym_ids;
     QudsSpan span;
 };
@@ -757,8 +759,10 @@ struct QudsInterfaceDecl {
 
 struct QudsClassDecl {
     QudsStrView name;
+    QudsStrView base_mod_alias;
     QudsStrView base_name;
     QudsClassDecl *base_class;
+    QudsStrView *implements_mod_aliases;
     QudsStrView *implements_names;
     QudsInterfaceDecl **implements_ifaces;
     size_t implements_count;

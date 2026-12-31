@@ -888,6 +888,10 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
         QudsType rt = resolve_type_ref(s, tr->fn_ret);
         QudsType out = quds_type_func(s->arena, pts, tr->fn_param_count, rt);
         register_mono_func_type(s, out);
+        if (tr->is_optional_suffix && out.kind != TY_ERROR) {
+            out = quds_type_optional(s->arena, out);
+            register_mono_opt(s, out);
+        }
         tr->resolved = out;
         return out;
     }
@@ -4065,6 +4069,17 @@ static void check_func_body(Sema *s, QudsFuncDecl *fn) {
     s->unsafe_depth = 0;
     push_scope(s);
 
+    if (fn->owner_class) {
+        QudsType st = quds_type_class(fn->owner_class);
+        Symbol *self_sym = scope_add(s, quds_sv_from_cstr("self"), st, false, false, false, false, false, MEM_BORROWED, fn->span);
+        fn->self_sym_id = self_sym->sym_id;
+    } else if (fn->owner_vclass) {
+        QudsType st = quds_type_vclass(fn->owner_vclass);
+        Symbol *self_sym = scope_add(s, quds_sv_from_cstr("self"), st, false, false, false, false, false,
+                                     quds_type_needs_drop(st) ? MEM_BORROWED : MEM_STACK, fn->span);
+        fn->self_sym_id = self_sym->sym_id;
+    }
+
     fn->param_sym_ids = QUDS_ARENA_NEW_ARRAY(s->arena, uint32_t, fn->param_count ? fn->param_count : 1);
     for (size_t i = 0; i < fn->param_count; i++) {
         if (scope_find_local(s->scope, fn->params[i].name)) {
@@ -4120,12 +4135,14 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     /* Pass 1: Interfaces, Sealed types, Value classes, Heap classes (signatures & fields) */
     for (size_t i = 0; i < prog->iface_count; i++) {
         QudsInterfaceDecl *ifc = prog->interfaces[i];
+        s.cur_mod_id = ifc->mod_id;
         for (size_t m = 0; m < ifc->method_count; m++) {
             QudsFuncDecl *fn = ifc->methods[m];
             for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(&s, &fn->params[p].type_ref);
             fn->resolved_return_type = fn->has_return_type ? resolve_type_ref(&s, &fn->return_type_ref) : quds_type_primitive(TY_VOID);
         }
     }
+    s.cur_mod_id = 0;
 
     for (size_t i = 0; i < prog->sealed_count; i++) {
         QudsSealedDecl *sd = prog->sealeds[i];
@@ -4176,7 +4193,14 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         QudsClassDecl *cls = prog->classes[i];
         s.cur_mod_id = cls->mod_id;
         if (cls->base_name.len > 0) {
-            cls->base_class = find_class(prog, cls->base_name);
+            if (cls->base_mod_alias.len > 0) {
+                uint32_t tmod = 0;
+                if (find_mod_alias(prog, cls->mod_id, cls->base_mod_alias, &tmod)) {
+                    cls->base_class = find_class_in_mod(prog, tmod, cls->base_name);
+                }
+            } else {
+                cls->base_class = find_class(prog, cls->base_name);
+            }
             if (!cls->base_class) {
                 quds_diag_errorf(diags, cls->span, "E200", "unknown base class '%.*s'", (int)cls->base_name.len, cls->base_name.data);
             }
@@ -4184,7 +4208,21 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         if (cls->implements_count > 0) {
             cls->implements_ifaces = QUDS_ARENA_NEW_ARRAY(arena, QudsInterfaceDecl *, cls->implements_count);
             for (size_t k = 0; k < cls->implements_count; k++) {
-                cls->implements_ifaces[k] = find_interface(prog, cls->implements_names[k]);
+                QudsInterfaceDecl *found_ifc = NULL;
+                if (cls->implements_mod_aliases && cls->implements_mod_aliases[k].len > 0) {
+                    uint32_t tmod = 0;
+                    if (find_mod_alias(prog, cls->mod_id, cls->implements_mod_aliases[k], &tmod)) {
+                        for (size_t j = 0; j < prog->iface_count; j++) {
+                            if (prog->interfaces[j]->mod_id == tmod && quds_sv_eq(prog->interfaces[j]->name, cls->implements_names[k])) {
+                                found_ifc = prog->interfaces[j];
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    found_ifc = find_interface(prog, cls->implements_names[k]);
+                }
+                cls->implements_ifaces[k] = found_ifc;
                 if (!cls->implements_ifaces[k]) {
                     quds_diag_errorf(diags, cls->span, "E200", "unknown interface '%.*s'",
                                      (int)cls->implements_names[k].len, cls->implements_names[k].data);
@@ -4192,6 +4230,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             }
         }
         for (size_t f = 0; f < cls->field_count; f++) {
+            cls->fields[f].mod_id = cls->mod_id;
             QudsType ft = resolve_type_ref(&s, &cls->fields[f].type_ref);
             if (cls->fields[f].is_weak) {
                 if (ft.kind == TY_OPTIONAL && ft.elem && ft.elem->kind == TY_CLASS) {
@@ -4311,11 +4350,12 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             init_t = hint;
         }
         if (cd->is_static_var) {
-            if (init_t.kind != TY_ERROR && quds_type_needs_drop(init_t)) {
+            bool is_opt_missing = (init_t.kind == TY_OPTIONAL && cd->init->kind == EXPR_NULL);
+            if (!is_opt_missing && init_t.kind != TY_ERROR && quds_type_needs_drop(init_t)) {
                 quds_diag_errorf(diags, cd->span, "E222",
-                                 "static var '%.*s' cannot hold heap-managed type '%s' (must be zero-alloc fixed-size)",
-                                 (int)cd->name.len, cd->name.data, quds_type_name(init_t));
-            } else if (!is_static_init_expr(cd->init)) {
+                                 "static var '%.*s' cannot hold heap-managed type '%s' (use '%s?' initialized to 'missing' or a fixed-size type)",
+                                 (int)cd->name.len, cd->name.data, quds_type_name(init_t), quds_type_name(init_t));
+            } else if (!is_opt_missing && !is_static_init_expr(cd->init)) {
                 quds_diag_errorf(diags, cd->init->span, "E220",
                                  "top-level 'static var' requires a compile-time constant initializer");
             }
@@ -4367,22 +4407,26 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     for (size_t i = 0; i < prog->vclass_count; i++) {
         QudsValueClassDecl *vc = prog->vclasses[i];
         if (vc->type_param_count > 0) continue;
+        s.cur_mod_id = vc->mod_id;
         for (size_t f = 0; f < vc->field_count; f++) {
             if (vc->fields[f].default_expr) {
                 check_expr(&s, vc->fields[f].default_expr, vc->fields[f].type_ref.resolved);
                 check_assignable(vc->fields[f].default_expr, vc->fields[f].type_ref.resolved);
             }
         }
+        s.cur_mod_id = 0;
         for (size_t m = 0; m < vc->method_count; m++) check_func_body(&s, vc->methods[m]);
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
         for (size_t f = 0; f < cls->field_count; f++) {
             if (cls->fields[f].default_expr) {
+                s.cur_mod_id = cls->fields[f].mod_id;
                 check_expr(&s, cls->fields[f].default_expr, cls->fields[f].type_ref.resolved);
                 check_assignable(cls->fields[f].default_expr, cls->fields[f].type_ref.resolved);
             }
         }
+        s.cur_mod_id = 0;
         for (size_t m = 0; m < cls->method_count; m++) check_func_body(&s, cls->methods[m]);
     }
 

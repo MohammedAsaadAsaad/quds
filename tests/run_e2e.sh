@@ -96,6 +96,7 @@ run_conformance "tests/conformance/32_engine_fixes_regression.quds" "$(printf 't
 run_conformance "tests/conformance/33_hardware_atomics_asm_sections_bits.quds" "$(printf 'true\ntrue\n142\n1364542547\n100\n42\n1234\n1000\n1000')"
 run_conformance "tests/conformance/34_pure_ffi_union_cfn_cstr.quds" "$(cat tests/conformance/34_pure_ffi_union_cfn_cstr.expected)"
 run_conformance "tests/conformance/35_dynlib_static_cfn.quds" "$(cat tests/conformance/35_dynlib_static_cfn.expected)"
+run_conformance "tests/conformance/36_widget_oop_closures.quds" "widget_oop_ok:true:2:14:12:11"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"

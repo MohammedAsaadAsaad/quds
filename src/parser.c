@@ -96,7 +96,16 @@ static QudsTypeRef parse_type_ref(Parser *p) {
                 if (!match(p, TOK_COMMA)) break;
             }
         }
+        const QudsToken *rp = cur(p);
         expect(p, TOK_RPAREN, "expected ')' in function type");
+        if (pcount == 1 && !check(p, TOK_ARROW)) {
+            tr = pts[0];
+            tr.span = quds_span_merge(start, rp->span);
+            if (match(p, TOK_QUESTION)) {
+                tr.is_optional_suffix = true;
+            }
+            return tr;
+        }
         expect(p, TOK_ARROW, "expected '->' in function type");
         QudsTypeRef *ret = QUDS_ARENA_NEW(p->arena, QudsTypeRef);
         *ret = parse_type_ref(p);
@@ -1795,25 +1804,49 @@ static QudsClassDecl *parse_heap_class(Parser *p) {
     if (match(p, TOK_KW_EXTENDS)) {
         if (check(p, TOK_IDENT)) {
             const QudsToken *bt = advance(p);
-            cls->base_name = quds_sv_from_cstr(quds_arena_strdup(p->arena, bt->lexeme.data, bt->lexeme.len));
+            QudsStrView first = quds_sv_from_cstr(quds_arena_strdup(p->arena, bt->lexeme.data, bt->lexeme.len));
+            if (match(p, TOK_DOT) && check(p, TOK_IDENT)) {
+                const QudsToken *bt2 = advance(p);
+                cls->base_mod_alias = first;
+                cls->base_name = quds_sv_from_cstr(quds_arena_strdup(p->arena, bt2->lexeme.data, bt2->lexeme.len));
+            } else {
+                cls->base_name = first;
+            }
         }
     }
     if (match(p, TOK_KW_IMPLEMENTS)) {
+        QudsStrView *aliases = NULL;
         QudsStrView *names = NULL;
         size_t count = 0, cap = 0;
         for (;;) {
             if (!check(p, TOK_IDENT)) break;
             const QudsToken *it = advance(p);
+            QudsStrView first = quds_sv_from_cstr(quds_arena_strdup(p->arena, it->lexeme.data, it->lexeme.len));
+            QudsStrView alias = { NULL, 0 };
+            QudsStrView name = first;
+            if (match(p, TOK_DOT) && check(p, TOK_IDENT)) {
+                const QudsToken *it2 = advance(p);
+                alias = first;
+                name = quds_sv_from_cstr(quds_arena_strdup(p->arena, it2->lexeme.data, it2->lexeme.len));
+            }
             if (count >= cap) {
                 size_t nc = cap ? cap * 2 : 4;
-                QudsStrView *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStrView, nc);
-                if (count > 0) memcpy(next, names, sizeof(QudsStrView) * count);
-                names = next;
+                QudsStrView *next_a = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStrView, nc);
+                QudsStrView *next_n = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStrView, nc);
+                if (count > 0) {
+                    memcpy(next_a, aliases, sizeof(QudsStrView) * count);
+                    memcpy(next_n, names, sizeof(QudsStrView) * count);
+                }
+                aliases = next_a;
+                names = next_n;
                 cap = nc;
             }
-            names[count++] = quds_sv_from_cstr(quds_arena_strdup(p->arena, it->lexeme.data, it->lexeme.len));
+            aliases[count] = alias;
+            names[count] = name;
+            count++;
             if (!match(p, TOK_COMMA)) break;
         }
+        cls->implements_mod_aliases = aliases;
         cls->implements_names = names;
         cls->implements_count = count;
     }

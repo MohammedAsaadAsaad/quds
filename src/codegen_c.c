@@ -280,6 +280,12 @@ static void emit_eq_expr(QudsBuf *out, QudsType t, const char *a, const char *b)
         quds_buf_appendf(out, "quds_eq_%.*s(%s, %s)", (int)n.len, n.data, a, b);
     } else if (t.kind == TY_SEALED) {
         quds_buf_appendf(out, "quds_eq_sd_%.*s(%s, %s)", (int)t.sealed->name.len, t.sealed->name.data, a, b);
+    } else if (t.kind == TY_INTERFACE) {
+        quds_buf_appendf(out, "((%s).obj == (%s).obj && (%s).vt == (%s).vt)", a, b, a, b);
+    } else if (t.kind == TY_FUNC) {
+        quds_buf_appendf(out, "((%s).invoke == (%s).invoke && (%s).env == (%s).env)", a, b, a, b);
+    } else if (t.kind == TY_WEAK) {
+        quds_buf_appendf(out, "((%s).hdr == (%s).hdr)", a, b);
     } else if (t.kind == TY_OPTIONAL || t.kind == TY_RESULT || t.kind == TY_LIST || t.kind == TY_ARRAY || t.kind == TY_SLICE) {
         QudsBuf m; quds_buf_init(&m); quds_type_mangle(t, &m);
         quds_buf_appendf(out, "quds_eq_%s(%s, %s)", m.data, a, b);
@@ -897,9 +903,9 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
                 emit_c_type(em, e->type);
                 quds_buf_appendf(em->out, " __q_ifres_%u; memset(&__q_ifres_%u, 0, sizeof(__q_ifres_%u));\n", tid, tid, tid);
                 emit_indent(em);
-                quds_buf_append(em->out, "if (");
+                quds_buf_append(em->out, "if ((bool)(");
                 emit_expr(em, e->as.if_expr.cond);
-                quds_buf_append(em->out, ") {\n");
+                quds_buf_append(em->out, ")) {\n");
                 em->indent++;
                 push_emit_scope(em, false);
                 hoist_exprs(em, e->as.if_expr.then_expr);
@@ -1399,7 +1405,8 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             }
             if ((op == BINOP_EQ || op == BINOP_NEQ) &&
                 (lt.kind == TY_STRING || lt.kind == TY_VALUE_CLASS || lt.kind == TY_OPTIONAL ||
-                 lt.kind == TY_RESULT || lt.kind == TY_LIST || lt.kind == TY_ARRAY || lt.kind == TY_SLICE)) {
+                 lt.kind == TY_RESULT || lt.kind == TY_LIST || lt.kind == TY_ARRAY || lt.kind == TY_SLICE ||
+                 lt.kind == TY_INTERFACE || lt.kind == TY_FUNC || lt.kind == TY_WEAK)) {
                 QudsBuf la, rb; quds_buf_init(&la); quds_buf_init(&rb);
                 QudsBuf *saved = em->out;
                 em->out = &la; emit_expr(em, e->as.binary.left);
@@ -2340,7 +2347,7 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             quds_buf_append(em->out, ";\n");
             emit_indent(em); quds_buf_appendf(em->out, "if (__q_opt_%u.has_value) {\n", tid);
             em->indent++; push_emit_scope(em, false);
-            emit_indent(em); emit_c_type(em, st->as.if_let.bound_type);
+            emit_indent(em); quds_buf_append(em->out, "QUDS_UNUSED "); emit_c_type(em, st->as.if_let.bound_type);
             quds_buf_appendf(em->out, " quds_v_%.*s_%u = __q_opt_%u.value;\n",
                              (int)st->as.if_let.var_name.len, st->as.if_let.var_name.data, st->as.if_let.sym_id, tid);
             emit_block(em, &st->as.if_let.then_body);
@@ -3339,8 +3346,16 @@ static void emit_func_type_def(QudsBuf *out, QudsType ft) {
     quds_buf_free(&m); quds_buf_free(&rt);
 }
 
-static void emit_interface_def(QudsBuf *out, const QudsInterfaceDecl *ifc) {
-    quds_buf_appendf(out, "typedef struct quds_vt_%.*s {\n", (int)ifc->name.len, ifc->name.data);
+static void emit_interface_fwd(QudsBuf *out, const QudsInterfaceDecl *ifc) {
+    quds_buf_appendf(out, "typedef struct quds_vt_%.*s quds_vt_%.*s;\n", (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data);
+    quds_buf_appendf(out, "typedef struct quds_if_%.*s { QudsRcHeader *obj; const quds_vt_%.*s *vt; } quds_if_%.*s;\n",
+                     (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data);
+    quds_buf_appendf(out, "static inline QUDS_UNUSED quds_if_%.*s quds_retain_if_%.*s(quds_if_%.*s v) { quds_rc_retain(v.obj); return v; }\n",
+                     (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data);
+}
+
+static void emit_interface_vtable(QudsBuf *out, const QudsInterfaceDecl *ifc) {
+    quds_buf_appendf(out, "struct quds_vt_%.*s {\n", (int)ifc->name.len, ifc->name.data);
     for (size_t m = 0; m < ifc->method_count; m++) {
         const QudsFuncDecl *fn = ifc->methods[m];
         quds_buf_append(out, "    ");
@@ -3352,11 +3367,7 @@ static void emit_interface_def(QudsBuf *out, const QudsInterfaceDecl *ifc) {
         }
         quds_buf_append(out, ");\n");
     }
-    quds_buf_appendf(out, "} quds_vt_%.*s;\n", (int)ifc->name.len, ifc->name.data);
-    quds_buf_appendf(out, "typedef struct quds_if_%.*s { QudsRcHeader *obj; const quds_vt_%.*s *vt; } quds_if_%.*s;\n",
-                     (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data);
-    quds_buf_appendf(out, "static inline QUDS_UNUSED quds_if_%.*s quds_retain_if_%.*s(quds_if_%.*s v) { quds_rc_retain(v.obj); return v; }\n\n",
-                     (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data, (int)ifc->name.len, ifc->name.data);
+    quds_buf_append(out, "};\n\n");
 }
 
 static void emit_sealed_def(Emitter *em, const QudsSealedDecl *sd) {
@@ -4027,9 +4038,24 @@ static void emit_func_def(Emitter *em, const QudsFuncDecl *fn) {
         emit_indent(em);
         quds_buf_append(em->out, "uint64_t __q_prof_t0 = quds_prof_now_ns();\n");
     }
-    if (fn->owner_vclass || fn->owner_class) {
+    if (fn->owner_class) {
         emit_indent(em);
         quds_buf_append(em->out, "(void)quds_self;\n");
+        if (fn->self_sym_id != 0) {
+            emit_indent(em);
+            emit_c_type(em, quds_type_class(fn->owner_class));
+            quds_buf_appendf(em->out, " quds_v_self_%u = quds_self; (void)quds_v_self_%u;\n",
+                             fn->self_sym_id, fn->self_sym_id);
+        }
+    } else if (fn->owner_vclass) {
+        emit_indent(em);
+        quds_buf_append(em->out, "(void)quds_self;\n");
+        if (fn->self_sym_id != 0) {
+            emit_indent(em);
+            emit_c_type(em, quds_type_vclass(fn->owner_vclass));
+            quds_buf_appendf(em->out, " quds_v_self_%u = quds_self; (void)quds_v_self_%u;\n",
+                             fn->self_sym_id, fn->self_sym_id);
+        }
     }
     for (size_t i = 0; i < fn->param_count; i++) {
         char pname[128];
@@ -4053,7 +4079,20 @@ static void emit_func_def(Emitter *em, const QudsFuncDecl *fn) {
         } else {
             uint32_t tid = ++em->tmp_counter;
             uint32_t skip_id = 0;
-            if (fn->expr_body->kind == EXPR_IDENT && quds_type_needs_drop(fn->expr_body->type)) skip_id = fn->expr_body->as.ident.sym_id;
+            if (fn->expr_body->kind == EXPR_IDENT && !fn->expr_body->as.ident.is_mut_param &&
+                !fn->expr_body->as.ident.is_field_of_self && !fn->expr_body->as.ident.is_class_field_of_self &&
+                quds_type_needs_drop(fn->expr_body->type)) {
+                uint32_t cand = fn->expr_body->as.ident.sym_id;
+                for (size_t si = 0; si < em->scope_count && skip_id == 0; si++) {
+                    const EmitScope *sc = &em->scopes[si];
+                    for (size_t vi = 0; vi < sc->var_count; vi++) {
+                        if (sc->vars[vi].sym_id == cand && !sc->vars[vi].moved_out) {
+                            skip_id = cand;
+                            break;
+                        }
+                    }
+                }
+            }
             emit_indent(em); emit_c_type(em, fn->resolved_return_type); quds_buf_appendf(em->out, " __q_ret_%u = ", tid);
             if (skip_id != 0) emit_expr_as(em, fn->expr_body, fn->resolved_return_type);
             else emit_expr_owned(em, fn->expr_body, fn->resolved_return_type);
@@ -4502,10 +4541,11 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     }
     quds_buf_push_char(out_c, '\n');
 
-    /* 2. Interfaces, Raw C Function Pointers, Closure function-type structs & Primitive/Pointer Fixed-Size Arrays */
-    for (size_t i = 0; i < prog->iface_count; i++) emit_interface_def(out_c, prog->interfaces[i]);
+    /* 2. Interfaces (fat pointers first), Raw C Function Pointers, Closure function-type structs, then Interface vtables */
+    for (size_t i = 0; i < prog->iface_count; i++) emit_interface_fwd(out_c, prog->interfaces[i]);
     for (size_t i = 0; i < prog->mono_cfn_type_count; i++) emit_cfn_type_def(out_c, prog->mono_cfn_types[i]);
     for (size_t i = 0; i < prog->mono_fn_type_count; i++) emit_func_type_def(out_c, prog->mono_func_types[i]);
+    for (size_t i = 0; i < prog->iface_count; i++) emit_interface_vtable(out_c, prog->interfaces[i]);
 
     bool *arr_emitted = prog->mono_array_count ? (bool *)calloc(prog->mono_array_count, sizeof(bool)) : NULL;
     for (size_t i = 0; i < prog->mono_array_count; i++) {
@@ -4712,7 +4752,7 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
         } else {
             quds_buf_appendf(out_c, " quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
         }
-        if (cd->is_static_var && is_zero_const_expr(cd->init) && cd->section_name.len == 0) {
+        if (cd->is_static_var && (is_zero_const_expr(cd->init) || cd->init->kind == EXPR_NULL) && cd->section_name.len == 0) {
             quds_buf_append(out_c, ";\n");
         } else {
             quds_buf_append(out_c, " = ");
@@ -4804,12 +4844,42 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
         if (opts.cycle_check_off) quds_buf_append(out_c, "    quds_orc_set_enabled(false);\n");
         if (quds_type_is_int(main_fn->resolved_return_type)) {
             quds_buf_append(out_c, "    int _rc = (int)quds_fn_main();\n");
+            for (size_t i = 0; i < prog->const_count; i++) {
+                const QudsConstDecl *cd = prog->consts[i];
+                if (cd->is_static_var && quds_type_needs_drop(cd->resolved_type)) {
+                    char vname[160];
+                    if (cd->is_export) {
+                        QudsStrView ename = cd->export_name.len ? cd->export_name : cd->name;
+                        snprintf(vname, sizeof(vname), "%.*s", (int)ename.len, ename.data);
+                    } else {
+                        snprintf(vname, sizeof(vname), "quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
+                    }
+                    quds_buf_append(out_c, "    ");
+                    emit_drop_call(out_c, cd->resolved_type, vname);
+                    quds_buf_append(out_c, ";\n");
+                }
+            }
             if (!opts.cycle_check_off) quds_buf_append(out_c, "    quds_orc_collect();\n");
             if (opts.profile) quds_buf_append(out_c, "    quds_prof_dump();\n");
             if (opts.leak_check) quds_buf_append(out_c, "    quds_rt_assert_no_leaks();\n");
             quds_buf_append(out_c, "    return _rc;\n");
         } else {
             quds_buf_append(out_c, "    quds_fn_main();\n");
+            for (size_t i = 0; i < prog->const_count; i++) {
+                const QudsConstDecl *cd = prog->consts[i];
+                if (cd->is_static_var && quds_type_needs_drop(cd->resolved_type)) {
+                    char vname[160];
+                    if (cd->is_export) {
+                        QudsStrView ename = cd->export_name.len ? cd->export_name : cd->name;
+                        snprintf(vname, sizeof(vname), "%.*s", (int)ename.len, ename.data);
+                    } else {
+                        snprintf(vname, sizeof(vname), "quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
+                    }
+                    quds_buf_append(out_c, "    ");
+                    emit_drop_call(out_c, cd->resolved_type, vname);
+                    quds_buf_append(out_c, ";\n");
+                }
+            }
             if (!opts.cycle_check_off) quds_buf_append(out_c, "    quds_orc_collect();\n");
             if (opts.profile) quds_buf_append(out_c, "    quds_prof_dump();\n");
             if (opts.leak_check) quds_buf_append(out_c, "    quds_rt_assert_no_leaks();\n");

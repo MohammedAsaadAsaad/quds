@@ -1,0 +1,57 @@
+# Conformance Test 36: Widget-style OOP, Optional Closures, Interface Equality, Self-Capture & Static Optional Heap Vars
+
+interface Widget:
+  kind() -> int
+  render(depth: int) -> int
+
+class StatelessBase implements Widget:
+  var tag: int = 1
+  kind() -> int = 1
+  render(depth: int) -> int = tag + depth
+
+class CounterWidget extends StatelessBase implements Widget:
+  var bonus: int = 10
+  var on_tap: (() -> void)? = missing
+
+  kind() -> int = 2
+  render(depth: int) -> int = tag + bonus + depth
+
+  fire() -> void:
+    if let cb = on_tap:
+      cb()
+
+class Store:
+  var count: int = 0
+
+  inc(delta: int) -> void:
+    count = count + delta
+
+  make_incrementer() -> () -> void:
+    return capture(self) () -> void => self.inc(5)
+
+static var g_store: Store? = missing
+static var g_root: Widget? = missing
+
+main():
+  st = Store()
+  g_store = st
+  inc_cb = st.make_incrementer()
+  inc_cb()
+  inc_cb()
+
+  w1: Widget = CounterWidget(tag: 3, bonus: 7, on_tap: inc_cb)
+  w2: Widget = w1
+  g_root = w1
+
+  same = (w1 == w2)
+  cw = CounterWidget(on_tap: capture(st) () -> void => st.inc(2))
+  cw.fire()
+
+  var s_cnt = 0
+  if let s = g_store:
+    s_cnt = s.count
+  var r_val = 0
+  if let r = g_root:
+    r_val = r.render(1)
+
+  print("widget_oop_ok:{same}:{w1.kind()}:{w1.render(4)}:{s_cnt}:{r_val}")
