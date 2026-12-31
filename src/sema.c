@@ -2368,6 +2368,34 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             e->type = quds_type_sealed(sd);
                             return e->type;
                         }
+                        QudsConstDecl *cd = find_const_in_mod(s->prog, target_mod, mname);
+                        if (cd && cd->resolved_type.kind == TY_CFN && cd->resolved_type.fn_type) {
+                            check_decl_visibility(s, cd->mod_id, cd->is_pub, cd->is_private, cd->name, e->span);
+                            if (s->unsafe_depth == 0) {
+                                quds_diag_errorf(s->diags, e->span, "E261",
+                                                 "calling raw C function pointer '%.*s' requires an 'unsafe:' block",
+                                                 (int)cd->name.len, cd->name.data);
+                            }
+                            callee->as.field.resolved_const = cd;
+                            callee->type = cd->resolved_type;
+                            QudsFuncType *ft = cd->resolved_type.fn_type;
+                            if (e->as.call.arg_count != ft->param_count) {
+                                quds_diag_errorf(s->diags, e->span, "E212",
+                                                 "CFn '%.*s' expects %zu arguments, got %zu",
+                                                 (int)cd->name.len, cd->name.data, ft->param_count, e->as.call.arg_count);
+                            } else {
+                                for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                                    check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
+                                    if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                                        quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
+                                                         "function pointer argument type mismatch");
+                                    }
+                                }
+                            }
+                            e->as.call.is_cfn_call = true;
+                            e->type = *ft->ret_type;
+                            return e->type;
+                        }
                         quds_diag_errorf(s->diags, e->span, "E209",
                                          "module '%.*s' has no function or type '%.*s'",
                                          (int)recv->as.ident.name.len, recv->as.ident.name.data,
@@ -3402,6 +3430,36 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     }
                     if (vsym->type.kind == TY_CFN) e->as.call.is_cfn_call = true;
                     else e->as.call.is_closure_call = true;
+                    e->type = *ft->ret_type;
+                    return e->type;
+                }
+                QudsConstDecl *cd_cfn = find_const_in_mod(s->prog, sema_cur_mod(s), callee->as.ident.name);
+                if (cd_cfn && cd_cfn->resolved_type.kind == TY_CFN && cd_cfn->resolved_type.fn_type) {
+                    check_decl_visibility(s, cd_cfn->mod_id, cd_cfn->is_pub, cd_cfn->is_private, cd_cfn->name, e->span);
+                    if (s->unsafe_depth == 0) {
+                        quds_diag_errorf(s->diags, e->span, "E261",
+                                         "calling raw C function pointer '%.*s' requires an 'unsafe:' block",
+                                         (int)cd_cfn->name.len, cd_cfn->name.data);
+                    }
+                    callee->as.ident.is_top_const = true;
+                    callee->as.ident.resolved_const = cd_cfn;
+                    callee->as.ident.sym_id = cd_cfn->sym_id;
+                    callee->type = cd_cfn->resolved_type;
+                    QudsFuncType *ft = cd_cfn->resolved_type.fn_type;
+                    if (e->as.call.arg_count != ft->param_count) {
+                        quds_diag_errorf(s->diags, e->span, "E212",
+                                         "CFn '%.*s' expects %zu arguments, got %zu",
+                                         (int)cd_cfn->name.len, cd_cfn->name.data, ft->param_count, e->as.call.arg_count);
+                    } else {
+                        for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                            check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
+                            if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                                quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
+                                                 "function pointer argument type mismatch");
+                            }
+                        }
+                    }
+                    e->as.call.is_cfn_call = true;
                     e->type = *ft->ret_type;
                     return e->type;
                 }

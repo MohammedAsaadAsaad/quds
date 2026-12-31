@@ -1,0 +1,36 @@
+# Quds Tier 3 Standard Library — std/dynlib
+# Cross-platform runtime dynamic library loader (.so on POSIX, .dll on Windows).
+
+extern "C" header "quds_rt.h":
+  quds_dynlib_open(path: String, err_out: Ptr<String>) -> Ptr<void>
+  quds_dynlib_sym(handle: Ptr<void>, name: String) -> Ptr<void>
+  quds_dynlib_close(handle: Ptr<void>) -> void
+
+public value class DynLib:
+  handle: Ptr<void> = null
+
+  public isOpen() -> bool = handle != null
+
+  public sym(name: String) -> Ptr<void>:
+    if handle == null:
+      return null
+    unsafe:
+      return quds_dynlib_sym(handle, name)
+
+  public hasSym(name: String) -> bool = sym(name) != null
+
+  public close() -> void:
+    if handle != null:
+      unsafe:
+        quds_dynlib_close(handle)
+
+public open(path: String) -> Result<DynLib, String>:
+  var err: String = ""
+  var h: Ptr<void> = null
+  unsafe:
+    h = quds_dynlib_open(path, addr_of(err))
+  if h == null:
+    if err.byteLength == 0:
+      return Err("failed to open dynamic library")
+    return Err(err)
+  return Ok(DynLib(handle: h))

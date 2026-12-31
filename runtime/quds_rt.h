@@ -626,6 +626,10 @@ void quds_net_close(int64_t fd);
 
 QudsString quds_proc_run(QudsString cmd, int64_t *out_exit_code);
 int64_t quds_proc_exec(QudsString cmd);
+
+void *quds_dynlib_open(QudsString path, QudsString *err_out);
+void *quds_dynlib_sym(void *handle, QudsString name);
+void  quds_dynlib_close(void *handle);
 #endif
 
 #endif /* QUDS_RT_H */

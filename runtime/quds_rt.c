@@ -2212,6 +2212,7 @@ QudsString quds_env_get(QudsString key) {
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <dlfcn.h>
 #endif
 
 /* ---- Binary & Random-Access File Handles (Cross-Platform POSIX + Win32) ---- */
@@ -2898,6 +2899,60 @@ int64_t quds_proc_exec(QudsString cmd) {
     if (st >= 0 && WIFEXITED(st)) return (int64_t)WEXITSTATUS(st);
 #endif
     return (int64_t)st;
+}
+
+/* ---- Cross-Platform Runtime Dynamic Library Loader (std/dynlib) ---- */
+void *quds_dynlib_open(QudsString path, QudsString *err_out) {
+    if (err_out) *err_out = quds_str_lit("", 0);
+    const char *c = quds_str_cstr(&path);
+    if (!c || !c[0]) {
+        if (err_out) *err_out = quds_str_lit("empty library path", 18);
+        return NULL;
+    }
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, c, -1, NULL, 0);
+    if (wlen <= 0) {
+        if (err_out) *err_out = quds_str_lit("invalid UTF-8 library path", 26);
+        return NULL;
+    }
+    wchar_t *wbuf = (wchar_t *)quds_rt_alloc((size_t)wlen * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, c, -1, wbuf, wlen);
+    HMODULE h = LoadLibraryW(wbuf);
+    quds_rt_free(wbuf, (size_t)wlen * sizeof(wchar_t));
+    if (!h && err_out) {
+        *err_out = quds_str_lit("LoadLibraryW failed", 19);
+    }
+    return (void *)h;
+#else
+    void *h = dlopen(c, RTLD_LAZY | RTLD_LOCAL);
+    if (!h && err_out) {
+        const char *e = dlerror();
+        if (e) *err_out = quds_str_from_utf8(e, (int64_t)strlen(e));
+        else *err_out = quds_str_lit("dlopen failed", 13);
+    }
+    return h;
+#endif
+}
+
+void *quds_dynlib_sym(void *handle, QudsString name) {
+    if (!handle) return NULL;
+    const char *c = quds_str_cstr(&name);
+    if (!c || !c[0]) return NULL;
+#ifdef _WIN32
+    FARPROC fp = GetProcAddress((HMODULE)handle, c);
+    return (void *)(uintptr_t)fp;
+#else
+    return dlsym(handle, c);
+#endif
+}
+
+void quds_dynlib_close(void *handle) {
+    if (!handle) return;
+#ifdef _WIN32
+    FreeLibrary((HMODULE)handle);
+#else
+    dlclose(handle);
+#endif
 }
 
 #endif /* !QUDS_FREESTANDING */

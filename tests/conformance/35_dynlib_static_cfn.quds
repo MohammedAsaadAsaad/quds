@@ -1,0 +1,29 @@
+# Conformance Test 35: std/dynlib runtime library loading + static var CFn dispatch
+
+use std/dynlib as dynlib
+
+static var g_dyn_cos: CFn<(double) -> double> = null
+static var g_dyn_sqrt: CFn<(double) -> double> = null
+
+main():
+  # 1. Missing library returns Err cleanly without crashing
+  bad = dynlib.open("lib_definitely_missing_quds_999.so")
+  print "missing_is_err={bad.isError}"
+
+  # 2. Load libm.so.6 dynamically at runtime & resolve symbols into static var CFn pointers
+  res = dynlib.open("libm.so.6")
+  print "opened={res.isOk}"
+  lib = res.unwrap()
+  has_cos = lib.hasSym("cos")
+  has_nope = lib.hasSym("quds_nonexistent_sym_xyz")
+  print "syms={has_cos},{has_nope}"
+
+  unsafe:
+    g_dyn_cos = lib.sym("cos") to CFn<(double) -> double>
+    g_dyn_sqrt = lib.sym("sqrt") to CFn<(double) -> double>
+    c0 = g_dyn_cos(0.0)
+    s81 = g_dyn_sqrt(81.0)
+    print "results={c0 to int},{s81 to int}"
+
+  lib.close()
+  print "done=ok"
