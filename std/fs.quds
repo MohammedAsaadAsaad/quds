@@ -1,13 +1,41 @@
 # Native Quds Standard Library — std/fs
 
-read_text(path: String) -> Result<String, String>:
+extern "C" header "quds_rt.h":
+  quds_fs_is_dir(path: String) -> bool
+  quds_fs_list_dir(path: String) -> String
+
+pub read_text(path: String) -> Result<String, String>:
   return fs_read(path)
 
-write_text(path: String, content: String) -> Result<bool, String>:
+pub write_text(path: String, content: String) -> Result<bool, String>:
   return fs_write(path, content)
 
-file_exists(path: String) -> bool:
+pub file_exists(path: String) -> bool:
   return fs_exists(path)
 
-delete_file(path: String) -> bool:
+pub delete_file(path: String) -> bool:
   return fs_remove(path)
+
+pub is_dir(path: String) -> bool:
+  var ok = false
+  unsafe:
+    ok = quds_fs_is_dir(path)
+  return ok
+
+pub list_dir(path: String) -> List<String>:
+  var raw = ""
+  unsafe:
+    raw = quds_fs_list_dir(path)
+  var out: List<String> = []
+  n = raw.byteLength
+  if n == 0:
+    return out
+  var start = 0
+  while start < n:
+    nl = raw.indexOf("\n", start)
+    if nl < 0:
+      out.add(raw.slice(start, n))
+      break
+    out.add(raw.slice(start, nl))
+    start = nl + 1
+  return out

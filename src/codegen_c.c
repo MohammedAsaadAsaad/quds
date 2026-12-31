@@ -428,7 +428,71 @@ static bool is_owned_temp_expr(const QudsExpr *e) {
         case EXPR_LAMBDA:
         case EXPR_SPAWN:
         case EXPR_IF:
+        case EXPR_COALESCE:
+        case EXPR_TRY_ELSE:
             return true;
+        default:
+            return false;
+    }
+}
+
+static bool expr_needs_hoist(const QudsExpr *e) {
+    if (!e) return false;
+    if (is_owned_temp_expr(e)) return true;
+    switch (e->kind) {
+        case EXPR_TRY_PROP:
+        case EXPR_MATCH:
+        case EXPR_AWAIT:
+        case EXPR_SPAWN:
+            return true;
+        case EXPR_UNARY:
+            return expr_needs_hoist(e->as.unary.operand);
+        case EXPR_BINARY:
+            return expr_needs_hoist(e->as.binary.left) || expr_needs_hoist(e->as.binary.right);
+        case EXPR_CAST:
+            return expr_needs_hoist(e->as.cast.expr);
+        case EXPR_FIELD:
+            return !e->as.field.resolved_const && expr_needs_hoist(e->as.field.object);
+        case EXPR_INDEX:
+            return expr_needs_hoist(e->as.index_expr.object) || expr_needs_hoist(e->as.index_expr.index);
+        case EXPR_CALL:
+            if (e->as.call.is_method_call && expr_needs_hoist(e->as.call.method_receiver)) return true;
+            if (e->as.call.builtin_method == BM_TG_SPAWN) return true;
+            for (size_t i = 0; i < e->as.call.arg_count; i++) {
+                if (expr_needs_hoist(e->as.call.args[i].value)) return true;
+            }
+            return false;
+        case EXPR_INTERP:
+            for (size_t i = 0; i < e->as.interp.count; i++) {
+                if (expr_needs_hoist(e->as.interp.parts[i])) return true;
+            }
+            return false;
+        case EXPR_LIST_LIT:
+            for (size_t i = 0; i < e->as.list_lit.count; i++) {
+                if (expr_needs_hoist(e->as.list_lit.items[i])) return true;
+            }
+            return false;
+        case EXPR_ARRAY_REPEAT:
+            return expr_needs_hoist(e->as.array_repeat.value);
+        case EXPR_MAP_LIT:
+            for (size_t i = 0; i < e->as.map_lit.count; i++) {
+                if (expr_needs_hoist(e->as.map_lit.entries[i].key) ||
+                    expr_needs_hoist(e->as.map_lit.entries[i].value)) return true;
+            }
+            return false;
+        case EXPR_OK:
+        case EXPR_ERR:
+            return expr_needs_hoist(e->as.wrap.value);
+        case EXPR_MOVE:
+            return expr_needs_hoist(e->as.move_expr.inner);
+        case EXPR_COALESCE:
+            return expr_needs_hoist(e->as.coalesce.left) || expr_needs_hoist(e->as.coalesce.right);
+        case EXPR_TRY_ELSE:
+            return expr_needs_hoist(e->as.try_else.inner) || expr_needs_hoist(e->as.try_else.fallback);
+        case EXPR_IF:
+            return expr_needs_hoist(e->as.if_expr.cond) ||
+                   expr_needs_hoist(e->as.if_expr.then_expr) ||
+                   expr_needs_hoist(e->as.if_expr.else_expr);
         default:
             return false;
     }
@@ -660,6 +724,26 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
                     hoist_temp_owned(em, e->as.binary.left);
                     hoist_temp_owned(em, e->as.binary.right);
                 }
+            } else if (!em->in_async_sm && expr_needs_hoist(e->as.binary.right)) {
+                uint32_t tid = ++em->tmp_counter;
+                emit_indent(em);
+                quds_buf_appendf(em->out, "bool __q_sc_%u = (", tid);
+                emit_expr(em, e->as.binary.left);
+                quds_buf_append(em->out, ");\n");
+                emit_indent(em);
+                quds_buf_appendf(em->out, e->as.binary.op == BINOP_AND ? "if (__q_sc_%u) {\n" : "if (!__q_sc_%u) {\n", tid);
+                em->indent++;
+                push_emit_scope(em, false);
+                hoist_exprs(em, e->as.binary.right);
+                emit_indent(em);
+                quds_buf_appendf(em->out, "__q_sc_%u = (", tid);
+                emit_expr(em, e->as.binary.right);
+                quds_buf_append(em->out, ");\n");
+                pop_emit_scope(em, true);
+                em->indent--;
+                emit_indent(em);
+                quds_buf_append(em->out, "}\n");
+                record_hoisted(em, e, tid, false);
             }
             break;
         case EXPR_CAST: hoist_exprs(em, e->as.cast.expr); break;
@@ -684,6 +768,7 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
                 const QudsExpr *arg = e->as.call.args[i].value;
                 hoist_exprs(em, arg);
                 bool consumes = (e->as.call.builtin_method == BM_LIST_ADD ||
+                                 (e->as.call.builtin_method == BM_LIST_INSERT && i == 1) ||
                                  e->as.call.builtin_method == BM_MAP_SET ||
                                  e->as.call.builtin_method == BM_TG_SPAWN ||
                                  e->as.call.resolved_ctor != NULL ||
@@ -734,12 +819,24 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
         case EXPR_OK:
         case EXPR_ERR: hoist_exprs(em, e->as.wrap.value); break;
         case EXPR_MOVE: hoist_exprs(em, e->as.move_expr.inner); break;
-        case EXPR_COALESCE: hoist_exprs(em, e->as.coalesce.left); hoist_exprs(em, e->as.coalesce.right); break;
-        case EXPR_TRY_ELSE: hoist_exprs(em, e->as.try_else.inner); hoist_exprs(em, e->as.try_else.fallback); break;
+        case EXPR_COALESCE:
+            hoist_exprs(em, e->as.coalesce.left);
+            hoist_temp_owned(em, e->as.coalesce.left);
+            hoist_exprs(em, e->as.coalesce.right);
+            hoist_temp_owned(em, e->as.coalesce.right);
+            break;
+        case EXPR_TRY_ELSE:
+            hoist_exprs(em, e->as.try_else.inner);
+            hoist_temp_owned(em, e->as.try_else.inner);
+            hoist_exprs(em, e->as.try_else.fallback);
+            hoist_temp_owned(em, e->as.try_else.fallback);
+            break;
         case EXPR_IF: {
             hoist_exprs(em, e->as.if_expr.cond);
             hoist_temp_owned(em, e->as.if_expr.cond);
-            if (!em->in_async_sm && quds_type_needs_drop(e->type)) {
+            if (!em->in_async_sm && (quds_type_needs_drop(e->type) ||
+                                     expr_needs_hoist(e->as.if_expr.then_expr) ||
+                                     expr_needs_hoist(e->as.if_expr.else_expr))) {
                 uint32_t tid = ++em->tmp_counter;
                 emit_indent(em);
                 emit_c_type(em, e->type);
@@ -1212,6 +1309,11 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             quds_buf_push_char(em->out, ')');
             break;
         case EXPR_BINARY: {
+            uint32_t sc_tid = find_hoisted(em, e);
+            if (sc_tid != 0) {
+                quds_buf_appendf(em->out, "__q_sc_%u", sc_tid);
+                break;
+            }
             QudsBinOp op = e->as.binary.op;
             QudsType lt = e->as.binary.left->type;
             if (op == BINOP_ADD && lt.kind == TY_STRING) {
@@ -1524,6 +1626,7 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                     case BM_STR_BYTE_AT: quds_buf_appendf(em->out, "quds_str_byte_at(__FILE__, %u, ", e->span.line); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_CODEPOINT_AT: quds_buf_append(em->out, "quds_str_codepoint_at("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_INDEX_OF: quds_buf_append(em->out, "quds_str_index_of("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[1].value); quds_buf_push_char(em->out, ')'); break;
+                    case BM_STR_LAST_INDEX_OF: quds_buf_append(em->out, "quds_str_last_index_of("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_REPLACE: quds_buf_append(em->out, "quds_str_replace("); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, ", "); emit_expr(em, e->as.call.args[1].value); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_TRIM: quds_buf_append(em->out, "quds_str_trim("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
                     case BM_STR_TO_LOWER: quds_buf_append(em->out, "quds_str_to_lower("); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
@@ -1544,6 +1647,8 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                         break;
                     }
                     case BM_LIST_ADD: quds_buf_appendf(em->out, "quds_add_%s(", m.data); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr_owned(em, e->as.call.args[0].value, *recv->type.elem); quds_buf_push_char(em->out, ')'); break;
+                    case BM_LIST_INSERT: quds_buf_appendf(em->out, "quds_insert_%s(__FILE__, %u, ", m.data, e->span.line); emit_expr(em, recv); quds_buf_append(em->out, ", (int64_t)("); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, "), "); emit_expr_owned(em, e->as.call.args[1].value, *recv->type.elem); quds_buf_push_char(em->out, ')'); break;
+                    case BM_LIST_REMOVE_AT: quds_buf_appendf(em->out, "quds_remove_at_%s(__FILE__, %u, ", m.data, e->span.line); emit_expr(em, recv); quds_buf_append(em->out, ", (int64_t)("); emit_expr(em, e->as.call.args[0].value); quds_buf_append(em->out, "))"); break;
                     case BM_LIST_POP: quds_buf_appendf(em->out, "quds_pop_%s(__FILE__, %u, ", m.data, e->span.line); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
                     case BM_LIST_CLEAR: quds_buf_appendf(em->out, "quds_clear_%s(", m.data); emit_expr(em, recv); quds_buf_push_char(em->out, ')'); break;
                     case BM_MAP_SET: quds_buf_appendf(em->out, "quds_set_%s(", m.data); emit_expr(em, recv); quds_buf_append(em->out, ", "); emit_expr_owned(em, e->as.call.args[0].value, *recv->type.key); quds_buf_append(em->out, ", "); emit_expr_owned(em, e->as.call.args[1].value, *recv->type.val); quds_buf_push_char(em->out, ')'); break;
@@ -2325,7 +2430,11 @@ static void emit_mono_optional_def(QudsBuf *out, QudsType opt_t) {
         quds_buf_append(out, "    if (v.has_value) "); emit_drop_call(out, *opt_t.elem, "v.value"); quds_buf_append(out, ";\n");
     } else quds_buf_append(out, "    (void)v;\n");
     quds_buf_append(out, "}\n");
-    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_unwrap_or_%s(quds_%s v, %s fb) { return v.has_value ? v.value : fb; }\n", et.data, m.data, m.data, et.data);
+    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_unwrap_or_%s(quds_%s v, %s fb) { if (v.has_value) return ", et.data, m.data, m.data, et.data);
+    emit_retain_expr(out, *opt_t.elem, "v.value");
+    quds_buf_append(out, "; return ");
+    emit_retain_expr(out, *opt_t.elem, "fb");
+    quds_buf_append(out, "; }\n");
     quds_buf_appendf(out, "static inline QUDS_UNUSED bool quds_eq_%s(quds_%s a, quds_%s b) {\n    if (a.has_value != b.has_value) return false;\n    if (!a.has_value) return true;\n    return ", m.data, m.data, m.data);
     emit_eq_expr(out, *opt_t.elem, "a.value", "b.value"); quds_buf_append(out, ";\n}\n");
     quds_buf_appendf(out, "static inline QUDS_UNUSED void quds_write_%s(quds_%s v) {\n    if (!v.has_value) { quds_write_cstr(\"missing\"); return; }\n    ", m.data, m.data);
@@ -2363,10 +2472,11 @@ static void emit_mono_result_def(QudsBuf *out, QudsType res_t) {
     if (quds_type_needs_drop(*res_t.err)) { quds_buf_append(out, "    if (!v.is_ok) "); emit_drop_call(out, *res_t.err, "v.u.err"); quds_buf_append(out, ";\n"); }
     if (!quds_type_needs_drop(*res_t.ok) && !quds_type_needs_drop(*res_t.err)) quds_buf_append(out, "    (void)v;\n");
     quds_buf_append(out, "}\n");
-    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_unwrap_or_%s(quds_%s v, %s fb) {\n", ok_t.data, m.data, m.data, ok_t.data);
-    if (quds_type_needs_drop(*res_t.err)) { quds_buf_append(out, "    if (!v.is_ok) { "); emit_drop_call(out, *res_t.err, "v.u.err"); quds_buf_append(out, "; return fb; }\n"); }
-    else quds_buf_append(out, "    if (!v.is_ok) return fb;\n");
-    quds_buf_append(out, "    return v.u.ok;\n}\n");
+    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_unwrap_or_%s(quds_%s v, %s fb) {\n    if (!v.is_ok) return ", ok_t.data, m.data, m.data, ok_t.data);
+    emit_retain_expr(out, *res_t.ok, "fb");
+    quds_buf_append(out, ";\n    return ");
+    emit_retain_expr(out, *res_t.ok, "v.u.ok");
+    quds_buf_append(out, ";\n}\n");
     quds_buf_appendf(out, "static inline QUDS_UNUSED bool quds_eq_%s(quds_%s a, quds_%s b) {\n    if (a.is_ok != b.is_ok) return false;\n    if (a.is_ok) return ", m.data, m.data, m.data);
     emit_eq_expr(out, *res_t.ok, "a.u.ok", "b.u.ok"); quds_buf_append(out, ";\n    return ");
     emit_eq_expr(out, *res_t.err, "a.u.err", "b.u.err"); quds_buf_append(out, ";\n}\n");
@@ -2416,6 +2526,17 @@ static void emit_mono_list_def(QudsBuf *out, QudsType list_t) {
                           "    if (v.ptr->len >= v.ptr->cap) { int64_t oc = v.ptr->cap; int64_t nc = oc ? oc * 2 : 4;\n"
                           "        v.ptr->data = (%s *)quds_rt_realloc(v.ptr->data, sizeof(%s) * (size_t)oc, sizeof(%s) * (size_t)nc); v.ptr->cap = nc; }\n"
                           "    v.ptr->data[v.ptr->len++] = item;\n}\n", m.data, m.data, et.data, et.data, et.data, et.data);
+    quds_buf_appendf(out, "static inline QUDS_UNUSED void quds_insert_%s(const char *file, uint32_t line, quds_%s v, int64_t idx, %s item) {\n"
+                          "    if (idx < 0 || idx > v.ptr->len) quds_panic(file, line, quds_str_lit(\"List.insert index out of bounds\", 31));\n"
+                          "    if (v.ptr->len >= v.ptr->cap) { int64_t oc = v.ptr->cap; int64_t nc = oc ? oc * 2 : 4;\n"
+                          "        v.ptr->data = (%s *)quds_rt_realloc(v.ptr->data, sizeof(%s) * (size_t)oc, sizeof(%s) * (size_t)nc); v.ptr->cap = nc; }\n"
+                          "    if (idx < v.ptr->len) memmove(&v.ptr->data[idx + 1], &v.ptr->data[idx], sizeof(%s) * (size_t)(v.ptr->len - idx));\n"
+                          "    v.ptr->data[idx] = item; v.ptr->len++;\n}\n", m.data, m.data, et.data, et.data, et.data, et.data, et.data);
+    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_remove_at_%s(const char *file, uint32_t line, quds_%s v, int64_t idx) {\n"
+                          "    quds_check_bounds(file, line, idx, v.ptr->len);\n"
+                          "    %s out = v.ptr->data[idx];\n"
+                          "    if (idx + 1 < v.ptr->len) memmove(&v.ptr->data[idx], &v.ptr->data[idx + 1], sizeof(%s) * (size_t)(v.ptr->len - idx - 1));\n"
+                          "    v.ptr->len--; return out;\n}\n", et.data, m.data, m.data, et.data, et.data);
     quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_pop_%s(const char *file, uint32_t line, quds_%s v) {\n"
                           "    if (v.ptr->len <= 0) quds_panic(file, line, quds_str_lit(\"pop from empty List\", 19));\n"
                           "    return v.ptr->data[--v.ptr->len];\n}\n", et.data, m.data, m.data);
@@ -2496,7 +2617,11 @@ static void emit_mono_map_def(QudsBuf *out, QudsType map_t) {
                           "    }\n"
                           "    return (quds_%s){ .has_value = false };\n}\n", om.data, om.data);
     quds_buf_appendf(out, "static inline QUDS_UNUSED bool quds_contains_%s(quds_%s v, %s key) { return quds_get_%s(v, key).has_value; }\n", m.data, m.data, kt.data, m.data);
-    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_get_or_%s(quds_%s v, %s key, %s fb) { quds_%s r = quds_get_%s(v, key); return r.has_value ? r.value : fb; }\n", vt.data, m.data, m.data, kt.data, vt.data, om.data, m.data);
+    quds_buf_appendf(out, "static inline QUDS_UNUSED %s quds_get_or_%s(quds_%s v, %s key, %s fb) { quds_%s r = quds_get_%s(v, key); if (r.has_value) return ", vt.data, m.data, m.data, kt.data, vt.data, om.data, m.data);
+    emit_retain_expr(out, *map_t.val, "r.value");
+    quds_buf_append(out, "; return ");
+    emit_retain_expr(out, *map_t.val, "fb");
+    quds_buf_append(out, "; }\n");
     quds_buf_appendf(out, "static inline QUDS_UNUSED bool quds_remove_%s(quds_%s v, %s key) {\n"
                           "    struct quds_data_%s *d = v.ptr; uint64_t h = ", m.data, m.data, kt.data, m.data);
     emit_hash_expr(out, *map_t.key, "key");

@@ -145,6 +145,7 @@ static inline void quds_os_cond_wait(QudsOsCond *c, QudsOsMutex *m) { SleepCondi
 static inline void quds_os_cond_signal(QudsOsCond *c) { WakeConditionVariable(c); }
 static inline void quds_os_cond_broadcast(QudsOsCond *c) { WakeAllConditionVariable(c); }
 #else
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
 
@@ -1557,6 +1558,19 @@ int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from) {
     return -1;
 }
 
+int64_t quds_str_last_index_of(QudsString s, QudsString sub) {
+    int64_t slen = quds_str_len(s);
+    int64_t nlen = quds_str_len(sub);
+    if (nlen == 0) return slen;
+    if (nlen > slen) return -1;
+    const char *sd = quds_str_data(&s);
+    const char *nd = quds_str_data(&sub);
+    for (int64_t i = slen - nlen; i >= 0; i--) {
+        if (memcmp(sd + i, nd, (size_t)nlen) == 0) return i;
+    }
+    return -1;
+}
+
 QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s) {
     int64_t slen = quds_str_len(s);
     int64_t olen = quds_str_len(old_s);
@@ -1706,6 +1720,125 @@ bool quds_fs_exists(QudsString path) {
 
 bool quds_fs_remove(QudsString path) {
     return remove(quds_str_cstr(&path)) == 0;
+}
+
+bool quds_fs_is_dir(QudsString path) {
+    const char *p = quds_str_cstr(&path);
+    if (!p || !p[0]) return false;
+#ifdef _WIN32
+    wchar_t wp[1024];
+    int n = MultiByteToWideChar(CP_UTF8, 0, p, -1, wp, 1024);
+    if (n <= 0) return false;
+    DWORD attr = GetFileAttributesW(wp);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+#else
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static int quds_cstr_ptr_cmp(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    size_t la = strlen(sa);
+    size_t lb = strlen(sb);
+    bool da = (la > 0 && sa[la - 1] == '/');
+    bool db = (lb > 0 && sb[lb - 1] == '/');
+    if (da != db) return da ? -1 : 1;
+    return strcmp(sa, sb);
+}
+
+QudsString quds_fs_list_dir(QudsString path) {
+    const char *p = quds_str_cstr(&path);
+    if (!p || !p[0]) return quds_str_lit("", 0);
+    size_t count = 0;
+    size_t cap = 32;
+    char **items = (char **)malloc(sizeof(char *) * cap);
+    if (!items) return quds_str_lit("", 0);
+
+#ifdef _WIN32
+    char pattern[1024];
+    snprintf(pattern, sizeof(pattern), "%s\\*", p);
+    wchar_t wpat[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, pattern, -1, wpat, 1024) > 0) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(wpat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                char name[512];
+                if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, (int)sizeof(name), NULL, NULL) <= 0) continue;
+                bool is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                size_t nl = strlen(name);
+                char *entry = (char *)malloc(nl + (is_d ? 2 : 1));
+                if (!entry) continue;
+                memcpy(entry, name, nl);
+                if (is_d) { entry[nl] = '/'; entry[nl + 1] = '\0'; }
+                else { entry[nl] = '\0'; }
+                if (count >= cap) {
+                    cap *= 2;
+                    char **ni = (char **)realloc(items, sizeof(char *) * cap);
+                    if (!ni) { free(entry); break; }
+                    items = ni;
+                }
+                items[count++] = entry;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+#else
+    DIR *d = opendir(p);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char full[1024];
+            snprintf(full, sizeof(full), "%s/%s", p, de->d_name);
+            struct stat st;
+            bool is_d = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+            size_t nl = strlen(de->d_name);
+            char *entry = (char *)malloc(nl + (is_d ? 2 : 1));
+            if (!entry) continue;
+            memcpy(entry, de->d_name, nl);
+            if (is_d) { entry[nl] = '/'; entry[nl + 1] = '\0'; }
+            else { entry[nl] = '\0'; }
+            if (count >= cap) {
+                cap *= 2;
+                char **ni = (char **)realloc(items, sizeof(char *) * cap);
+                if (!ni) { free(entry); break; }
+                items = ni;
+            }
+            items[count++] = entry;
+        }
+        closedir(d);
+    }
+#endif
+
+    if (count == 0) {
+        free(items);
+        return quds_str_lit("", 0);
+    }
+    qsort(items, count, sizeof(char *), quds_cstr_ptr_cmp);
+
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) total += strlen(items[i]) + 1;
+    char *buf = (char *)malloc(total + 1);
+    QudsString out = quds_str_lit("", 0);
+    if (buf) {
+        size_t pos = 0;
+        for (size_t i = 0; i < count; i++) {
+            size_t nl = strlen(items[i]);
+            memcpy(buf + pos, items[i], nl);
+            pos += nl;
+            if (i + 1 < count) buf[pos++] = '\n';
+        }
+        buf[pos] = '\0';
+        out = quds_str_from_utf8(buf, (int64_t)pos);
+        free(buf);
+    }
+    for (size_t i = 0; i < count; i++) free(items[i]);
+    free(items);
+    return out;
 }
 
 /* =========================================================================

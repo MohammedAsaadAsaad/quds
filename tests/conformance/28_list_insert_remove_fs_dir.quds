@@ -1,0 +1,48 @@
+use std/fs as fs
+
+main():
+  var lines: List<String> = ["first_heap_allocated_line_alpha", "third_heap_allocated_line_gamma"]
+  lines.insert(1, "second_heap_allocated_" + "line_beta")
+  lines.insert(0, "zero_heap_allocated_header_line")
+  print lines.length
+  print lines[1]
+
+  removed = lines.removeAt(2)
+  print removed
+  # Discard returned owned String to verify zero leak on statement drop
+  lines.removeAt(0)
+  print lines.length
+  print lines[0]
+
+  path = "/home/user/projects/quds/main.quds"
+  print path.lastIndexOf("/")
+  print path.lastIndexOf(".quds")
+  print path.lastIndexOf("missing")
+
+  print fs.is_dir("tests/conformance")
+  entries = fs.list_dir("tests/conformance/assets")
+  print entries.length >= 2
+
+  # Verify owned-String unwrapOr / getOr have 0 double-frees and 0 leaks
+  r_ok = fs.read_text("tests/conformance/assets/greeting.txt")
+  t_ok = r_ok.unwrapOr("fallback_heap_string_never_used_0123456789")
+  print t_ok.byteLength > 0
+
+  r_err = fs.read_text("tests/conformance/assets/does_not_exist.txt")
+  t_err = r_err.unwrapOr("fallback_heap_string_used_" + "0123456789")
+  print t_err.startsWith("fallback_")
+
+  var m = map:
+    "k": "heap_value_stored_in_map_0123456789"
+  v1 = m.getOr("k", "fallback_map_string_0123456789")
+  v2 = m.getOr("missing_key", "fallback_map_string_" + "0123456789")
+  print v1.startsWith("heap_value")
+  print v2.startsWith("fallback_map")
+
+  # Verify short-circuit and/or and non-drop if-expr branches drop owned temps
+  raw_line = "   // comment_heap_string_for_short_circuit_test_0123456789"
+  is_cmt = raw_line.trim().startsWith("#") or raw_line.trim().startsWith("//")
+  print is_cmt
+  tag_id = if raw_line.trim().startsWith("#"): 1 else: if raw_line.trim().startsWith("//"): 2 else: 3
+  print tag_id
+

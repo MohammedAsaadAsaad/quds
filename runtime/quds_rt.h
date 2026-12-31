@@ -459,6 +459,7 @@ int64_t quds_str_byte_at(const char *file, uint32_t line, QudsString s, int64_t 
 QudsString quds_str_slice(QudsString s, int64_t start, int64_t end);
 QudsString quds_str_from_byte(int64_t b);
 int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from);
+int64_t quds_str_last_index_of(QudsString s, QudsString sub);
 QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s);
 QudsString quds_str_trim(QudsString s);
 QudsString quds_str_to_lower(QudsString s);
@@ -470,6 +471,8 @@ QudsString quds_fs_read_file(QudsString path, bool *out_ok);
 bool quds_fs_write_file(QudsString path, QudsString content);
 bool quds_fs_exists(QudsString path);
 bool quds_fs_remove(QudsString path);
+bool quds_fs_is_dir(QudsString path);
+QudsString quds_fs_list_dir(QudsString path);
 
 /* Hosted OS Essentials: Time, Environment, Console I/O, TCP/UDP Networking */
 int64_t quds_time_monotonic_ms(void);

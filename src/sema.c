@@ -2308,6 +2308,10 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_I64));
                         e->as.call.builtin_method = BM_STR_INDEX_OF; e->type = quds_type_primitive(TY_I64); return e->type;
                     }
+                    if (quds_sv_eq_cstr(mname, "lastIndexOf") && e->as.call.arg_count == 1) {
+                        check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
+                        e->as.call.builtin_method = BM_STR_LAST_INDEX_OF; e->type = quds_type_primitive(TY_I64); return e->type;
+                    }
                     if (quds_sv_eq_cstr(mname, "replace") && e->as.call.arg_count == 2) {
                         check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_STRING));
                         check_expr(s, e->as.call.args[1].value, quds_type_primitive(TY_STRING));
@@ -2423,6 +2427,28 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                              "List.add expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(at));
                         }
                         e->as.call.builtin_method = BM_LIST_ADD; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "insert") && e->as.call.arg_count == 2) {
+                        check_noalloc_violation(s, e->span, "List.insert allocation");
+                        require_mutable_receiver(s, recv, e->span, "insert");
+                        QudsType it = check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        if (it.kind != TY_ERROR && !quds_type_is_int(it)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].span, "E230", "List.insert index must be integer");
+                        }
+                        QudsType at = check_expr(s, e->as.call.args[1].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[1].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[1].span, "E214",
+                                             "List.insert expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(at));
+                        }
+                        e->as.call.builtin_method = BM_LIST_INSERT; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "removeAt") && e->as.call.arg_count == 1) {
+                        require_mutable_receiver(s, recv, e->span, "removeAt");
+                        QudsType it = check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        if (it.kind != TY_ERROR && !quds_type_is_int(it)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].span, "E230", "List.removeAt index must be integer");
+                        }
+                        e->as.call.builtin_method = BM_LIST_REMOVE_AT; e->type = *recv_t.elem; return e->type;
                     }
                     if (quds_sv_eq_cstr(mname, "pop") && e->as.call.arg_count == 0) {
                         require_mutable_receiver(s, recv, e->span, "pop");
