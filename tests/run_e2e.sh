@@ -94,6 +94,7 @@ run_conformance "tests/conformance/30_named_and_default_params.quds" "$(printf '
 run_conformance "tests/conformance/31_complete_builtin_types.quds" "$(printf 'true\nfalse\n6\n12\n-1\ntrue\ntrue\nabababab\nقدس!قدس!\ntrue\ntrue\ntrue\n4\nalpha\ntrue\ngamma\n3\nقدس\nأصيل\n3\nد\ntrue\n2\nk1_long_heap_key_0123456789\nv2_long_heap_val_0123456789\ntrue\n1\ntrue\n1\n-1\n42\n-3\ntrue\n-3\n100\n42\n100\n-3\nalpha_heap_string_0123456789\nzeta_heap_string_0123456789\n4\n2\ntrue\ntop_heap_item_0123456789\n10\npresent_heap_string_0123456789\npresent_heap_string_0123456789\nok_heap_payload_0123456789\nok_heap_payload_0123456789\nerr_heap_payload_0123456789\nmsg_one_heap_channel_0123456789\nmsg_two_heap_channel_0123456789\nرسالة_ثالثة_عبر_القناة_قدس\ntrue\n3\nitem_payload_heap_0123456789\n77\n1\ntrue')"
 run_conformance "tests/conformance/32_engine_fixes_regression.quds" "$(printf 'true\ntrue\n21\n42\n11\ntrue\ntrue\ntrue')"
 run_conformance "tests/conformance/33_hardware_atomics_asm_sections_bits.quds" "$(printf 'true\ntrue\n142\n1364542547\n100\n42\n1234\n1000\n1000')"
+run_conformance "tests/conformance/34_pure_ffi_union_cfn_cstr.quds" "$(cat tests/conformance/34_pure_ffi_union_cfn_cstr.expected)"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -150,6 +151,10 @@ run_negative "tests/negative/23_list_sort_non_comparable.quds" "E214"
 run_negative "tests/negative/24_asm_outside_unsafe.quds" "E261"
 run_negative "tests/negative/25_atomic_outside_unsafe.quds" "E261"
 run_negative "tests/negative/26_asm_immutable_output.quds" "E223"
+run_negative "tests/negative/27_union_outside_unsafe.quds" "E261"
+run_negative "tests/negative/28_cfn_call_outside_unsafe.quds" "E261"
+run_negative "tests/negative/29_union_managed_field.quds" "E222"
+run_negative "tests/negative/30_as_cstr_outside_unsafe.quds" "E261"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'

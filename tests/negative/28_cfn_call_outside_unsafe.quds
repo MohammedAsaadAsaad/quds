@@ -1,0 +1,9 @@
+add1(x: c_int) -> c_int = x + 1
+
+get_fp() -> CFn<(c_int) -> c_int>:
+  unsafe:
+    return fn_ptr(add1)
+
+main():
+  fp = get_fp()
+  print fp(5)

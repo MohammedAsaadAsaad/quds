@@ -73,6 +73,13 @@ QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, 
     return t;
 }
 
+QudsType quds_type_cfn(QudsArena *arena, const QudsType *params, size_t count, QudsType ret, QudsCallConv cc) {
+    QudsType t = quds_type_func(arena, params, count, ret);
+    t.kind = TY_CFN;
+    t.fn_type->callconv = cc;
+    return t;
+}
+
 QudsType quds_type_array(QudsArena *arena, QudsType elem, int64_t len) {
     QudsType t;
     memset(&t, 0, sizeof(t));
@@ -160,12 +167,14 @@ QudsType quds_type_generic_param(QudsStrView name) {
 
 bool quds_type_is_signed_int(QudsType t) {
     return t.kind == TY_I8 || t.kind == TY_I16 || t.kind == TY_I32 ||
-           t.kind == TY_I64 || t.kind == TY_ISIZE;
+           t.kind == TY_I64 || t.kind == TY_ISIZE ||
+           t.kind == TY_C_INT || t.kind == TY_C_LONG;
 }
 
 bool quds_type_is_unsigned_int(QudsType t) {
     return t.kind == TY_U8 || t.kind == TY_U16 || t.kind == TY_U32 ||
-           t.kind == TY_U64 || t.kind == TY_USIZE;
+           t.kind == TY_U64 || t.kind == TY_USIZE ||
+           t.kind == TY_C_UINT || t.kind == TY_C_ULONG;
 }
 
 bool quds_type_is_int(QudsType t) {
@@ -253,7 +262,9 @@ bool quds_type_eq(QudsType a, QudsType b) {
             return a.ok && b.ok && a.err && b.err &&
                    quds_type_eq(*a.ok, *b.ok) && quds_type_eq(*a.err, *b.err);
         case TY_FUNC:
+        case TY_CFN:
             if (!a.fn_type || !b.fn_type || a.fn_type->param_count != b.fn_type->param_count) return false;
+            if (a.kind == TY_CFN && a.fn_type->callconv != b.fn_type->callconv) return false;
             if (!quds_type_eq(*a.fn_type->ret_type, *b.fn_type->ret_type)) return false;
             for (size_t i = 0; i < a.fn_type->param_count; i++) {
                 if (!quds_type_eq(a.fn_type->param_types[i], b.fn_type->param_types[i])) return false;
@@ -282,6 +293,10 @@ const char *quds_type_name(QudsType t) {
         case TY_U64: return "u64";
         case TY_ISIZE: return "isize";
         case TY_USIZE: return "usize";
+        case TY_C_INT: return "c_int";
+        case TY_C_UINT: return "c_uint";
+        case TY_C_LONG: return "c_long";
+        case TY_C_ULONG: return "c_ulong";
         case TY_F32: return "f32";
         case TY_F64: return "double";
         case TY_STRING: return "String";
@@ -299,6 +314,7 @@ const char *quds_type_name(QudsType t) {
         case TY_RESULT: return "Result<..., ...>";
         case TY_PTR: return "Ptr<...>";
         case TY_FUNC: return "Fn(...)";
+        case TY_CFN: return "CFn<...>";
         case TY_GENERIC_PARAM: return t.generic_name.data ? t.generic_name.data : "T";
         case TY_VALUE_CLASS: return (t.vclass && t.vclass->name.data) ? t.vclass->name.data : "<value class>";
         case TY_CLASS: return (t.cls && t.cls->name.data) ? t.cls->name.data : "<class>";
@@ -377,6 +393,20 @@ void quds_type_format(QudsType t, QudsBuf *out) {
             quds_buf_append(out, ") -> ");
             quds_type_format(*t.fn_type->ret_type, out);
             break;
+        case TY_CFN:
+            quds_buf_append(out, "CFn<");
+            if (t.fn_type->callconv == CC_STDCALL) quds_buf_append(out, "stdcall ");
+            else if (t.fn_type->callconv == CC_WIN64) quds_buf_append(out, "win64 ");
+            else if (t.fn_type->callconv == CC_SYSV64) quds_buf_append(out, "sysv64 ");
+            quds_buf_push_char(out, '(');
+            for (size_t i = 0; i < t.fn_type->param_count; i++) {
+                if (i > 0) quds_buf_append(out, ", ");
+                quds_type_format(t.fn_type->param_types[i], out);
+            }
+            quds_buf_append(out, ") -> ");
+            quds_type_format(*t.fn_type->ret_type, out);
+            quds_buf_push_char(out, '>');
+            break;
         default:
             quds_buf_append(out, quds_type_name(t));
             break;
@@ -397,6 +427,10 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
         case TY_U64: quds_buf_append(out, "u64"); break;
         case TY_ISIZE: quds_buf_append(out, "isize"); break;
         case TY_USIZE: quds_buf_append(out, "usize"); break;
+        case TY_C_INT: quds_buf_append(out, "cint"); break;
+        case TY_C_UINT: quds_buf_append(out, "cuint"); break;
+        case TY_C_LONG: quds_buf_append(out, "clong"); break;
+        case TY_C_ULONG: quds_buf_append(out, "culong"); break;
         case TY_F32: quds_buf_append(out, "f32"); break;
         case TY_F64: quds_buf_append(out, "f64"); break;
         case TY_STRING: quds_buf_append(out, "str"); break;
@@ -453,6 +487,18 @@ void quds_type_mangle(QudsType t, QudsBuf *out) {
             break;
         case TY_FUNC:
             quds_buf_append(out, "fn_");
+            for (size_t i = 0; i < t.fn_type->param_count; i++) {
+                quds_type_mangle(t.fn_type->param_types[i], out);
+                quds_buf_push_char(out, '_');
+            }
+            quds_buf_append(out, "r_");
+            quds_type_mangle(*t.fn_type->ret_type, out);
+            break;
+        case TY_CFN:
+            quds_buf_append(out, "cfn_");
+            if (t.fn_type->callconv == CC_STDCALL) quds_buf_append(out, "std_");
+            else if (t.fn_type->callconv == CC_WIN64) quds_buf_append(out, "w64_");
+            else if (t.fn_type->callconv == CC_SYSV64) quds_buf_append(out, "s64_");
             for (size_t i = 0; i < t.fn_type->param_count; i++) {
                 quds_type_mangle(t.fn_type->param_types[i], out);
                 quds_buf_push_char(out, '_');

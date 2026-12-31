@@ -44,6 +44,7 @@ static void skip_newlines(Parser *p) {
 }
 
 static void sync_to_newline(Parser *p) {
+    p->pending_gt = false;
     while (!check(p, TOK_EOF) && !check(p, TOK_NEWLINE) && !check(p, TOK_DEDENT)) advance(p);
     if (check(p, TOK_NEWLINE)) advance(p);
 }
@@ -53,9 +54,21 @@ static QudsStmt *parse_stmt(Parser *p);
 static QudsBlock parse_suite(Parser *p);
 
 static bool match_gt_in_type(Parser *p) {
-    if (p->pending_gt) { p->pending_gt = false; return true; }
+    if (p->pending_gt) {
+        p->pending_gt = false;
+        if (check(p, TOK_RSHIFT)) advance(p);
+        return true;
+    }
     if (check(p, TOK_GT)) { advance(p); return true; }
-    if (check(p, TOK_RSHIFT)) { advance(p); p->pending_gt = true; return true; }
+    if (check(p, TOK_RSHIFT)) { p->pending_gt = true; return true; }
+    return false;
+}
+
+static bool parse_callconv_sv(QudsStrView sv, QudsCallConv *out) {
+    if (quds_sv_eq_cstr(sv, "c") || quds_sv_eq_cstr(sv, "cdecl")) { *out = CC_C; return true; }
+    if (quds_sv_eq_cstr(sv, "stdcall")) { *out = CC_STDCALL; return true; }
+    if (quds_sv_eq_cstr(sv, "win64")) { *out = CC_WIN64; return true; }
+    if (quds_sv_eq_cstr(sv, "sysv64")) { *out = CC_SYSV64; return true; }
     return false;
 }
 
@@ -128,6 +141,14 @@ static QudsTypeRef parse_type_ref(Parser *p) {
             }
         }
         if (match(p, TOK_LT)) {
+            if (quds_sv_eq_cstr(tr.name, "CFn") && tr.module_alias.len == 0 &&
+                check(p, TOK_IDENT) && peek(p, 1)->kind == TOK_LPAREN) {
+                QudsCallConv cc = CC_C;
+                if (parse_callconv_sv(cur(p)->lexeme, &cc)) {
+                    tr.cfn_callconv = cc;
+                    advance(p);
+                }
+            }
             QudsTypeRef *args = NULL;
             size_t count = 0, cap = 0;
             for (;;) {
@@ -1610,18 +1631,22 @@ static QudsFuncDecl *parse_func_decl(Parser *p, QudsValueClassDecl *owner_vc,
     return fn;
 }
 
-static QudsValueClassDecl *parse_value_class(Parser *p) {
+static QudsValueClassDecl *parse_value_class(Parser *p, bool is_union) {
     QudsSpan start = cur(p)->span;
     advance(p);
-    expect(p, TOK_KW_CLASS, "expected 'class' after 'value'");
+    if (!is_union) {
+        expect(p, TOK_KW_CLASS, "expected 'class' after 'value'");
+    }
     if (!check(p, TOK_IDENT)) {
-        quds_diag_errorf(p->diags, cur(p)->span, "E109", "expected value class name");
+        quds_diag_errorf(p->diags, cur(p)->span, "E109",
+                         is_union ? "expected union name" : "expected value class name");
         sync_to_newline(p);
         return NULL;
     }
     const QudsToken *ntok = advance(p);
     QudsValueClassDecl *vc = QUDS_ARENA_NEW(p->arena, QudsValueClassDecl);
     vc->name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
+    vc->is_union = is_union;
     vc->span = quds_span_merge(start, ntok->span);
 
     parse_type_param_list(p, &vc->type_params, &vc->type_param_count);
@@ -1970,13 +1995,30 @@ static QudsExternBlock *parse_extern_block(Parser *p) {
     if (check(p, TOK_STRING_LIT)) advance(p); /* "C" */
     QudsExternBlock *eb = QUDS_ARENA_NEW(p->arena, QudsExternBlock);
     eb->span = start;
-    if (match(p, TOK_KW_HEADER)) {
-        if (check(p, TOK_STRING_LIT)) {
-            const QudsToken *ht = advance(p);
-            eb->header = quds_sv_from_parts(ht->str_val, ht->str_len);
-        } else {
-            quds_diag_errorf(p->diags, cur(p)->span, "E116", "expected header string after 'header'");
+    for (;;) {
+        if (match(p, TOK_KW_HEADER)) {
+            if (check(p, TOK_STRING_LIT)) {
+                const QudsToken *ht = advance(p);
+                eb->header = quds_sv_from_parts(ht->str_val, ht->str_len);
+            } else {
+                quds_diag_errorf(p->diags, cur(p)->span, "E116", "expected header string after 'header'");
+            }
+            continue;
         }
+        if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "callconv")) {
+            advance(p);
+            if (check(p, TOK_STRING_LIT)) {
+                const QudsToken *ct = advance(p);
+                QudsStrView cv = quds_sv_from_parts(ct->str_val, ct->str_len);
+                if (!parse_callconv_sv(cv, &eb->default_callconv)) {
+                    quds_diag_errorf(p->diags, ct->span, "E115", "unknown calling convention '%.*s'", (int)cv.len, cv.data);
+                }
+            } else {
+                quds_diag_errorf(p->diags, cur(p)->span, "E116", "expected calling convention string after 'callconv'");
+            }
+            continue;
+        }
+        break;
     }
     expect(p, TOK_COLON, "expected ':' after extern \"C\" header");
     skip_newlines(p);
@@ -1987,8 +2029,45 @@ static QudsExternBlock *parse_extern_block(Parser *p) {
     while (!check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
         skip_newlines(p);
         if (check(p, TOK_EOF) || check(p, TOK_DEDENT)) break;
+        QudsCallConv fn_cc = eb->default_callconv;
+        QudsStrView fn_link = {NULL, 0};
+        while (match(p, TOK_AT)) {
+            if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "callconv")) {
+                advance(p);
+                if (match(p, TOK_LPAREN)) {
+                    if (check(p, TOK_STRING_LIT)) {
+                        QudsStrView cv = quds_sv_from_parts(cur(p)->str_val, cur(p)->str_len);
+                        if (!parse_callconv_sv(cv, &fn_cc)) {
+                            quds_diag_errorf(p->diags, cur(p)->span, "E115", "unknown calling convention '%.*s'", (int)cv.len, cv.data);
+                        }
+                        advance(p);
+                    } else {
+                        quds_diag_errorf(p->diags, cur(p)->span, "E115", "expected calling convention string in @callconv(...)");
+                    }
+                    expect(p, TOK_RPAREN, "expected ')' after @callconv argument");
+                }
+            } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "link_name")) {
+                advance(p);
+                if (match(p, TOK_LPAREN)) {
+                    if (check(p, TOK_STRING_LIT) && cur(p)->str_len > 0) {
+                        fn_link = quds_sv_from_parts(cur(p)->str_val, cur(p)->str_len);
+                        advance(p);
+                    } else {
+                        quds_diag_errorf(p->diags, cur(p)->span, "E115", "expected non-empty string in @link_name(...)");
+                    }
+                    expect(p, TOK_RPAREN, "expected ')' after @link_name argument");
+                }
+            } else {
+                quds_diag_errorf(p->diags, cur(p)->span, "E114", "unknown annotation in extern block");
+                if (check(p, TOK_IDENT)) advance(p);
+            }
+            skip_newlines(p);
+        }
         if (check(p, TOK_IDENT) && peek(p, 1)->kind == TOK_LPAREN) {
             QudsFuncDecl *fn = parse_func_decl(p, NULL, NULL, false, true, true);
+            fn->is_headerless_extern = (eb->header.len == 0);
+            fn->callconv = fn_cc;
+            fn->link_name = fn_link;
             if (fcount >= fcap) {
                 size_t nc = fcap ? fcap * 2 : 4;
                 QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsFuncDecl *, nc);
@@ -2129,6 +2208,7 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         bool is_noinline = false;
         bool is_packed = false;
         uint32_t align_bytes = 0;
+        QudsCallConv fn_callconv = CC_C;
         bool is_pub = false;
         bool is_private = false;
         for (;;) {
@@ -2150,6 +2230,23 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
                 } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "noinline")) {
                     advance(&p);
                     is_noinline = true;
+                } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "callconv")) {
+                    advance(&p);
+                    if (match(&p, TOK_LPAREN)) {
+                        if (check(&p, TOK_STRING_LIT)) {
+                            QudsStrView cv = quds_sv_from_parts(cur(&p)->str_val, cur(&p)->str_len);
+                            if (!parse_callconv_sv(cv, &fn_callconv)) {
+                                quds_diag_errorf(diags, cur(&p)->span, "E115",
+                                                 "unknown calling convention '%.*s'", (int)cv.len, cv.data);
+                            }
+                            advance(&p);
+                        } else {
+                            quds_diag_errorf(diags, cur(&p)->span, "E115", "expected calling convention string in @callconv(...)");
+                        }
+                        expect(&p, TOK_RPAREN, "expected ')' after @callconv argument");
+                    } else {
+                        quds_diag_errorf(diags, cur(&p)->span, "E115", "expected '(' after @callconv");
+                    }
                 } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "section")) {
                     advance(&p);
                     if (match(&p, TOK_LPAREN)) {
@@ -2223,8 +2320,10 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
 
         bool is_async = match(&p, TOK_KW_ASYNC);
 
-        if (check(&p, TOK_KW_VALUE)) {
-            QudsValueClassDecl *vc = parse_value_class(&p);
+        if (check(&p, TOK_KW_VALUE) ||
+            (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "union") && peek(&p, 1)->kind == TOK_IDENT)) {
+            bool is_union = !check(&p, TOK_KW_VALUE);
+            QudsValueClassDecl *vc = parse_value_class(&p, is_union);
             if (vc) {
                 vc->is_packed = is_packed;
                 vc->align_bytes = align_bytes;
@@ -2321,6 +2420,7 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             fn->is_export = is_export;
             fn->export_name = export_name;
             fn->section_name = section_name;
+            fn->callconv = fn_callconv;
             fn->is_naked = is_naked;
             fn->is_used = is_used;
             fn->is_noinline = is_noinline;

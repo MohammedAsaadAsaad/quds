@@ -1,0 +1,7 @@
+union RawBits:
+  u: u32
+  f: f32
+
+main():
+  var r = RawBits()
+  print r.u

@@ -1,0 +1,7 @@
+-7,0,5,19,42
+union_size=4 lo=68 hi=17
+stdcall=42
+cstr=11/3/Quds Native
+utf16_units=12 roundtrip=مرحباً قدس!
+c_widths=105,255
+nested_null_ok=true

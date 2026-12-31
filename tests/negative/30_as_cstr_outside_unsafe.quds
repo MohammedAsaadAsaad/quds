@@ -1,0 +1,4 @@
+main():
+  s = "hello"
+  p = s.asCStr()
+  print p

@@ -355,7 +355,10 @@ static inline QUDS_UNUSED int64_t quds_arr_idx(const char *file, uint32_t line, 
     }
     return idx;
 #else
-    if (idx < 0 || idx >= len) quds_check_bounds(file, line, idx, len);
+    if ((uint64_t)idx >= (uint64_t)len) {
+        quds_check_bounds(file, line, idx, len);
+        return 0;
+    }
     return idx;
 #endif
 }
@@ -553,6 +556,10 @@ int64_t quds_str_byte_at(const char *file, uint32_t line, QudsString s, int64_t 
 QudsString quds_str_slice(QudsString s, int64_t start, int64_t end);
 QudsString quds_str_from_byte(int64_t b);
 QudsString quds_str_from_raw(const uint8_t *data, int64_t byte_len);
+QudsString quds_str_from_cstr(const uint8_t *cstr);
+QudsString quds_str_from_utf16(const uint16_t *wstr, int64_t len);
+int64_t quds_str_utf16_len(QudsString s);
+int64_t quds_str_encode_utf16(QudsString s, uint16_t *out, int64_t cap);
 int64_t quds_str_copy_bytes(QudsString s, uint8_t *dst, int64_t max_len);
 int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from);
 int64_t quds_str_last_index_of(QudsString s, QudsString sub);

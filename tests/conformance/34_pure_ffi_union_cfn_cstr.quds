@@ -1,0 +1,87 @@
+# Conformance Test 34: Pure-Quds FFI (headerless extern "C", union, CFn, @callconv, c_int/c_long, asCStr, toUtf16)
+
+extern "C":
+  qsort(base: Ptr<void>, nmemb: usize, size: usize, compar: CFn<(Ptr<void>, Ptr<void>) -> c_int>) -> void
+  @link_name("strlen")
+  c_str_len(s: Ptr<u8>) -> usize
+
+union WordBytes:
+  word: u32
+  bytes: [u8; 4]
+  signed: c_int
+
+value class CallbackBox:
+  cb: CFn<stdcall (c_int, c_int) -> c_int>
+
+@noalloc
+cmp_i32_asc(a: Ptr<void>, b: Ptr<void>) -> c_int:
+  unsafe:
+    va = (a to Ptr<i32>).read()
+    vb = (b to Ptr<i32>).read()
+    if va < vb:
+      return -1
+    if va > vb:
+      return 1
+    return 0
+
+@callconv("stdcall")
+add_stdcall(x: c_int, y: c_int) -> c_int:
+  return x + y
+
+value class ZeroBuf:
+  raw: [u8; 16] = [0 to u8; 16]
+
+write_out_ptr(out: Ptr<Ptr<void>>, val: Ptr<void>) -> void:
+  unsafe:
+    out.write(val)
+
+main():
+  # 1. Headerless extern "C" qsort with Quds CFn comparator (0 C files, 0 .h files!)
+  var arr: [i32; 5] = [42, -7, 19, 0, 5]
+  unsafe:
+    qsort(arr.asPtr() to Ptr<void>, 5 to usize, size_of<i32>(), fn_ptr(cmp_i32_asc))
+  print "{arr[0]},{arr[1]},{arr[2]},{arr[3]},{arr[4]}"
+
+  # 2. Untagged C-ABI union read/write & size_of
+  var u = WordBytes()
+  unsafe:
+    u.word = 0x11223344
+    b0 = u.bytes[0]
+    b3 = u.bytes[3]
+    print "union_size={size_of<WordBytes>()} lo={b0} hi={b3}"
+
+  # 3. Calling convention @callconv("stdcall") + CFn stored in value class field
+  unsafe:
+    box = CallbackBox(cb: fn_ptr(add_stdcall))
+    r = box.cb(17, 25)
+    print "stdcall={r}"
+
+  # 4. Zero-copy String.asCStr() + @link_name("strlen") + cstr_to_string()
+  msg = "Quds Native"
+  unsafe:
+    n = c_str_len(msg.asCStr())
+    lit_n = c_str_len("ABC".asCStr())
+    rt = cstr_to_string(msg.asCStr())
+    print "cstr={n}/{lit_n}/{rt}"
+
+  # 5. String.toUtf16() + utf16_to_string() roundtrip with Arabic & ASCII
+  ar = "مرحباً قدس!"
+  w = ar.toUtf16()
+  unsafe:
+    back = utf16_to_string(w.asPtr(), -1)
+    print "utf16_units={w.length} roundtrip={back}"
+
+  # 6. Platform C-width types
+  var cl: c_long = 100
+  var cul: c_ulong = 250
+  print "c_widths={cl + 5},{cul + 5}"
+
+  # 7. Nested Ptr<Ptr<void>>, safe null checks, and zero-init fixed-array struct
+  var p: Ptr<void> = null
+  var cb_nil: CFn<stdcall (c_int, c_int) -> c_int> = null
+  zb = ZeroBuf()
+  var x: i32 = 99
+  unsafe:
+    write_out_ptr(addr_of(p), addr_of(x) to Ptr<void>)
+  ok = (p != null) and (cb_nil == null) and ((zb.raw[15] to int) == 0)
+  print "nested_null_ok={ok}"

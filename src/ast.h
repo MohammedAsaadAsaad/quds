@@ -33,6 +33,13 @@ typedef enum QudsMemTier {
     MEM_ARENA
 } QudsMemTier;
 
+typedef enum QudsCallConv {
+    CC_C = 0,
+    CC_STDCALL,
+    CC_WIN64,
+    CC_SYSV64
+} QudsCallConv;
+
 typedef enum QudsTypeKind {
     TY_UNKNOWN = 0,
     TY_ERROR,
@@ -48,6 +55,10 @@ typedef enum QudsTypeKind {
     TY_U64,
     TY_ISIZE,
     TY_USIZE,
+    TY_C_INT,
+    TY_C_UINT,
+    TY_C_LONG,
+    TY_C_ULONG,
     TY_F32,
     TY_F64,
     TY_STRING,
@@ -58,6 +69,7 @@ typedef enum QudsTypeKind {
     TY_INTERFACE,
     TY_SEALED,
     TY_FUNC,
+    TY_CFN,
     TY_PTR,
     TY_ARRAY,
     TY_SLICE,
@@ -77,6 +89,7 @@ struct QudsFuncType {
     QudsType *param_types;
     size_t param_count;
     QudsType *ret_type;
+    QudsCallConv callconv;
 };
 
 struct QudsType {
@@ -85,7 +98,7 @@ struct QudsType {
     QudsClassDecl *cls;         /* TY_CLASS, TY_WEAK */
     QudsInterfaceDecl *iface;   /* TY_INTERFACE */
     QudsSealedDecl *sealed;     /* TY_SEALED */
-    QudsFuncType *fn_type;      /* TY_FUNC */
+    QudsFuncType *fn_type;      /* TY_FUNC, TY_CFN */
     QudsType *elem;             /* TY_ARRAY, TY_SLICE, TY_LIST, TY_OPTIONAL, TY_PTR */
     int64_t array_len;          /* TY_ARRAY fixed length N */
     QudsType *key;              /* TY_MAP */
@@ -105,6 +118,7 @@ struct QudsTypeRef {
     QudsTypeRef *fn_params;
     size_t fn_param_count;
     QudsTypeRef *fn_ret;
+    QudsCallConv cfn_callconv; /* optional calling convention on CFn<...> */
     bool is_array_type;      /* [T; N] fixed-size array */
     QudsTypeRef *array_elem;
     QudsExpr *array_len_expr;
@@ -343,7 +357,12 @@ typedef enum QudsBuiltinMethod {
     BM_CPU_RELAX,
     BM_ADDR_OF,
     BM_SIZE_OF,
-    BM_ALIGN_OF
+    BM_ALIGN_OF,
+    BM_FN_PTR,
+    BM_STR_AS_CSTR,
+    BM_STR_TO_UTF16,
+    BM_CSTR_TO_STRING,
+    BM_UTF16_TO_STRING
 } QudsBuiltinMethod;
 
 typedef enum QudsBuiltinProp {
@@ -440,6 +459,7 @@ struct QudsExpr {
             QudsInterfaceDecl *resolved_iface;
             int resolved_iface_method_idx;
             bool is_closure_call;
+            bool is_cfn_call;
             QudsBuiltinMethod builtin_method;
             bool is_method_call;
             QudsExpr *method_receiver;
@@ -685,6 +705,7 @@ struct QudsFuncDecl {
     bool is_noalloc;
     bool is_async;
     bool is_extern;
+    bool is_headerless_extern;
     bool is_export;
     bool is_naked;
     bool is_used;
@@ -693,7 +714,9 @@ struct QudsFuncDecl {
     bool is_private;
     uint32_t mod_id;
     QudsStrView export_name;
+    QudsStrView link_name;
     QudsStrView section_name;
+    QudsCallConv callconv;
     bool is_signature_only;
     bool is_checked;
     QudsExpr *expr_body;
@@ -714,6 +737,7 @@ struct QudsValueClassDecl {
     QudsFuncDecl **methods;
     size_t method_count;
     bool is_packed;
+    bool is_union;
     bool is_pub;
     bool is_private;
     uint32_t mod_id;
@@ -767,7 +791,8 @@ struct QudsSealedDecl {
 };
 
 struct QudsExternBlock {
-    QudsStrView header; /* e.g. "<math.h>" or "\"mylib.h\"" */
+    QudsStrView header; /* e.g. "<math.h>" or "\"mylib.h\"" (empty => headerless C ABI decls) */
+    QudsCallConv default_callconv;
     QudsFuncDecl **funcs;
     size_t func_count;
     uint32_t mod_id;
@@ -857,6 +882,10 @@ typedef struct QudsProgram {
     size_t mono_fn_type_count;
     size_t mono_fn_type_cap;
 
+    QudsType *mono_cfn_types;
+    size_t mono_cfn_type_count;
+    size_t mono_cfn_type_cap;
+
     QudsType *mono_channels;
     size_t mono_chan_count;
     size_t mono_chan_cap;
@@ -892,6 +921,7 @@ QudsType quds_type_ptr(QudsArena *arena, QudsType elem);
 QudsType quds_type_array(QudsArena *arena, QudsType elem, int64_t len);
 QudsType quds_type_slice(QudsArena *arena, QudsType elem);
 QudsType quds_type_func(QudsArena *arena, const QudsType *params, size_t count, QudsType ret);
+QudsType quds_type_cfn(QudsArena *arena, const QudsType *params, size_t count, QudsType ret, QudsCallConv cc);
 QudsType quds_type_list(QudsArena *arena, QudsType elem);
 QudsType quds_type_map(QudsArena *arena, QudsType key, QudsType val);
 QudsType quds_type_optional(QudsArena *arena, QudsType elem);

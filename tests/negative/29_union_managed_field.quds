@@ -1,0 +1,6 @@
+union BadUnion:
+  n: i64
+  s: String
+
+main():
+  print 0

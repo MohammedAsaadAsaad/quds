@@ -354,6 +354,113 @@ QudsString quds_str_from_raw(const uint8_t *data, int64_t byte_len) {
     return quds_str_from_utf8((const char *)data, byte_len);
 }
 
+QudsString quds_str_from_cstr(const uint8_t *cstr) {
+    if (!cstr) return quds_str_lit("", 0);
+    int64_t len = 0;
+    while (cstr[len] != 0) len++;
+    if (len <= 0) return quds_str_lit("", 0);
+    return quds_str_from_utf8((const char *)cstr, len);
+}
+
+static uint32_t quds_utf8_decode_next(const uint8_t *s, int64_t len, int64_t *pos) {
+    int64_t i = *pos;
+    if (i >= len) return 0;
+    uint8_t c = s[i++];
+    if (c < 0x80) { *pos = i; return (uint32_t)c; }
+    if ((c & 0xE0) == 0xC0 && i < len) {
+        uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(s[i++] & 0x3F);
+        *pos = i; return cp;
+    }
+    if ((c & 0xF0) == 0xE0 && i + 1 < len) {
+        uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                      ((uint32_t)(s[i] & 0x3F) << 6) |
+                      (uint32_t)(s[i + 1] & 0x3F);
+        *pos = i + 2; return cp;
+    }
+    if ((c & 0xF8) == 0xF0 && i + 2 < len) {
+        uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                      ((uint32_t)(s[i] & 0x3F) << 12) |
+                      ((uint32_t)(s[i + 1] & 0x3F) << 6) |
+                      (uint32_t)(s[i + 2] & 0x3F);
+        *pos = i + 3; return cp;
+    }
+    *pos = i;
+    return 0xFFFD;
+}
+
+int64_t quds_str_utf16_len(QudsString s) {
+    const uint8_t *p = (const uint8_t *)quds_str_data(&s);
+    int64_t len = quds_str_len(s);
+    int64_t pos = 0, units = 0;
+    while (pos < len) {
+        uint32_t cp = quds_utf8_decode_next(p, len, &pos);
+        units += (cp > 0xFFFF) ? 2 : 1;
+    }
+    return units;
+}
+
+int64_t quds_str_encode_utf16(QudsString s, uint16_t *out, int64_t cap) {
+    if (!out || cap <= 0) return 0;
+    const uint8_t *p = (const uint8_t *)quds_str_data(&s);
+    int64_t len = quds_str_len(s);
+    int64_t pos = 0, n = 0;
+    while (pos < len && n + 1 < cap) {
+        uint32_t cp = quds_utf8_decode_next(p, len, &pos);
+        if (cp <= 0xFFFF) {
+            out[n++] = (uint16_t)cp;
+        } else if (n + 2 < cap) {
+            cp -= 0x10000;
+            out[n++] = (uint16_t)(0xD800 | (cp >> 10));
+            out[n++] = (uint16_t)(0xDC00 | (cp & 0x3FF));
+        } else {
+            break;
+        }
+    }
+    out[n] = 0;
+    return n;
+}
+
+QudsString quds_str_from_utf16(const uint16_t *wstr, int64_t len) {
+    if (!wstr) return quds_str_lit("", 0);
+    if (len < 0) {
+        len = 0;
+        while (wstr[len] != 0) len++;
+    }
+    if (len == 0) return quds_str_lit("", 0);
+    /* Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit */
+    size_t cap = (size_t)len * 3 + 1;
+    char *tmp = (char *)quds_rt_alloc(cap);
+    int64_t out_n = 0;
+    for (int64_t i = 0; i < len; i++) {
+        uint32_t cp = (uint32_t)wstr[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
+            uint32_t lo = (uint32_t)wstr[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                i++;
+            }
+        }
+        if (cp < 0x80) {
+            tmp[out_n++] = (char)cp;
+        } else if (cp < 0x800) {
+            tmp[out_n++] = (char)(0xC0 | (cp >> 6));
+            tmp[out_n++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            tmp[out_n++] = (char)(0xE0 | (cp >> 12));
+            tmp[out_n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            tmp[out_n++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            tmp[out_n++] = (char)(0xF0 | (cp >> 18));
+            tmp[out_n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            tmp[out_n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            tmp[out_n++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    QudsString res = quds_str_from_utf8(tmp, out_n);
+    quds_rt_free(tmp, cap);
+    return res;
+}
+
 int64_t quds_str_copy_bytes(QudsString s, uint8_t *dst, int64_t max_len) {
     int64_t n = quds_str_len(s);
     if (!dst || max_len <= 0 || n <= 0) return 0;
