@@ -336,17 +336,30 @@ QudsString quds_str_from_utf8(const char *data, int64_t byte_len) {
 
 QudsString quds_str_retain(QudsString s) {
     if (s.tag == 2 && s.u.heap) {
-        s.u.heap->rc++;
+        quds_rc_inc(&s.u.heap->rc);
     }
     return s;
 }
 
 void quds_str_release(QudsString s) {
     if (s.tag == 2 && s.u.heap) {
-        if (--s.u.heap->rc == 0) {
+        if (quds_rc_dec(&s.u.heap->rc) == 0) {
             quds_rt_free(s.u.heap, sizeof(QudsStrHeap) + s.u.heap->cap);
         }
     }
+}
+
+QudsString quds_str_from_raw(const uint8_t *data, int64_t byte_len) {
+    if (!data || byte_len <= 0) return quds_str_lit("", 0);
+    return quds_str_from_utf8((const char *)data, byte_len);
+}
+
+int64_t quds_str_copy_bytes(QudsString s, uint8_t *dst, int64_t max_len) {
+    int64_t n = quds_str_len(s);
+    if (!dst || max_len <= 0 || n <= 0) return 0;
+    if (n > max_len) n = max_len;
+    memcpy(dst, quds_str_data(&s), (size_t)n);
+    return n;
 }
 
 QudsString quds_str_concat(QudsString a, QudsString b) {
@@ -385,7 +398,7 @@ QudsString quds_str_concat_owned(QudsString a, QudsString b) {
     }
     int64_t total = la + lb;
     /* Perceus in-place reuse when `a` is a uniquely owned heap string (rc == 1) */
-    if (a.tag == 2 && a.u.heap && a.u.heap->rc == 1) {
+    if (a.tag == 2 && a.u.heap && quds_rc_load(&a.u.heap->rc) == 1) {
         if ((size_t)total + 1 <= a.u.heap->cap) {
             memcpy(a.u.heap->data + la, quds_str_data(&b), (size_t)lb);
             a.u.heap->byte_len = total;
@@ -884,15 +897,15 @@ void *quds_rc_alloc(const QudsTypeInfo *info) {
 
 void quds_rc_retain(QudsRcHeader *hdr) {
     if (!hdr) return;
-    hdr->rc++;
+    quds_rc_inc(&hdr->rc);
     hdr->color = QUDS_COLOR_BLACK;
 }
 
 void quds_rc_release(QudsRcHeader *hdr) {
     if (!hdr || hdr->destroyed) return;
-    if (hdr->rc == 0) return;
-    hdr->rc--;
-    if (hdr->rc == 0) {
+    if (quds_rc_load(&hdr->rc) == 0) return;
+    uint32_t rem = quds_rc_dec(&hdr->rc);
+    if (rem == 0) {
         hdr->destroyed = 1;
         if (hdr->type_info && hdr->type_info->destroy_fields) {
             hdr->type_info->destroy_fields(hdr);
@@ -1212,6 +1225,7 @@ void quds_sleep_ms(int64_t ms) {
  * ========================================================================= */
 struct QudsMutexData {
     QudsOsMutex mtx;
+    QudsOsMutex user_mtx;
     uint32_t rc;
     int64_t value;
 };
@@ -1219,6 +1233,7 @@ struct QudsMutexData {
 QudsMutex quds_mutex_new(int64_t init) {
     QudsMutexData *d = (QudsMutexData *)quds_rt_alloc(sizeof(QudsMutexData));
     quds_os_mutex_init(&d->mtx);
+    quds_os_mutex_init(&d->user_mtx);
     d->rc = 1;
     d->value = init;
     QudsMutex m = { d };
@@ -1239,6 +1254,7 @@ void quds_mutex_release(QudsMutex m) {
     uint32_t rem = --m.ptr->rc;
     quds_os_mutex_unlock(&m.ptr->mtx);
     if (rem == 0) {
+        quds_os_mutex_destroy(&m.ptr->user_mtx);
         quds_os_mutex_destroy(&m.ptr->mtx);
         quds_rt_free(m.ptr, sizeof(QudsMutexData));
     }
@@ -1263,6 +1279,16 @@ int64_t quds_mutex_add(QudsMutex m, int64_t delta) {
     int64_t v = m.ptr->value;
     quds_os_mutex_unlock(&m.ptr->mtx);
     return v;
+}
+
+void quds_mutex_lock(QudsMutex m) {
+    if (!m.ptr) return;
+    quds_os_mutex_lock(&m.ptr->user_mtx);
+}
+
+void quds_mutex_unlock(QudsMutex m) {
+    if (!m.ptr) return;
+    quds_os_mutex_unlock(&m.ptr->user_mtx);
 }
 
 /* =========================================================================
@@ -1868,12 +1894,188 @@ QudsString quds_env_get(QudsString key) {
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
+
+/* ---- Binary & Random-Access File Handles (Cross-Platform POSIX + Win32) ---- */
+#define QUDS_MAX_OPEN_FILES 256
+static FILE *g_quds_files[QUDS_MAX_OPEN_FILES];
+static QudsOsMutex g_quds_files_mtx = QUDS_OS_MUTEX_INIT;
+
+bool quds_fs_mkdir(QudsString path) {
+    const char *p = quds_str_cstr(&path);
+    if (!p || !p[0]) return false;
+#ifdef _WIN32
+    return _mkdir(p) == 0;
+#else
+    return mkdir(p, 0755) == 0;
+#endif
+}
+
+bool quds_fs_rename(QudsString old_path, QudsString new_path) {
+    const char *op = quds_str_cstr(&old_path);
+    const char *np = quds_str_cstr(&new_path);
+    if (!op || !np || !op[0] || !np[0]) return false;
+#ifdef _WIN32
+    remove(np);
+#endif
+    return rename(op, np) == 0;
+}
+
+int64_t quds_fs_path_size(QudsString path) {
+    const char *p = quds_str_cstr(&path);
+    if (!p || !p[0]) return -1;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(p, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+#else
+    struct stat st;
+    if (stat(p, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+#endif
+}
+
+static FILE *quds_fs_lookup_file(int64_t handle) {
+    if (handle < 1 || handle > QUDS_MAX_OPEN_FILES) return NULL;
+    quds_os_mutex_lock(&g_quds_files_mtx);
+    FILE *fp = g_quds_files[handle - 1];
+    quds_os_mutex_unlock(&g_quds_files_mtx);
+    return fp;
+}
+
+int64_t quds_fs_file_open(QudsString path, int64_t mode) {
+    const char *p = quds_str_cstr(&path);
+    if (!p || !p[0]) return -1;
+    FILE *fp = NULL;
+    if (mode == 0) {
+        fp = fopen(p, "rb");
+    } else if (mode == 1) {
+        fp = fopen(p, "r+b");
+        if (!fp) fp = fopen(p, "w+b");
+    } else if (mode == 2) {
+        fp = fopen(p, "w+b");
+    } else if (mode == 3) {
+        fp = fopen(p, "a+b");
+    } else {
+        return -1;
+    }
+    if (!fp) return -1;
+    quds_os_mutex_lock(&g_quds_files_mtx);
+    int64_t handle = -1;
+    for (int i = 0; i < QUDS_MAX_OPEN_FILES; i++) {
+        if (!g_quds_files[i]) {
+            g_quds_files[i] = fp;
+            handle = (int64_t)(i + 1);
+            break;
+        }
+    }
+    quds_os_mutex_unlock(&g_quds_files_mtx);
+    if (handle < 0) {
+        fclose(fp);
+        return -1;
+    }
+    return handle;
+}
+
+int64_t quds_fs_file_read(int64_t handle, uint8_t *dst, int64_t count) {
+    if (!dst || count <= 0) return 0;
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return -1;
+    size_t n = fread(dst, 1, (size_t)count, fp);
+    return (int64_t)n;
+}
+
+int64_t quds_fs_file_write(int64_t handle, const uint8_t *src, int64_t count) {
+    if (!src || count <= 0) return 0;
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return -1;
+    size_t n = fwrite(src, 1, (size_t)count, fp);
+    return (int64_t)n;
+}
+
+int64_t quds_fs_file_seek(int64_t handle, int64_t offset, int64_t whence) {
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return -1;
+    int w = SEEK_SET;
+    if (whence == 1) w = SEEK_CUR;
+    else if (whence == 2) w = SEEK_END;
+#ifdef _WIN32
+    if (_fseeki64(fp, offset, w) != 0) return -1;
+    return (int64_t)_ftelli64(fp);
+#else
+    if (fseeko(fp, (off_t)offset, w) != 0) return -1;
+    return (int64_t)ftello(fp);
+#endif
+}
+
+int64_t quds_fs_file_tell(int64_t handle) {
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return -1;
+#ifdef _WIN32
+    return (int64_t)_ftelli64(fp);
+#else
+    return (int64_t)ftello(fp);
+#endif
+}
+
+int64_t quds_fs_file_size(int64_t handle) {
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return -1;
+    fflush(fp);
+#ifdef _WIN32
+    int64_t cur = (int64_t)_ftelli64(fp);
+    if (_fseeki64(fp, 0, SEEK_END) != 0) return -1;
+    int64_t end = (int64_t)_ftelli64(fp);
+    if (cur >= 0) _fseeki64(fp, cur, SEEK_SET);
+    return end;
+#else
+    off_t cur = ftello(fp);
+    if (fseeko(fp, 0, SEEK_END) != 0) return -1;
+    off_t end = ftello(fp);
+    if (cur >= 0) fseeko(fp, cur, SEEK_SET);
+    return (int64_t)end;
+#endif
+}
+
+bool quds_fs_file_flush(int64_t handle) {
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return false;
+    if (fflush(fp) != 0) return false;
+#ifdef _WIN32
+    return _commit(_fileno(fp)) == 0;
+#else
+    return fsync(fileno(fp)) == 0;
+#endif
+}
+
+bool quds_fs_file_truncate(int64_t handle, int64_t size) {
+    if (size < 0) return false;
+    FILE *fp = quds_fs_lookup_file(handle);
+    if (!fp) return false;
+    fflush(fp);
+#ifdef _WIN32
+    return _chsize_s(_fileno(fp), size) == 0;
+#else
+    return ftruncate(fileno(fp), (off_t)size) == 0;
+#endif
+}
+
+void quds_fs_file_close(int64_t handle) {
+    if (handle < 1 || handle > QUDS_MAX_OPEN_FILES) return;
+    quds_os_mutex_lock(&g_quds_files_mtx);
+    FILE *fp = g_quds_files[handle - 1];
+    g_quds_files[handle - 1] = NULL;
+    quds_os_mutex_unlock(&g_quds_files_mtx);
+    if (fp) fclose(fp);
+}
 
 QudsString quds_env_cwd(void) {
     char buf[1024];
@@ -2130,6 +2332,25 @@ QudsString quds_net_tcp_recv(int64_t fd, int64_t max_bytes) {
     return res;
 }
 
+int64_t quds_net_tcp_send_raw(int64_t fd, const uint8_t *src, int64_t len) {
+    if (fd < 0 || !src || len < 0 || !quds_ws2_ensure()) return -1;
+    if (len == 0) return 0;
+    return (int64_t)g_ws2.psend((QudsSockHandle)fd, (const char *)src, (int)len, 0);
+}
+
+int64_t quds_net_tcp_recv_raw(int64_t fd, uint8_t *dst, int64_t max_len) {
+    if (fd < 0 || !dst || max_len <= 0 || !quds_ws2_ensure()) return -1;
+    return (int64_t)g_ws2.precv((QudsSockHandle)fd, (char *)dst, (int)max_len, 0);
+}
+
+bool quds_net_set_timeout_ms(int64_t fd, int64_t ms) {
+    if (fd < 0 || ms < 0 || !quds_ws2_ensure()) return false;
+    DWORD tv = (DWORD)ms;
+    int r1 = g_ws2.psetsockopt((QudsSockHandle)fd, 0xFFFF, 0x1006 /* SO_RCVTIMEO */, (const char *)&tv, (int)sizeof(tv));
+    int r2 = g_ws2.psetsockopt((QudsSockHandle)fd, 0xFFFF, 0x1005 /* SO_SNDTIMEO */, (const char *)&tv, (int)sizeof(tv));
+    return r1 == 0 && r2 == 0;
+}
+
 int64_t quds_net_udp_bind(QudsString host, int64_t port) {
     if (!quds_ws2_ensure() || port < 0 || port > 65535) return -1;
     uint32_t addr_be = 0;
@@ -2248,6 +2469,29 @@ QudsString quds_net_tcp_recv(int64_t fd, int64_t max_bytes) {
     return res;
 }
 
+int64_t quds_net_tcp_send_raw(int64_t fd, const uint8_t *src, int64_t len) {
+    if (fd < 0 || !src || len < 0) return -1;
+    if (len == 0) return 0;
+    ssize_t n = send((int)fd, src, (size_t)len, 0);
+    return (int64_t)n;
+}
+
+int64_t quds_net_tcp_recv_raw(int64_t fd, uint8_t *dst, int64_t max_len) {
+    if (fd < 0 || !dst || max_len <= 0) return -1;
+    ssize_t n = recv((int)fd, dst, (size_t)max_len, 0);
+    return (int64_t)n;
+}
+
+bool quds_net_set_timeout_ms(int64_t fd, int64_t ms) {
+    if (fd < 0 || ms < 0) return false;
+    struct timeval tv;
+    tv.tv_sec = (time_t)(ms / 1000);
+    tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+    int r1 = setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+    int r2 = setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+    return r1 == 0 && r2 == 0;
+}
+
 int64_t quds_net_udp_bind(QudsString host, int64_t port) {
     if (port < 0 || port > 65535) return -1;
     uint32_t addr_be = 0;
@@ -2296,4 +2540,54 @@ void quds_net_close(int64_t fd) {
 }
 
 #endif /* _WIN32 */
+
+/* ---- Cross-Platform Subprocess Execution ---- */
+QudsString quds_proc_run(QudsString cmd, int64_t *out_exit_code) {
+    if (out_exit_code) *out_exit_code = -1;
+    const char *c = quds_str_cstr(&cmd);
+    if (!c || !c[0]) return quds_str_lit("", 0);
+#ifdef _WIN32
+    FILE *p = _popen(c, "rb");
+#else
+    FILE *p = popen(c, "r");
+#endif
+    if (!p) return quds_str_lit("", 0);
+    size_t cap = 256;
+    size_t len = 0;
+    char *buf = (char *)quds_rt_alloc(cap);
+    for (;;) {
+        if (len + 256 > cap) {
+            size_t nc = cap * 2;
+            buf = (char *)quds_rt_realloc(buf, cap, nc);
+            cap = nc;
+        }
+        size_t n = fread(buf + len, 1, cap - len, p);
+        if (n == 0) break;
+        len += n;
+    }
+#ifdef _WIN32
+    int st = _pclose(p);
+    if (out_exit_code) *out_exit_code = (int64_t)st;
+#else
+    int st = pclose(p);
+    if (out_exit_code) {
+        if (st >= 0 && WIFEXITED(st)) *out_exit_code = (int64_t)WEXITSTATUS(st);
+        else *out_exit_code = (int64_t)st;
+    }
+#endif
+    QudsString res = quds_str_from_utf8(buf, (int64_t)len);
+    quds_rt_free(buf, cap);
+    return res;
+}
+
+int64_t quds_proc_exec(QudsString cmd) {
+    const char *c = quds_str_cstr(&cmd);
+    if (!c || !c[0]) return -1;
+    int st = system(c);
+#ifndef _WIN32
+    if (st >= 0 && WIFEXITED(st)) return (int64_t)WEXITSTATUS(st);
+#endif
+    return (int64_t)st;
+}
+
 #endif /* !QUDS_FREESTANDING */

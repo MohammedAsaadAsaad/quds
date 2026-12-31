@@ -2344,6 +2344,12 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
                         e->as.call.builtin_method = BM_MUTEX_ADD; e->type = quds_type_primitive(TY_I64); return e->type;
                     }
+                    if (quds_sv_eq_cstr(mname, "lock") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_MUTEX_LOCK; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "unlock") && e->as.call.arg_count == 0) {
+                        e->as.call.builtin_method = BM_MUTEX_UNLOCK; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
                 } else if (recv_t.kind == TY_CHANNEL) {
                     if (quds_sv_eq_cstr(mname, "send") && e->as.call.arg_count == 1) {
                         check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
@@ -2458,10 +2464,41 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         require_mutable_receiver(s, recv, e->span, "clear");
                         e->as.call.builtin_method = BM_LIST_CLEAR; e->type = quds_type_primitive(TY_VOID); return e->type;
                     }
+                    if (quds_sv_eq_cstr(mname, "resize") && e->as.call.arg_count == 2) {
+                        check_noalloc_violation(s, e->span, "List.resize allocation");
+                        require_mutable_receiver(s, recv, e->span, "resize");
+                        QudsType nt = check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        if (nt.kind != TY_ERROR && !quds_type_is_int(nt)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].span, "E230", "List.resize length must be integer");
+                        }
+                        QudsType ft = check_expr(s, e->as.call.args[1].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[1].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[1].span, "E214",
+                                             "List.resize fill expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(ft));
+                        }
+                        e->as.call.builtin_method = BM_LIST_RESIZE; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "reserve") && e->as.call.arg_count == 1) {
+                        check_noalloc_violation(s, e->span, "List.reserve allocation");
+                        require_mutable_receiver(s, recv, e->span, "reserve");
+                        QudsType ct = check_expr(s, e->as.call.args[0].value, quds_type_primitive(TY_I64));
+                        if (ct.kind != TY_ERROR && !quds_type_is_int(ct)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].span, "E230", "List.reserve capacity must be integer");
+                        }
+                        e->as.call.builtin_method = BM_LIST_RESERVE; e->type = quds_type_primitive(TY_VOID); return e->type;
+                    }
                     if ((quds_sv_eq_cstr(mname, "asSlice") || quds_sv_eq_cstr(mname, "as_slice")) && e->as.call.arg_count == 0) {
                         e->as.call.builtin_method = BM_LIST_AS_SLICE;
                         e->type = quds_type_slice(s->arena, *recv_t.elem);
                         register_mono_slice(s, e->type);
+                        return e->type;
+                    }
+                    if ((quds_sv_eq_cstr(mname, "asPtr") || quds_sv_eq_cstr(mname, "as_ptr")) && e->as.call.arg_count == 0) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "List.asPtr() requires an 'unsafe:' block");
+                        }
+                        e->as.call.builtin_method = BM_LIST_AS_PTR;
+                        e->type = quds_type_ptr(s->arena, *recv_t.elem);
                         return e->type;
                     }
                 } else if (recv_t.kind == TY_MAP && recv_t.key && recv_t.val) {
@@ -2949,11 +2986,18 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             Symbol *existing_local = scope_find_local(s->scope, st->as.binding.name);
             Symbol *existing_any = scope_find_any(s->scope, st->as.binding.name);
             QudsConstDecl *existing_static = NULL;
+            int existing_cls_field = -1;
             if (st->as.binding.is_bare && existing_any == NULL) {
-                QudsConstDecl *cd = find_const_in_mod(s->prog, sema_cur_mod(s), st->as.binding.name);
-                if (cd && cd->is_static_var) existing_static = cd;
+                if (s->cur_func && s->cur_func->owner_class) {
+                    existing_cls_field = find_class_field_index(s->cur_func->owner_class, st->as.binding.name);
+                }
+                if (existing_cls_field < 0) {
+                    QudsConstDecl *cd = find_const_in_mod(s->prog, sema_cur_mod(s), st->as.binding.name);
+                    if (cd && cd->is_static_var) existing_static = cd;
+                }
             }
             if (st->as.binding.is_bare && existing_any != NULL && existing_any->is_mutable) hint = existing_any->type;
+            else if (existing_cls_field >= 0) hint = s->cur_func->owner_class->fields[existing_cls_field].type_ref.resolved;
             else if (existing_static != NULL) hint = existing_static->resolved_type;
 
             QudsType init_t = check_expr(s, st->as.binding.init, hint);
@@ -2968,6 +3012,24 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                                      quds_type_name(hint), quds_type_name(init_t));
                 }
                 init_t = hint;
+            }
+
+            if (st->as.binding.is_bare && existing_cls_field >= 0) {
+                QudsFieldDecl *fd = &s->cur_func->owner_class->fields[existing_cls_field];
+                if (!fd->is_var) {
+                    quds_diag_errorf(s->diags, st->span, "E223",
+                                     "cannot reassign immutable field '%.*s' (declare with 'var' to mutate)",
+                                     (int)st->as.binding.name.len, st->as.binding.name.data);
+                } else if (!check_assignable(st->as.binding.init, fd->type_ref.resolved)) {
+                    quds_diag_errorf(s->diags, st->span, "E222", "assignment type mismatch");
+                }
+                st->as.binding.resolved_as_assign = true;
+                st->as.binding.sym_id = 0;
+                st->as.binding.target_is_mut_param = false;
+                st->as.binding.target_is_class_field = true;
+                st->as.binding.resolved_type = fd->type_ref.resolved;
+                st->as.binding.mem_tier = quds_type_needs_drop(fd->type_ref.resolved) ? MEM_OWNED : MEM_STACK;
+                return false;
             }
 
             if (st->as.binding.is_bare && existing_static != NULL) {

@@ -8,12 +8,15 @@ extern "C" header "quds_rt.h":
   quds_net_tcp_connect(host: String, port: int) -> int
   quds_net_tcp_send(fd: int, data: String) -> int
   quds_net_tcp_recv(fd: int, max_bytes: int) -> String
+  quds_net_tcp_send_raw(fd: int, src: Ptr<u8>, len: int) -> int
+  quds_net_tcp_recv_raw(fd: int, dst: Ptr<u8>, max_len: int) -> int
+  quds_net_set_timeout_ms(fd: int, ms: int) -> bool
   quds_net_udp_bind(host: String, port: int) -> int
   quds_net_udp_send_to(fd: int, host: String, port: int, data: String) -> int
   quds_net_udp_recv(fd: int, max_bytes: int) -> String
   quds_net_close(fd: int) -> void
 
-value class TcpStream:
+pub value class TcpStream:
   fd: int
 
   send(data: String) -> Result<int, String>:
@@ -30,11 +33,41 @@ value class TcpStream:
       out = quds_net_tcp_recv(fd, max_bytes)
     return out
 
+  send_bytes(data: Slice<u8>) -> Result<int, String>:
+    if data.length <= 0:
+      return Ok(0)
+    var n = -1
+    unsafe:
+      n = quds_net_tcp_send_raw(fd, data.asPtr(), data.length)
+    if n < 0:
+      return Error("tcp send_bytes failed")
+    return Ok(n)
+
+  recv_bytes(max_bytes: int) -> List<u8>:
+    var out: List<u8> = []
+    if max_bytes <= 0:
+      return out
+    out.resize(max_bytes, 0 to u8)
+    var n = 0
+    unsafe:
+      n = quds_net_tcp_recv_raw(fd, out.asPtr(), max_bytes)
+    if n < 0:
+      n = 0
+    if n < max_bytes:
+      out.resize(n, 0 to u8)
+    return out
+
+  set_timeout_ms(ms: int) -> bool:
+    var ok = false
+    unsafe:
+      ok = quds_net_set_timeout_ms(fd, ms)
+    return ok
+
   close():
     unsafe:
       quds_net_close(fd)
 
-value class TcpListener:
+pub value class TcpListener:
   fd: int
 
   local_port() -> int:
@@ -55,7 +88,7 @@ value class TcpListener:
     unsafe:
       quds_net_close(fd)
 
-value class UdpSocket:
+pub value class UdpSocket:
   fd: int
 
   local_port() -> int:
@@ -82,7 +115,7 @@ value class UdpSocket:
     unsafe:
       quds_net_close(fd)
 
-tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
+pub tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
   var fd = -1
   unsafe:
     fd = quds_net_tcp_listen(host, port)
@@ -90,7 +123,7 @@ tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
     return Error("failed to listen on {host}:{port}")
   return Ok(TcpListener(fd))
 
-tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
+pub tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
   var fd = -1
   unsafe:
     fd = quds_net_tcp_connect(host, port)
@@ -98,7 +131,7 @@ tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
     return Error("failed to connect to {host}:{port}")
   return Ok(TcpStream(fd))
 
-udp_bind(host: String, port: int) -> Result<UdpSocket, String>:
+pub udp_bind(host: String, port: int) -> Result<UdpSocket, String>:
   var fd = -1
   unsafe:
     fd = quds_net_udp_bind(host, port)

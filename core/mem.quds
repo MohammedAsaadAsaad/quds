@@ -1,38 +1,84 @@
 # Quds Tier 1 Core Library — core/mem
-# Low-level alignment and bit helpers. Zero OS, zero heap, freestanding-safe.
+# Low-level alignment, bit, and byte-order helpers. Zero OS, zero heap, freestanding-safe.
 
 @noalloc
-is_power_of_two(n: usize) -> bool:
+pub is_power_of_two(n: usize) -> bool:
   if n == (0 to usize):
     return false
   return (n & (n - (1 to usize))) == (0 to usize)
 
 @noalloc
-align_up(addr: usize, align: usize) -> usize:
+pub align_up(addr: usize, align: usize) -> usize:
   if align <= (1 to usize):
     return addr
   mask = align - (1 to usize)
   return (addr + mask) & (~mask)
 
 @noalloc
-align_down(addr: usize, align: usize) -> usize:
+pub align_down(addr: usize, align: usize) -> usize:
   if align <= (1 to usize):
     return addr
   mask = align - (1 to usize)
   return addr & (~mask)
 
 @noalloc
-bit_is_set(word: u64, bit: u64) -> bool:
+pub bit_is_set(word: u64, bit: u64) -> bool:
   return ((word >> bit) & (1 to u64)) != (0 to u64)
 
 @noalloc
-bit_set(word: u64, bit: u64) -> u64:
+pub bit_set(word: u64, bit: u64) -> u64:
   return word | ((1 to u64) << bit)
 
 @noalloc
-bit_clear(word: u64, bit: u64) -> u64:
+pub bit_clear(word: u64, bit: u64) -> u64:
   return word & (~((1 to u64) << bit))
 
 @noalloc
-bit_toggle(word: u64, bit: u64) -> u64:
+pub bit_toggle(word: u64, bit: u64) -> u64:
   return word ^ ((1 to u64) << bit)
+
+# ---- Endianness Byte Decoders on Slice<u8> (Zero-Alloc, Freestanding-Safe) ----
+
+@noalloc
+pub read_u16_le(buf: Slice<u8>, off: int) -> u16:
+  b0 = buf[off] to u16
+  b1 = buf[off + 1] to u16
+  return b0 | (b1 << (8 to u16))
+
+@noalloc
+pub read_u32_le(buf: Slice<u8>, off: int) -> u32:
+  b0 = buf[off] to u32
+  b1 = buf[off + 1] to u32
+  b2 = buf[off + 2] to u32
+  b3 = buf[off + 3] to u32
+  return b0 | (b1 << (8 to u32)) | (b2 << (16 to u32)) | (b3 << (24 to u32))
+
+@noalloc
+pub read_u64_le(buf: Slice<u8>, off: int) -> u64:
+  lo = read_u32_le(buf, off) to u64
+  hi = read_u32_le(buf, off + 4) to u64
+  return lo | (hi << (32 to u64))
+
+@noalloc
+pub read_i64_le(buf: Slice<u8>, off: int) -> int:
+  return read_u64_le(buf, off) to int
+
+@noalloc
+pub read_u16_be(buf: Slice<u8>, off: int) -> u16:
+  b0 = buf[off] to u16
+  b1 = buf[off + 1] to u16
+  return (b0 << (8 to u16)) | b1
+
+@noalloc
+pub read_u32_be(buf: Slice<u8>, off: int) -> u32:
+  b0 = buf[off] to u32
+  b1 = buf[off + 1] to u32
+  b2 = buf[off + 2] to u32
+  b3 = buf[off + 3] to u32
+  return (b0 << (24 to u32)) | (b1 << (16 to u32)) | (b2 << (8 to u32)) | b3
+
+@noalloc
+pub read_u64_be(buf: Slice<u8>, off: int) -> u64:
+  hi = read_u32_be(buf, off) to u64
+  lo = read_u32_be(buf, off + 4) to u64
+  return (hi << (32 to u64)) | lo

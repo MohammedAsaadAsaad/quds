@@ -1,0 +1,23 @@
+# Quds Tier 3 Standard Library — std/process
+# Cross-platform subprocess execution and stdout capture (POSIX + Win32).
+
+extern "C" header "quds_rt.h":
+  quds_proc_run(cmd: String, out_exit_code: Ptr<int>) -> String
+  quds_proc_exec(cmd: String) -> int
+
+pub value class Output:
+  exit_code: int
+  stdout: String
+
+pub run(command: String) -> Output:
+  var code_arr: [int; 1] = [-1]
+  var out = ""
+  unsafe:
+    out = quds_proc_run(command, code_arr.asPtr())
+  return Output(code_arr[0], out)
+
+pub exec(command: String) -> int:
+  var rc = -1
+  unsafe:
+    rc = quds_proc_exec(command)
+  return rc

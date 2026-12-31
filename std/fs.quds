@@ -1,14 +1,141 @@
 # Native Quds Standard Library — std/fs
+# Cross-platform text, binary, directory, and random-access file I/O (POSIX + Win32).
 
 extern "C" header "quds_rt.h":
   quds_fs_is_dir(path: String) -> bool
   quds_fs_list_dir(path: String) -> String
+  quds_fs_mkdir(path: String) -> bool
+  quds_fs_rename(old_path: String, new_path: String) -> bool
+  quds_fs_path_size(path: String) -> int
+  quds_fs_file_open(path: String, mode: int) -> int
+  quds_fs_file_read(handle: int, dst: Ptr<u8>, count: int) -> int
+  quds_fs_file_write(handle: int, src: Ptr<u8>, count: int) -> int
+  quds_fs_file_seek(handle: int, offset: int, whence: int) -> int
+  quds_fs_file_tell(handle: int) -> int
+  quds_fs_file_size(handle: int) -> int
+  quds_fs_file_flush(handle: int) -> bool
+  quds_fs_file_truncate(handle: int, size: int) -> bool
+  quds_fs_file_close(handle: int) -> void
+
+pub const OPEN_READ = 0
+pub const OPEN_RDWR = 1
+pub const OPEN_CREATE = 2
+pub const OPEN_APPEND = 3
+
+pub const SEEK_SET = 0
+pub const SEEK_CUR = 1
+pub const SEEK_END = 2
+
+pub value class File:
+  handle: int
+
+  is_valid() -> bool:
+    return handle > 0
+
+  seek(offset: int, whence: int) -> int:
+    var pos = -1
+    unsafe:
+      pos = quds_fs_file_seek(handle, offset, whence)
+    return pos
+
+  tell() -> int:
+    var pos = -1
+    unsafe:
+      pos = quds_fs_file_tell(handle)
+    return pos
+
+  size() -> int:
+    var sz = -1
+    unsafe:
+      sz = quds_fs_file_size(handle)
+    return sz
+
+  read_bytes(max_count: int) -> List<u8>:
+    var out: List<u8> = []
+    if handle <= 0 or max_count <= 0:
+      return out
+    out.resize(max_count, 0 to u8)
+    var n = 0
+    unsafe:
+      n = quds_fs_file_read(handle, out.asPtr(), max_count)
+    if n < 0:
+      n = 0
+    if n < max_count:
+      out.resize(n, 0 to u8)
+    return out
+
+  read_at(offset: int, count: int) -> List<u8>:
+    if seek(offset, SEEK_SET) < 0:
+      var empty: List<u8> = []
+      return empty
+    return read_bytes(count)
+
+  write_bytes(data: Slice<u8>) -> int:
+    if handle <= 0:
+      return -1
+    if data.length <= 0:
+      return 0
+    var n = -1
+    unsafe:
+      n = quds_fs_file_write(handle, data.asPtr(), data.length)
+    return n
+
+  write_at(offset: int, data: Slice<u8>) -> int:
+    if seek(offset, SEEK_SET) < 0:
+      return -1
+    return write_bytes(data)
+
+  flush() -> bool:
+    var ok = false
+    unsafe:
+      ok = quds_fs_file_flush(handle)
+    return ok
+
+  truncate(new_size: int) -> bool:
+    var ok = false
+    unsafe:
+      ok = quds_fs_file_truncate(handle, new_size)
+    return ok
+
+  close():
+    if handle > 0:
+      unsafe:
+        quds_fs_file_close(handle)
+
+pub open(path: String, mode: int) -> Result<File, String>:
+  var h = -1
+  unsafe:
+    h = quds_fs_file_open(path, mode)
+  if h <= 0:
+    return Error("failed to open file: {path}")
+  return Ok(File(h))
 
 pub read_text(path: String) -> Result<String, String>:
   return fs_read(path)
 
 pub write_text(path: String, content: String) -> Result<bool, String>:
   return fs_write(path, content)
+
+pub read_bytes(path: String) -> Result<List<u8>, String>:
+  f = open(path, OPEN_READ)?
+  sz = f.size()
+  if sz < 0:
+    f.close()
+    return Error("failed to stat file: {path}")
+  var data: List<u8> = []
+  if sz > 0:
+    data = f.read_bytes(sz)
+  f.close()
+  return Ok(data)
+
+pub write_bytes(path: String, data: Slice<u8>) -> Result<int, String>:
+  f = open(path, OPEN_CREATE)?
+  n = f.write_bytes(data)
+  f.flush()
+  f.close()
+  if n < 0:
+    return Error("failed to write bytes: {path}")
+  return Ok(n)
 
 pub file_exists(path: String) -> bool:
   return fs_exists(path)
@@ -21,6 +148,24 @@ pub is_dir(path: String) -> bool:
   unsafe:
     ok = quds_fs_is_dir(path)
   return ok
+
+pub mkdir(path: String) -> bool:
+  var ok = false
+  unsafe:
+    ok = quds_fs_mkdir(path)
+  return ok
+
+pub rename(old_path: String, new_path: String) -> bool:
+  var ok = false
+  unsafe:
+    ok = quds_fs_rename(old_path, new_path)
+  return ok
+
+pub file_size(path: String) -> int:
+  var sz = -1
+  unsafe:
+    sz = quds_fs_path_size(path)
+  return sz
 
 pub list_dir(path: String) -> List<String>:
   var raw = ""

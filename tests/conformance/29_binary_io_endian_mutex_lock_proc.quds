@@ -1,0 +1,127 @@
+use core/mem as mem
+use alloc/buf as buf
+use std/fs as fs
+use std/net as net
+use std/process as proc
+
+class SharedLog:
+  var entries: List<String>
+  var count: int
+  var tag: String
+
+  bump(new_tag: String):
+    count = count + 1
+    tag = new_tag
+
+  get_opt() -> Optional<String>:
+    return tag
+
+worker_push(log: SharedLog, mtx: Mutex, tid: int) -> int:
+  var i = 0
+  while i < 25:
+    mtx.lock()
+    log.entries.add("worker_{tid}_heap_entry_payload_{i}_0123456789")
+    log.bump("worker_{tid}_heap_tag_updated_{i}_0123456789")
+    mtx.unlock()
+    i += 1
+  return 25
+
+echo_once(listener: net.TcpListener) -> int:
+  var n = -1
+  try:
+    c = listener.accept()?
+    c.set_timeout_ms(2000)
+    got = c.recv_bytes(64)
+    c.send_bytes(got.asSlice())?
+    c.close()
+    n = got.length
+  catch e:
+    n = -1
+  return n
+
+main():
+  # 1. core/mem & alloc/buf Endianness + UTF-8 byte conversions
+  var raw: List<u8> = []
+  raw.reserve(64)
+  buf.push_u16_le(raw, 0x1234 to u16)
+  buf.push_u32_le(raw, 0xDEADBEEF to u32)
+  buf.push_u64_le(raw, 0x0102030405060708 to u64)
+  buf.push_str_bytes(raw, "قدس-Quds")
+  sl = raw.asSlice()
+  print mem.read_u16_le(sl, 0) == (0x1234 to u16)
+  print mem.read_u32_le(sl, 2) == (0xDEADBEEF to u32)
+  print mem.read_u64_le(sl, 6) == (0x0102030405060708 to u64)
+  decoded = buf.bytes_to_string(sl.slice(14, sl.length))
+  print decoded
+
+  # 2. List.resize grow & shrink with heap Strings (verifies 0 leaks on shrink)
+  var strs: List<String> = []
+  strs.resize(5, "heap_resized_string_payload_0123456789")
+  print strs.length
+  strs.resize(2, "unused_heap_fill_string_0123456789")
+  print strs.length
+
+  # 3. std/fs binary random-access File I/O + flush + truncate + rename
+  p1 = "/tmp/quds_test29_bin.dat"
+  p2 = "/tmp/quds_test29_bin_renamed.dat"
+  fs.delete_file(p1)
+  fs.delete_file(p2)
+  try:
+    f = fs.open(p1, fs.OPEN_CREATE)?
+    var page: List<u8> = []
+    page.resize(64, 0 to u8)
+    buf.put_u32_le(page, 0, 0x51554453 to u32)
+    buf.put_i64_le(page, 8, 9876543210)
+    f.write_at(0, page.asSlice())
+    f.write_at(128, raw.asSlice())
+    f.flush()
+    print f.size()
+    hdr = f.read_at(0, 16)
+    print mem.read_u32_le(hdr.asSlice(), 0) == (0x51554453 to u32)
+    print mem.read_i64_le(hdr.asSlice(), 8)
+    tail = f.read_at(128, raw.length)
+    print tail.length == raw.length
+    f.truncate(64)
+    print f.size()
+    f.close()
+  catch e:
+    print e
+
+  print fs.rename(p1, p2)
+  print fs.file_size(p2)
+  fs.delete_file(p2)
+
+  # 4. Multi-threaded Mutex.lock/unlock protecting shared heap class + List<String> + bare field assign + ??
+  var empty_entries: List<String> = []
+  log = SharedLog(empty_entries, 0, "init_heap_tag_0123456789")
+  mtx = Mutex(0)
+  task_group g:
+    g.spawn(capture(log, mtx) () -> int => worker_push(log, mtx, 1))
+    g.spawn(capture(log, mtx) () -> int => worker_push(log, mtx, 2))
+    g.spawn(capture(log, mtx) () -> int => worker_push(log, mtx, 3))
+    g.spawn(capture(log, mtx) () -> int => worker_push(log, mtx, 4))
+  print log.entries.length
+  print log.count
+  latest_tag = log.get_opt() ?? ""
+  print latest_tag.startsWith("worker_")
+
+  # 5. std/net raw byte TCP loopback + timeout
+  try:
+    listener = net.tcp_listen("127.0.0.1", 0)?
+    port = listener.local_port()
+    srv = spawn capture(listener) () -> int => echo_once(listener)
+    cli = net.tcp_connect("127.0.0.1", port)?
+    cli.set_timeout_ms(2000)
+    cli.send_bytes(raw.asSlice())?
+    echoed = cli.recv_bytes(64)
+    cli.close()
+    print echoed.length == raw.length
+    print srv.join() == raw.length
+    listener.close()
+  catch e:
+    print e
+
+  # 6. std/process run & stdout capture
+  res = proc.run("echo quds_proc_ok")
+  print res.exit_code
+  print res.stdout.trim()

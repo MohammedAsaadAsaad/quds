@@ -263,6 +263,8 @@ typedef enum QudsBuiltinMethod {
     BM_MUTEX_GET,
     BM_MUTEX_SET,
     BM_MUTEX_ADD,
+    BM_MUTEX_LOCK,
+    BM_MUTEX_UNLOCK,
     BM_CHAN_NEW,
     BM_CHAN_SEND,
     BM_CHAN_RECV,
@@ -274,7 +276,10 @@ typedef enum QudsBuiltinMethod {
     BM_LIST_REMOVE_AT,
     BM_LIST_POP,
     BM_LIST_CLEAR,
+    BM_LIST_RESIZE,
+    BM_LIST_RESERVE,
     BM_LIST_AS_SLICE,
+    BM_LIST_AS_PTR,
     BM_ARR_AS_PTR,
     BM_ARR_AS_SLICE,
     BM_SLICE_SUB,
@@ -516,6 +521,7 @@ struct QudsStmt {
             bool is_perceus_string_reuse;
             uint32_t sym_id;
             bool target_is_mut_param;
+            bool target_is_class_field;
             QudsType resolved_type;
             QudsMemTier mem_tier;
         } binding;

@@ -33,6 +33,30 @@ void quds_kprint(const char *data, size_t len);
 #define QUDS_WEAK
 #endif
 
+static inline QUDS_UNUSED void quds_rc_inc(uint32_t *rc) {
+#if !defined(QUDS_FREESTANDING) && (defined(__GNUC__) || defined(__clang__))
+    __atomic_fetch_add(rc, 1U, __ATOMIC_RELAXED);
+#else
+    (*rc)++;
+#endif
+}
+
+static inline QUDS_UNUSED uint32_t quds_rc_dec(uint32_t *rc) {
+#if !defined(QUDS_FREESTANDING) && (defined(__GNUC__) || defined(__clang__))
+    return __atomic_sub_fetch(rc, 1U, __ATOMIC_ACQ_REL);
+#else
+    return --(*rc);
+#endif
+}
+
+static inline QUDS_UNUSED uint32_t quds_rc_load(const uint32_t *rc) {
+#if !defined(QUDS_FREESTANDING) && (defined(__GNUC__) || defined(__clang__))
+    return __atomic_load_n(rc, __ATOMIC_ACQUIRE);
+#else
+    return *rc;
+#endif
+}
+
 /* =========================================================================
  * Allocation Tracking & Memory Metrics
  * ========================================================================= */
@@ -411,6 +435,8 @@ void quds_mutex_release(QudsMutex m);
 int64_t quds_mutex_get(QudsMutex m);
 void quds_mutex_set(QudsMutex m, int64_t val);
 int64_t quds_mutex_add(QudsMutex m, int64_t delta);
+void quds_mutex_lock(QudsMutex m);
+void quds_mutex_unlock(QudsMutex m);
 
 typedef struct QudsChannelData QudsChannelData;
 typedef struct QudsChannel {
@@ -458,6 +484,8 @@ QudsString quds_cli_arg(int64_t idx);
 int64_t quds_str_byte_at(const char *file, uint32_t line, QudsString s, int64_t idx);
 QudsString quds_str_slice(QudsString s, int64_t start, int64_t end);
 QudsString quds_str_from_byte(int64_t b);
+QudsString quds_str_from_raw(const uint8_t *data, int64_t byte_len);
+int64_t quds_str_copy_bytes(QudsString s, uint8_t *dst, int64_t max_len);
 int64_t quds_str_index_of(QudsString s, QudsString sub, int64_t from);
 int64_t quds_str_last_index_of(QudsString s, QudsString sub);
 QudsString quds_str_replace(QudsString s, QudsString old_s, QudsString new_s);
@@ -473,8 +501,22 @@ bool quds_fs_exists(QudsString path);
 bool quds_fs_remove(QudsString path);
 bool quds_fs_is_dir(QudsString path);
 QudsString quds_fs_list_dir(QudsString path);
+bool quds_fs_mkdir(QudsString path);
+bool quds_fs_rename(QudsString old_path, QudsString new_path);
+int64_t quds_fs_path_size(QudsString path);
 
-/* Hosted OS Essentials: Time, Environment, Console I/O, TCP/UDP Networking */
+/* Random-access binary file handles (cross-platform POSIX + Win32) */
+int64_t quds_fs_file_open(QudsString path, int64_t mode);
+int64_t quds_fs_file_read(int64_t handle, uint8_t *dst, int64_t count);
+int64_t quds_fs_file_write(int64_t handle, const uint8_t *src, int64_t count);
+int64_t quds_fs_file_seek(int64_t handle, int64_t offset, int64_t whence);
+int64_t quds_fs_file_tell(int64_t handle);
+int64_t quds_fs_file_size(int64_t handle);
+bool quds_fs_file_flush(int64_t handle);
+bool quds_fs_file_truncate(int64_t handle, int64_t size);
+void quds_fs_file_close(int64_t handle);
+
+/* Hosted OS Essentials: Time, Environment, Console I/O, TCP/UDP Networking, Process */
 int64_t quds_time_monotonic_ms(void);
 int64_t quds_time_monotonic_ns(void);
 int64_t quds_time_unix_sec(void);
@@ -495,10 +537,16 @@ int64_t quds_net_tcp_accept(int64_t listener_fd);
 int64_t quds_net_tcp_connect(QudsString host, int64_t port);
 int64_t quds_net_tcp_send(int64_t fd, QudsString data);
 QudsString quds_net_tcp_recv(int64_t fd, int64_t max_bytes);
+int64_t quds_net_tcp_send_raw(int64_t fd, const uint8_t *src, int64_t len);
+int64_t quds_net_tcp_recv_raw(int64_t fd, uint8_t *dst, int64_t max_len);
+bool quds_net_set_timeout_ms(int64_t fd, int64_t ms);
 int64_t quds_net_udp_bind(QudsString host, int64_t port);
 int64_t quds_net_udp_send_to(int64_t fd, QudsString host, int64_t port, QudsString data);
 QudsString quds_net_udp_recv(int64_t fd, int64_t max_bytes);
 void quds_net_close(int64_t fd);
+
+QudsString quds_proc_run(QudsString cmd, int64_t *out_exit_code);
+int64_t quds_proc_exec(QudsString cmd);
 #endif
 
 #endif /* QUDS_RT_H */
