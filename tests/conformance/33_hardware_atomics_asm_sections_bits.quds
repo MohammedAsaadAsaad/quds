@@ -1,0 +1,159 @@
+# Conformance: Hardware & Driver Primitives
+# Tests core/bits, core/atomic (AtomicU32/U64/Bool, SpinLock, fences, cpu_relax),
+# Ptr<T> atomics, unsafe inline asm(...), and @section / @used / @noinline / @naked / @export globals.
+
+use core/bits as bits
+use core/atomic as atom
+
+@section(".rodata.quds_hw_hdr")
+@used
+const HW_HEADER_MAGIC: u32 = 0x51554453 to u32
+
+@export("quds_hw_shared_reg")
+@align(64)
+static var hw_shared_reg: u64 = 77 to u64
+
+static var g_atomic_u64: atom.AtomicU64 = atom.AtomicU64(0 to u64)
+static var g_spin_lock: atom.SpinLock = atom.SpinLock(0 to u32)
+static var g_guarded_sum: u64 = 0 to u64
+
+@noinline
+@noalloc
+@used
+hw_noinline_add(a: u64, b: u64) -> u64:
+  return a + b
+
+@naked
+@noalloc
+@export("quds_naked_const")
+naked_const() -> u64:
+  unsafe:
+    asm("movq $1234, %rax\n\tret")
+
+@noalloc
+test_bits() -> bool:
+  var ok = true
+  if bits.clz32(0 to u32) != (32 to u32): ok = false
+  if bits.clz32(1 to u32) != (31 to u32): ok = false
+  if bits.clz32(0x80000000 to u32) != (0 to u32): ok = false
+  if bits.clz64(0 to u64) != (64 to u32): ok = false
+  if bits.clz64((1 to u64) << (40 to u64)) != (23 to u32): ok = false
+
+  if bits.ctz32(0 to u32) != (32 to u32): ok = false
+  if bits.ctz32(8 to u32) != (3 to u32): ok = false
+  if bits.ctz64(0 to u64) != (64 to u32): ok = false
+  if bits.ctz64((1 to u64) << (48 to u64)) != (48 to u32): ok = false
+
+  if bits.popcnt32(0 to u32) != (0 to u32): ok = false
+  if bits.popcnt32(0xF0F0F0F0 to u32) != (16 to u32): ok = false
+  if bits.popcnt64(0xFFFF00000000FFFF to u64) != (32 to u32): ok = false
+
+  if bits.rotl32(0x12345678 to u32, 8 to u32) != (0x34567812 to u32): ok = false
+  if bits.rotr32(0x12345678 to u32, 8 to u32) != (0x78123456 to u32): ok = false
+  if bits.rotl32(0xAABBCCDD to u32, 0 to u32) != (0xAABBCCDD to u32): ok = false
+  if bits.rotl64(0x0123456789ABCDEF to u64, 16 to u32) != (0x456789ABCDEF0123 to u64): ok = false
+  if bits.rotr64(0x0123456789ABCDEF to u64, 16 to u32) != (0xCDEF0123456789AB to u64): ok = false
+  if bits.rotr64(0x1122334455667788 to u64, 64 to u32) != (0x1122334455667788 to u64): ok = false
+
+  if bits.bswap16(0x1234 to u16) != (0x3412 to u16): ok = false
+  if bits.bswap32(0x12345678 to u32) != (0x78563412 to u32): ok = false
+  if bits.bswap64(0x0123456789ABCDEF to u64) != (0xEFCDAB8967452301 to u64): ok = false
+
+  # Simulated 64-bit hardware page-table/device register bitfields
+  var reg: u64 = 0 to u64
+  reg = bits.bit_insert(reg, 0x15 to u64, 0 to u32, 5 to u32)
+  reg = bits.bit_insert(reg, 0x3A to u64, 12 to u32, 6 to u32)
+  reg = bits.bit_insert(reg, 0x7 to u64, 60 to u32, 3 to u32)
+  if bits.bit_extract(reg, 0 to u32, 5 to u32) != (0x15 to u64): ok = false
+  if bits.bit_extract(reg, 12 to u32, 6 to u32) != (0x3A to u64): ok = false
+  if bits.bit_extract(reg, 60 to u32, 3 to u32) != (0x7 to u64): ok = false
+
+  if bits.lowest_set_bit(0x38 to u64) != (0x08 to u64): ok = false
+  if bits.clear_lowest_bit(0x38 to u64) != (0x30 to u64): ok = false
+  if bits.next_power_of_two(1 to u64) != (1 to u64): ok = false
+  if bits.next_power_of_two(1000 to u64) != (1024 to u64): ok = false
+  return ok
+
+@noalloc
+test_atomics_single() -> bool:
+  var ok = true
+  var a32 = atom.atomic_u32_new(10 to u32)
+  if atom.atomic_load_u32(a32) != (10 to u32): ok = false
+  if atom.atomic_fetch_add_u32(a32, 5 to u32) != (10 to u32): ok = false
+  if atom.atomic_fetch_sub_u32(a32, 3 to u32) != (15 to u32): ok = false
+  if atom.atomic_fetch_or_u32(a32, 0x30 to u32) != (12 to u32): ok = false
+  if atom.atomic_fetch_and_u32(a32, 0x0F to u32) != (0x3C to u32): ok = false
+  if atom.atomic_fetch_xor_u32(a32, 0x05 to u32) != (0x0C to u32): ok = false
+  if atom.atomic_swap_u32(a32, 100 to u32) != (0x09 to u32): ok = false
+  if atom.atomic_cas_u32(a32, 99 to u32, 200 to u32): ok = false
+  if not atom.atomic_cas_u32(a32, 100 to u32, 200 to u32): ok = false
+  if atom.atomic_load_acquire_u32(a32) != (200 to u32): ok = false
+  atom.atomic_store_release_u32(a32, 300 to u32)
+  if atom.atomic_load_relaxed_u32(a32) != (300 to u32): ok = false
+
+  var ab = atom.atomic_bool_new(false)
+  if atom.atomic_load_bool(ab): ok = false
+  if atom.atomic_swap_bool(ab, true): ok = false
+  if not atom.atomic_cas_bool(ab, true, false): ok = false
+  if atom.atomic_load_bool(ab): ok = false
+
+  var lk = atom.spin_lock_new()
+  if not atom.spin_try_lock(lk): ok = false
+  if atom.spin_try_lock(lk): ok = false
+  if not atom.spin_is_locked(lk): ok = false
+  atom.spin_unlock(lk)
+  if atom.spin_is_locked(lk): ok = false
+
+  atom.fence_acquire()
+  atom.fence_release()
+  atom.fence_acq_rel()
+  atom.fence_seq_cst()
+  atom.compiler_fence()
+  atom.cpu_relax()
+  return ok
+
+@noalloc
+test_inline_asm() -> u64:
+  var res: u64 = 0 to u64
+  var a: u64 = 25 to u64
+  var b: u64 = 17 to u64
+  var x: u64 = 100 to u64
+  var y: u64 = 200 to u64
+  unsafe:
+    asm("nop")
+    asm("movq %1, %0\n\taddq %2, %0", out("=&r", res), in("r", a), in("r", b), clobber("cc"))
+    asm("xchgq %0, %1", out("+r", x), out("+r", y))
+  # res = 42, x = 200, y = 100 -> 42 + 200 - 100 = 142
+  return res + x - y
+
+@noalloc
+hw_worker() -> int:
+  for i in 0..<250:
+    atom.atomic_fetch_add_u64(g_atomic_u64, 1 to u64)
+    atom.spin_lock(g_spin_lock)
+    g_guarded_sum = g_guarded_sum + (1 to u64)
+    atom.spin_unlock(g_spin_lock)
+  return 250
+
+main():
+  print test_bits()
+  print test_atomics_single()
+  print test_inline_asm()
+
+  # Verify @section/@used const, @export/@align static var, @noinline, @naked
+  print HW_HEADER_MAGIC
+  hw_shared_reg = hw_shared_reg + (23 to u64)
+  print hw_shared_reg
+  print hw_noinline_add(19 to u64, 23 to u64)
+  print naked_const()
+
+  # Multi-threaded stress test: 4 threads concurrently updating AtomicU64 and SpinLock-guarded static var
+  atom.atomic_store_u64(g_atomic_u64, 0 to u64)
+  g_guarded_sum = 0 to u64
+  task_group grp:
+    grp.spawn(capture() () -> int => hw_worker())
+    grp.spawn(capture() () -> int => hw_worker())
+    grp.spawn(capture() () -> int => hw_worker())
+    grp.spawn(capture() () -> int => hw_worker())
+  print atom.atomic_load_u64(g_atomic_u64)
+  print g_guarded_sum

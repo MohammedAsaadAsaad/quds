@@ -322,6 +322,25 @@ typedef enum QudsBuiltinMethod {
     BM_PTR_VOLATILE_WRITE,
     BM_PTR_OFFSET,
     BM_PTR_IS_NULL,
+    BM_PTR_ATOMIC_LOAD,
+    BM_PTR_ATOMIC_LOAD_ACQ,
+    BM_PTR_ATOMIC_LOAD_RELAXED,
+    BM_PTR_ATOMIC_STORE,
+    BM_PTR_ATOMIC_STORE_REL,
+    BM_PTR_ATOMIC_STORE_RELAXED,
+    BM_PTR_ATOMIC_SWAP,
+    BM_PTR_ATOMIC_FETCH_ADD,
+    BM_PTR_ATOMIC_FETCH_SUB,
+    BM_PTR_ATOMIC_FETCH_AND,
+    BM_PTR_ATOMIC_FETCH_OR,
+    BM_PTR_ATOMIC_FETCH_XOR,
+    BM_PTR_ATOMIC_CAS,
+    BM_FENCE_ACQUIRE,
+    BM_FENCE_RELEASE,
+    BM_FENCE_ACQ_REL,
+    BM_FENCE_SEQ_CST,
+    BM_COMPILER_FENCE,
+    BM_CPU_RELAX,
     BM_ADDR_OF,
     BM_SIZE_OF,
     BM_ALIGN_OF
@@ -508,11 +527,18 @@ typedef enum QudsStmtKind {
     STMT_USING_ARENA,
     STMT_TASK_GROUP,
     STMT_UNSAFE,
+    STMT_ASM,
     STMT_TRY_CATCH,
     STMT_PRINT,
     STMT_PANIC,
     STMT_EXPR
 } QudsStmtKind;
+
+typedef struct QudsAsmOperand {
+    QudsStrView constraint;
+    QudsExpr *expr;
+    QudsSpan span;
+} QudsAsmOperand;
 
 typedef enum QudsAssignOp {
     ASSIGN_EQ = 0,
@@ -618,6 +644,15 @@ struct QudsStmt {
             QudsBlock body;
         } unsafe_stmt;
         struct {
+            QudsStrView tmpl;
+            QudsAsmOperand *outputs;
+            size_t output_count;
+            QudsAsmOperand *inputs;
+            size_t input_count;
+            QudsStrView *clobbers;
+            size_t clobber_count;
+        } asm_stmt;
+        struct {
             QudsBlock try_body;
             QudsStrView err_name;
             uint32_t err_sym_id;
@@ -651,10 +686,14 @@ struct QudsFuncDecl {
     bool is_async;
     bool is_extern;
     bool is_export;
+    bool is_naked;
+    bool is_used;
+    bool is_noinline;
     bool is_pub;
     bool is_private;
     uint32_t mod_id;
     QudsStrView export_name;
+    QudsStrView section_name;
     bool is_signature_only;
     bool is_checked;
     QudsExpr *expr_body;
@@ -832,6 +871,10 @@ struct QudsConstDecl {
     uint32_t sym_id;
     bool is_static_var; /* true for `static var` mutable module storage */
     size_t align_bytes; /* optional @align(N) */
+    QudsStrView section_name; /* optional @section("...") */
+    bool is_used;       /* optional @used */
+    bool is_export;     /* optional @export("...") */
+    QudsStrView export_name;
     bool is_pub;
     bool is_private;
     uint32_t mod_id;

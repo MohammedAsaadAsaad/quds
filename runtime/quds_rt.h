@@ -28,10 +28,65 @@ void quds_kprint(const char *data, size_t len);
 #if defined(__GNUC__) || defined(__clang__)
 #define QUDS_UNUSED __attribute__((unused))
 #define QUDS_WEAK __attribute__((weak))
+#define QUDS_USED __attribute__((used))
+#define QUDS_NOINLINE __attribute__((noinline))
+#define QUDS_NAKED __attribute__((naked))
+#define QUDS_SECTION(s) __attribute__((section(s)))
 #else
 #define QUDS_UNUSED
 #define QUDS_WEAK
+#define QUDS_USED
+#define QUDS_NOINLINE
+#define QUDS_NAKED
+#define QUDS_SECTION(s)
 #endif
+
+static inline QUDS_UNUSED void quds_cpu_relax(void) {
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__riscv)
+    __asm__ volatile("nop" ::: "memory");
+#else
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+#endif
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define QUDS_DEFINE_ATOMIC_CAS(suffix, ctype)                                                      \
+    static inline QUDS_UNUSED bool quds_atomic_cas_##suffix(ctype *ptr, ctype expected,            \
+                                                            ctype desired) {                       \
+        ctype exp_copy = expected;                                                                 \
+        return __atomic_compare_exchange_n(ptr, &exp_copy, desired, 0, __ATOMIC_SEQ_CST,           \
+                                           __ATOMIC_SEQ_CST);                                      \
+    }
+#else
+#define QUDS_DEFINE_ATOMIC_CAS(suffix, ctype)                                                      \
+    static inline QUDS_UNUSED bool quds_atomic_cas_##suffix(ctype *ptr, ctype expected,            \
+                                                            ctype desired) {                       \
+        if (*ptr == expected) {                                                                    \
+            *ptr = desired;                                                                        \
+            return true;                                                                           \
+        }                                                                                          \
+        return false;                                                                              \
+    }
+#endif
+
+QUDS_DEFINE_ATOMIC_CAS(bool, bool)
+QUDS_DEFINE_ATOMIC_CAS(i8, int8_t)
+QUDS_DEFINE_ATOMIC_CAS(i16, int16_t)
+QUDS_DEFINE_ATOMIC_CAS(i32, int32_t)
+QUDS_DEFINE_ATOMIC_CAS(i64, int64_t)
+QUDS_DEFINE_ATOMIC_CAS(u8, uint8_t)
+QUDS_DEFINE_ATOMIC_CAS(u16, uint16_t)
+QUDS_DEFINE_ATOMIC_CAS(u32, uint32_t)
+QUDS_DEFINE_ATOMIC_CAS(u64, uint64_t)
+QUDS_DEFINE_ATOMIC_CAS(isize, ptrdiff_t)
+QUDS_DEFINE_ATOMIC_CAS(usize, size_t)
+#undef QUDS_DEFINE_ATOMIC_CAS
 
 static inline QUDS_UNUSED void quds_rc_inc(uint32_t *rc) {
 #if !defined(QUDS_FREESTANDING) && (defined(__GNUC__) || defined(__clang__))

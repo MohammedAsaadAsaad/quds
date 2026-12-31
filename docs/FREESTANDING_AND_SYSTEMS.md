@@ -20,19 +20,23 @@ Passing `--freestanding` (or setting `freestanding = true` in `quds.toml` `[buil
 
 | Feature | Syntax | Safety | Purpose |
 | :--- | :--- | :--- | :--- |
-| **C-ABI Export** | `@export` / `@export("kmain")` | Safe | Emits external unmangled C symbol (`void kmain(void)`) for bootloaders, ISRs, and native C-ABI callers |
-| **Packed Struct** | `@packed value class GdtEntry:` | Safe | Emits `__attribute__((packed))` for exact hardware/wire layout |
-| **Aligned Struct** | `@align(4096) value class Page:` | Safe | Emits `__attribute__((aligned(4096)))` for page tables, cache lines, DMA |
+| **C-ABI Export** | `@export` / `@export("kmain")` | Safe | Emits external unmangled C symbol on functions, `static var`, or `const` for bootloaders, ISRs, and native C-ABI callers |
+| **Linker Section** | `@section(".rodata.boot")` | Safe | Places functions, constants, or `static var` into an exact ELF/PE linker section (kept by tree shaking) |
+| **Naked / Used / Noinline** | `@naked`, `@used`, `@noinline` | Safe | Prologue-free ISR/context-switch stubs, linker-retained symbols, and explicit non-inlining |
+| **Packed & Aligned Layout** | `@packed`, `@align(4096)` | Safe | Exact hardware/wire layout, page-aligned descriptors, cache-line alignment, and DMA buffers |
 | **Compile-Time Layout** | `size_of<T>()`, `align_of<T>()` | Safe | Returns `usize` compile-time `sizeof` / `_Alignof` |
-| **No-Allocation Guard** | `@noalloc` | Safe | Statically rejects heap allocations (`E251`) in ISRs and early boot paths |
+| **No-Allocation Guard** | `@noalloc` | Safe | Statically rejects heap allocations (`E251`) in ISRs, drivers, and early boot paths |
 | **Raw Pointers** | `Ptr<T>`, `addr_of(x)`, `addr to Ptr<u16>` | `unsafe:` (`E261` outside) | Direct physical/virtual address manipulation |
 | **Dereference & Offset** | `p.read()`, `p.write(v)`, `p.offset(n)` | `unsafe:` (`E261` outside) | Typed memory loads, stores, and pointer arithmetic |
 | **Volatile MMIO** | `p.volatile_read()`, `p.volatile_write(v)` | `unsafe:` (`E261` outside) | Emits `*(volatile T *)` so the optimizer never elides hardware register / VGA / MMIO accesses |
+| **Inline Assembly** | `asm("outb %0, %1", in("a", v), in("Nd", p))` | `unsafe:` (`E261` outside) | Direct CPU instructions (port I/O, `cli`/`sti`, `hlt`, `rdtsc`, MSR/CR registers) with `out(...)`, `in(...)`, `clobber(...)` |
+| **Hardware Atomics & Fences** | `Ptr.atomic_*`, `core/atomic` (`AtomicU32/U64/Bool`, `SpinLock`, `fence_*`, `cpu_relax`) | Raw `Ptr` in `unsafe:`; `core/atomic` Safe | Lock-free multi-core synchronization, DMA/MMIO memory barriers, and zero-OS TTAS spinlocks |
+| **Bit & Register Helpers** | `core/bits` (`clz`, `ctz`, `popcnt`, `rotl/rotr`, `bswap`, `bit_extract/bit_insert`) | Safe | Zero-dependency, `@noalloc` bitfield and register manipulation |
 | **Null Check** | `p.is_null()` | Safe | Tests `p == NULL` |
 
 ## 3. Bare-Metal `quds.toml` Example
 
-See the complete runnable example in [`examples/baremetal_kernel/`](../examples/baremetal_kernel/):
+See the complete runnable example in [`examples/baremetal_kernel/`](../examples/baremetal_kernel/) (zero C source files — port I/O, VGA MMIO, SpinLock, and page-table bitfields are all written in pure Quds):
 
 ```toml
 [package]
@@ -45,8 +49,6 @@ freestanding = true
 opt = "release"
 cycle_check = false
 linker_script = "native/linker.ld"
-include_dirs = ["native"]
-c_sources = ["native/io.c"]
 asm_sources = ["native/boot.S"]
 cflags = ["-fno-stack-protector", "-fno-pic", "-fno-pie"]
 ldflags = ["-no-pie", "-Wl,--build-id=none"]

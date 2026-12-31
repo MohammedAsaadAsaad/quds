@@ -1,0 +1,6 @@
+# Negative test: writing asm out(...) into an immutable binding must fail with E223
+main():
+  imm: u64 = 0 to u64
+  unsafe:
+    asm("movq $1, %0", out("=r", imm))
+  print imm

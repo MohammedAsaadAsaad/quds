@@ -1,10 +1,12 @@
-# Minimal Freestanding Bare-Metal OS Kernel in Native Quds
-# Zero libc, zero pthread, zero OS runtime, 100% @noalloc!
+# Minimal Freestanding Bare-Metal OS Kernel in Pure Native Quds
+# Zero libc, zero C helper files, zero pthread, zero OS runtime, 100% @noalloc!
 
-extern "C" header "io.h":
-  k_outb(port: u16, val: u8) -> void
-  k_inb(port: u16) -> u8
-  k_halt() -> void
+use core/atomic as atom
+use core/bits as bits
+
+@section(".rodata.quds_kernel_meta")
+@used
+const KERNEL_ABI_MAGIC: u32 = 0x51554453 to u32
 
 @packed
 value class VgaCell:
@@ -25,10 +27,33 @@ value class PageFrameHeader:
   phys_addr: u64
   flags: u64
 
+static var k_uart_lock: atom.SpinLock = atom.SpinLock(0 to u32)
+static var k_boot_ticks: atom.AtomicU64 = atom.AtomicU64(0 to u64)
+
+@noalloc
+port_outb(port: u16, val: u8):
+  unsafe:
+    asm("outb %0, %1", in("a", val), in("Nd", port))
+
+@noalloc
+port_inb(port: u16) -> u8:
+  var res: u8 = 0 to u8
+  unsafe:
+    asm("inb %1, %0", out("=a", res), in("Nd", port))
+  return res
+
+@noalloc
+cpu_halt():
+  unsafe:
+    asm("cli")
+    asm("hlt")
+
 @noalloc
 serial_write_byte(b: u8):
-  unsafe:
-    k_outb(0x3F8 to u16, b)
+  atom.spin_lock(k_uart_lock)
+  port_outb(0x3F8 to u16, b)
+  atom.fence_release()
+  atom.spin_unlock(k_uart_lock)
 
 @noalloc
 vga_put_cell(index: int, ch: u8, color: u8):
@@ -45,6 +70,12 @@ kmain() -> u64:
   gdt_sz = size_of<GdtEntry>()
   pg_align = align_of<PageFrameHeader>()
 
+  # Build a hardware page-table entry via core/bits and record boot tick atomically
+  var pte: u64 = 0 to u64
+  pte = bits.bit_insert(pte, 0x3 to u64, 0 to u32, 2 to u32)
+  pte = bits.bit_insert(pte, 0x100 to u64, 12 to u32, 12 to u32)
+  atom.atomic_fetch_add_u64(k_boot_ticks, 1 to u64)
+
   # Write "QUDS" to VGA text buffer at physical address 0xB8000
   color: u8 = 0x0F to u8
   vga_put_cell(0, 81 to u8, color)
@@ -52,9 +83,11 @@ kmain() -> u64:
   vga_put_cell(2, 68 to u8, color)
   vga_put_cell(3, 83 to u8, color)
 
-  # Echo "OK\n" to COM1 serial port
+  # Echo "OK\n" to COM1 serial port using pure-Quds inline asm + SpinLock
   serial_write_byte(79 to u8)
   serial_write_byte(75 to u8)
   serial_write_byte(10 to u8)
 
-  return (vga_sz to u64) + (gdt_sz to u64) + (pg_align to u64)
+  ticks = atom.atomic_load_acquire_u64(k_boot_ticks)
+  status = port_inb(0x3FD to u16) to u64
+  return (vga_sz to u64) + (gdt_sz to u64) + (pg_align to u64) + ticks + (KERNEL_ABI_MAGIC to u64) + (pte & (0xFF to u64)) + status

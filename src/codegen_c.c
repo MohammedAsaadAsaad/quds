@@ -1345,6 +1345,10 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             } else if (is_sm_var(em, e->as.ident.sym_id)) {
                 quds_buf_appendf(em->out, "sm->quds_v_%.*s_%u",
                                  (int)e->as.ident.name.len, e->as.ident.name.data, e->as.ident.sym_id);
+            } else if (e->as.ident.resolved_const && e->as.ident.resolved_const->is_export) {
+                const QudsConstDecl *cd = e->as.ident.resolved_const;
+                QudsStrView ename = cd->export_name.len ? cd->export_name : cd->name;
+                quds_buf_appendf(em->out, "%.*s", (int)ename.len, ename.data);
             } else {
                 quds_buf_appendf(em->out, "quds_v_%.*s_%u",
                                  (int)e->as.ident.name.len, e->as.ident.name.data, e->as.ident.sym_id);
@@ -1473,7 +1477,12 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
         case EXPR_FIELD:
             if (e->as.field.resolved_const) {
                 const QudsConstDecl *cd = e->as.field.resolved_const;
-                quds_buf_appendf(em->out, "quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
+                if (cd->is_export) {
+                    QudsStrView ename = cd->export_name.len ? cd->export_name : cd->name;
+                    quds_buf_appendf(em->out, "%.*s", (int)ename.len, ename.data);
+                } else {
+                    quds_buf_appendf(em->out, "quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
+                }
                 break;
             }
             switch (e->as.field.builtin_prop) {
@@ -1592,6 +1601,104 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_append(em->out, ") + (ptrdiff_t)(");
                 emit_expr(em, e->as.call.args[0].value);
                 quds_buf_append(em->out, "))");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_PTR_ATOMIC_LOAD ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_LOAD_ACQ ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_LOAD_RELAXED) {
+                const char *ord = "__ATOMIC_SEQ_CST";
+                if (e->as.call.builtin_method == BM_PTR_ATOMIC_LOAD_ACQ) ord = "__ATOMIC_ACQUIRE";
+                else if (e->as.call.builtin_method == BM_PTR_ATOMIC_LOAD_RELAXED) ord = "__ATOMIC_RELAXED";
+                quds_buf_append(em->out, "__atomic_load_n((");
+                emit_expr(em, e->as.call.method_receiver);
+                quds_buf_appendf(em->out, "), %s)", ord);
+                break;
+            }
+            if (e->as.call.builtin_method == BM_PTR_ATOMIC_STORE ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_STORE_REL ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_STORE_RELAXED) {
+                const char *ord = "__ATOMIC_SEQ_CST";
+                if (e->as.call.builtin_method == BM_PTR_ATOMIC_STORE_REL) ord = "__ATOMIC_RELEASE";
+                else if (e->as.call.builtin_method == BM_PTR_ATOMIC_STORE_RELAXED) ord = "__ATOMIC_RELAXED";
+                quds_buf_append(em->out, "__atomic_store_n((");
+                emit_expr(em, e->as.call.method_receiver);
+                quds_buf_append(em->out, "), (");
+                emit_expr_as(em, e->as.call.args[0].value, *e->as.call.method_receiver->type.elem);
+                quds_buf_appendf(em->out, "), %s)", ord);
+                break;
+            }
+            if (e->as.call.builtin_method == BM_PTR_ATOMIC_SWAP) {
+                quds_buf_append(em->out, "__atomic_exchange_n((");
+                emit_expr(em, e->as.call.method_receiver);
+                quds_buf_append(em->out, "), (");
+                emit_expr_as(em, e->as.call.args[0].value, *e->as.call.method_receiver->type.elem);
+                quds_buf_append(em->out, "), __ATOMIC_SEQ_CST)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_ADD ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_SUB ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_AND ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_OR ||
+                e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_XOR) {
+                const char *op = "__atomic_fetch_add";
+                if (e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_SUB) op = "__atomic_fetch_sub";
+                else if (e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_AND) op = "__atomic_fetch_and";
+                else if (e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_OR) op = "__atomic_fetch_or";
+                else if (e->as.call.builtin_method == BM_PTR_ATOMIC_FETCH_XOR) op = "__atomic_fetch_xor";
+                quds_buf_appendf(em->out, "%s((", op);
+                emit_expr(em, e->as.call.method_receiver);
+                quds_buf_append(em->out, "), (");
+                emit_expr_as(em, e->as.call.args[0].value, *e->as.call.method_receiver->type.elem);
+                quds_buf_append(em->out, "), __ATOMIC_SEQ_CST)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_PTR_ATOMIC_CAS) {
+                const char *sfx = "u64";
+                switch (e->as.call.method_receiver->type.elem->kind) {
+                    case TY_BOOL: sfx = "bool"; break;
+                    case TY_I8: sfx = "i8"; break;
+                    case TY_I16: sfx = "i16"; break;
+                    case TY_I32: sfx = "i32"; break;
+                    case TY_I64: sfx = "i64"; break;
+                    case TY_U8: sfx = "u8"; break;
+                    case TY_U16: sfx = "u16"; break;
+                    case TY_U32: sfx = "u32"; break;
+                    case TY_U64: sfx = "u64"; break;
+                    case TY_ISIZE: sfx = "isize"; break;
+                    case TY_USIZE: sfx = "usize"; break;
+                    default: break;
+                }
+                quds_buf_appendf(em->out, "quds_atomic_cas_%s((", sfx);
+                emit_expr(em, e->as.call.method_receiver);
+                quds_buf_append(em->out, "), (");
+                emit_expr_as(em, e->as.call.args[0].value, *e->as.call.method_receiver->type.elem);
+                quds_buf_append(em->out, "), (");
+                emit_expr_as(em, e->as.call.args[1].value, *e->as.call.method_receiver->type.elem);
+                quds_buf_append(em->out, "))");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FENCE_ACQUIRE) {
+                quds_buf_append(em->out, "__atomic_thread_fence(__ATOMIC_ACQUIRE)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FENCE_RELEASE) {
+                quds_buf_append(em->out, "__atomic_thread_fence(__ATOMIC_RELEASE)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FENCE_ACQ_REL) {
+                quds_buf_append(em->out, "__atomic_thread_fence(__ATOMIC_ACQ_REL)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_FENCE_SEQ_CST) {
+                quds_buf_append(em->out, "__atomic_thread_fence(__ATOMIC_SEQ_CST)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_COMPILER_FENCE) {
+                quds_buf_append(em->out, "__atomic_signal_fence(__ATOMIC_SEQ_CST)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_CPU_RELAX) {
+                quds_buf_append(em->out, "quds_cpu_relax()");
                 break;
             }
             if (e->as.call.builtin_method == BM_ADDR_OF) {
@@ -1953,8 +2060,21 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
                     snprintf(lhs_name, sizeof(lhs_name), "sm->quds_v_%.*s_%u",
                              (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
                 } else {
-                    snprintf(lhs_name, sizeof(lhs_name), "quds_v_%.*s_%u",
-                             (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
+                    const QudsConstDecl *ecd = NULL;
+                    for (size_t ci = 0; ci < em->prog->const_count; ci++) {
+                        if (em->prog->consts[ci]->sym_id == st->as.binding.sym_id &&
+                            em->prog->consts[ci]->is_export) {
+                            ecd = em->prog->consts[ci];
+                            break;
+                        }
+                    }
+                    if (ecd) {
+                        QudsStrView ename = ecd->export_name.len ? ecd->export_name : ecd->name;
+                        snprintf(lhs_name, sizeof(lhs_name), "%.*s", (int)ename.len, ename.data);
+                    } else {
+                        snprintf(lhs_name, sizeof(lhs_name), "quds_v_%.*s_%u",
+                                 (int)st->as.binding.name.len, st->as.binding.name.data, st->as.binding.sym_id);
+                    }
                 }
                 if (st->as.binding.is_perceus_string_reuse) {
                     const QudsExpr *rhs = st->as.binding.init->as.binary.right;
@@ -2252,10 +2372,60 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
         }
         case STMT_DEFER: scope_add_defer(em, &st->as.defer_stmt.body); break;
         case STMT_UNSAFE:
-            emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
-            push_emit_scope(em, false); emit_block(em, &st->as.unsafe_stmt.body); pop_emit_scope(em, true);
-            em->indent--; emit_indent(em); quds_buf_append(em->out, "}\n");
+            if (em->cur_func && em->cur_func->is_naked) {
+                emit_block(em, &st->as.unsafe_stmt.body);
+            } else {
+                emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
+                push_emit_scope(em, false); emit_block(em, &st->as.unsafe_stmt.body); pop_emit_scope(em, true);
+                em->indent--; emit_indent(em); quds_buf_append(em->out, "}\n");
+            }
             break;
+        case STMT_ASM: {
+            bool is_naked = (em->cur_func && em->cur_func->is_naked);
+            for (size_t i = 0; i < st->as.asm_stmt.input_count; i++) {
+                hoist_exprs(em, st->as.asm_stmt.inputs[i].expr);
+            }
+            emit_indent(em);
+            quds_buf_append(em->out, "__asm__ volatile(");
+            emit_escaped_c_str(em->out, st->as.asm_stmt.tmpl.data, st->as.asm_stmt.tmpl.len);
+            if (is_naked && st->as.asm_stmt.output_count == 0 &&
+                st->as.asm_stmt.input_count == 0 && st->as.asm_stmt.clobber_count == 0) {
+                quds_buf_append(em->out, ");\n");
+                break;
+            }
+            quds_buf_append(em->out, " : ");
+            for (size_t i = 0; i < st->as.asm_stmt.output_count; i++) {
+                if (i > 0) quds_buf_append(em->out, ", ");
+                emit_escaped_c_str(em->out, st->as.asm_stmt.outputs[i].constraint.data,
+                                   st->as.asm_stmt.outputs[i].constraint.len);
+                quds_buf_append(em->out, " (");
+                emit_expr(em, st->as.asm_stmt.outputs[i].expr);
+                quds_buf_push_char(em->out, ')');
+            }
+            quds_buf_append(em->out, " : ");
+            for (size_t i = 0; i < st->as.asm_stmt.input_count; i++) {
+                if (i > 0) quds_buf_append(em->out, ", ");
+                emit_escaped_c_str(em->out, st->as.asm_stmt.inputs[i].constraint.data,
+                                   st->as.asm_stmt.inputs[i].constraint.len);
+                quds_buf_append(em->out, " (");
+                emit_expr(em, st->as.asm_stmt.inputs[i].expr);
+                quds_buf_push_char(em->out, ')');
+            }
+            quds_buf_append(em->out, " : ");
+            bool has_memory_clobber = false;
+            for (size_t i = 0; i < st->as.asm_stmt.clobber_count; i++) {
+                if (i > 0) quds_buf_append(em->out, ", ");
+                if (quds_sv_eq_cstr(st->as.asm_stmt.clobbers[i], "memory")) has_memory_clobber = true;
+                emit_escaped_c_str(em->out, st->as.asm_stmt.clobbers[i].data,
+                                   st->as.asm_stmt.clobbers[i].len);
+            }
+            if (!has_memory_clobber) {
+                if (st->as.asm_stmt.clobber_count > 0) quds_buf_append(em->out, ", ");
+                quds_buf_append(em->out, "\"memory\"");
+            }
+            quds_buf_append(em->out, ");\n");
+            break;
+        }
         case STMT_USING_ARENA: {
             emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
             EmitScope *sc = push_emit_scope(em, false);
@@ -3430,6 +3600,14 @@ static void emit_vclass_helpers(Emitter *em, const QudsValueClassDecl *vc) {
 static void emit_func_signature(Emitter *em, const QudsFuncDecl *fn) {
     bool is_exported = (!fn->owner_class && !fn->owner_vclass && fn->is_export);
     if (!is_exported) quds_buf_append(em->out, "static QUDS_UNUSED ");
+    if (fn->is_used) quds_buf_append(em->out, "QUDS_USED ");
+    if (fn->is_noinline) quds_buf_append(em->out, "QUDS_NOINLINE ");
+    if (fn->is_naked) quds_buf_append(em->out, "QUDS_NAKED ");
+    if (fn->section_name.len > 0) {
+        quds_buf_append(em->out, "QUDS_SECTION(");
+        emit_escaped_c_str(em->out, fn->section_name.data, fn->section_name.len);
+        quds_buf_append(em->out, ") ");
+    }
     if (fn->is_async) quds_buf_append(em->out, "QudsFuture");
     else emit_c_type(em, fn->resolved_return_type);
     if (fn->owner_class) {
@@ -3466,6 +3644,7 @@ static void emit_func_signature(Emitter *em, const QudsFuncDecl *fn) {
         else {
             for (size_t i = 0; i < fn->param_count; i++) {
                 if (i > 0) quds_buf_append(em->out, ", ");
+                if (fn->is_naked) quds_buf_append(em->out, "QUDS_UNUSED ");
                 emit_c_type(em, fn->params[i].type_ref.resolved);
                 quds_buf_appendf(em->out, "%s quds_v_%.*s_%u", fn->params[i].is_mut ? " *" : "",
                                  (int)fn->params[i].name.len, fn->params[i].name.data, fn->param_sym_ids[i]);
@@ -3688,6 +3867,13 @@ static void emit_func_def(Emitter *em, const QudsFuncDecl *fn) {
     emit_func_signature(em, fn);
     quds_buf_append(em->out, " {\n");
     em->indent = 1;
+    if (fn->is_naked) {
+        if (!fn->is_expr_body) emit_block(em, &fn->block_body);
+        em->indent = 0;
+        quds_buf_append(em->out, "}\n\n");
+        em->cur_func = NULL;
+        return;
+    }
     push_emit_scope(em, false);
 
     if (em->opts.profile) {
@@ -3852,6 +4038,14 @@ static void reach_walk_stmt(ReachSet *rs, const QudsStmt *s) {
         case STMT_UNSAFE:
             reach_walk_block(rs, &s->as.unsafe_stmt.body);
             break;
+        case STMT_ASM:
+            for (size_t i = 0; i < s->as.asm_stmt.output_count; i++) {
+                reach_walk_expr(rs, s->as.asm_stmt.outputs[i].expr);
+            }
+            for (size_t i = 0; i < s->as.asm_stmt.input_count; i++) {
+                reach_walk_expr(rs, s->as.asm_stmt.inputs[i].expr);
+            }
+            break;
         case STMT_TRY_CATCH:
             reach_walk_block(rs, &s->as.try_catch.try_body);
             reach_walk_block(rs, &s->as.try_catch.catch_body);
@@ -4013,7 +4207,7 @@ static void compute_reachability(const QudsProgram *prog, ReachSet *rs) {
     for (size_t i = 0; i < prog->func_count; i++) {
         const QudsFuncDecl *fn = prog->funcs[i];
         if (fn->type_param_count != 0) continue;
-        if (fn->is_export || quds_sv_eq_cstr(fn->name, "main")) {
+        if (fn->is_export || fn->is_used || fn->section_name.len > 0 || quds_sv_eq_cstr(fn->name, "main")) {
             has_root = true;
             break;
         }
@@ -4023,11 +4217,11 @@ static void compute_reachability(const QudsProgram *prog, ReachSet *rs) {
         return;
     }
     rs->enabled = true;
-    /* Mark root functions (main & @export) */
+    /* Mark root functions (main, @export, @used, @section) */
     for (size_t i = 0; i < prog->func_count; i++) {
         const QudsFuncDecl *fn = prog->funcs[i];
         if (fn->type_param_count != 0) continue;
-        if (fn->is_export || quds_sv_eq_cstr(fn->name, "main")) {
+        if (fn->is_export || fn->is_used || fn->section_name.len > 0 || quds_sv_eq_cstr(fn->name, "main")) {
             reach_mark_func(rs, fn);
         }
     }
@@ -4296,24 +4490,30 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     /* 7. Top-level constants and static mutable storage */
     for (size_t i = 0; i < prog->const_count; i++) {
         const QudsConstDecl *cd = prog->consts[i];
-        if (cd->is_static_var) {
-            quds_buf_append(out_c, "static QUDS_UNUSED ");
-            if (cd->align_bytes > 0) {
-                quds_buf_appendf(out_c, "_Alignas(%zu) ", cd->align_bytes);
-            }
-            emit_c_type(&em, cd->resolved_type);
-            quds_buf_appendf(out_c, " quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
-            if (is_zero_const_expr(cd->init)) {
-                quds_buf_append(out_c, ";\n");
-            } else {
-                quds_buf_append(out_c, " = ");
-                emit_static_init_expr(&em, cd->init);
-                quds_buf_append(out_c, ";\n");
-            }
+        if (!cd->is_export) quds_buf_append(out_c, "static QUDS_UNUSED ");
+        if (cd->is_used) quds_buf_append(out_c, "QUDS_USED ");
+        if (cd->section_name.len > 0) {
+            quds_buf_append(out_c, "QUDS_SECTION(");
+            emit_escaped_c_str(out_c, cd->section_name.data, cd->section_name.len);
+            quds_buf_append(out_c, ") ");
+        }
+        if (cd->align_bytes > 0) {
+            quds_buf_appendf(out_c, "_Alignas(%zu) ", cd->align_bytes);
+        }
+        if (!cd->is_static_var) {
+            quds_buf_append(out_c, "const ");
+        }
+        emit_c_type(&em, cd->resolved_type);
+        if (cd->is_export) {
+            QudsStrView ename = cd->export_name.len ? cd->export_name : cd->name;
+            quds_buf_appendf(out_c, " %.*s", (int)ename.len, ename.data);
         } else {
-            quds_buf_append(out_c, "static QUDS_UNUSED const ");
-            emit_c_type(&em, cd->resolved_type);
-            quds_buf_appendf(out_c, " quds_v_%.*s_%u = ", (int)cd->name.len, cd->name.data, cd->sym_id);
+            quds_buf_appendf(out_c, " quds_v_%.*s_%u", (int)cd->name.len, cd->name.data, cd->sym_id);
+        }
+        if (cd->is_static_var && is_zero_const_expr(cd->init) && cd->section_name.len == 0) {
+            quds_buf_append(out_c, ";\n");
+        } else {
+            quds_buf_append(out_c, " = ");
             emit_static_init_expr(&em, cd->init);
             quds_buf_append(out_c, ";\n");
         }

@@ -1,0 +1,288 @@
+# Quds Tier 1 Core Library — core/atomic
+# Lock-free atomic primitives, memory fences, and hardware spinlock.
+# Zero OS, zero heap, 100% @noalloc, freestanding-safe.
+
+public value class AtomicU32:
+  raw: u32
+
+public value class AtomicU64:
+  raw: u64
+
+public value class AtomicBool:
+  raw: bool
+
+public value class SpinLock:
+  state: u32
+
+@noalloc
+public atomic_u32_new(v: u32) -> AtomicU32:
+  return AtomicU32(v)
+
+@noalloc
+public atomic_u64_new(v: u64) -> AtomicU64:
+  return AtomicU64(v)
+
+@noalloc
+public atomic_bool_new(v: bool) -> AtomicBool:
+  return AtomicBool(v)
+
+@noalloc
+public spin_lock_new() -> SpinLock:
+  return SpinLock(0 to u32)
+
+# ---- Memory Barriers & CPU Hint ----
+
+@noalloc
+public fence_acquire():
+  __fence_acquire()
+
+@noalloc
+public fence_release():
+  __fence_release()
+
+@noalloc
+public fence_acq_rel():
+  __fence_acq_rel()
+
+@noalloc
+public fence_seq_cst():
+  __fence_seq_cst()
+
+@noalloc
+public compiler_fence():
+  __compiler_fence()
+
+@noalloc
+public cpu_relax():
+  __cpu_relax()
+
+# ---- AtomicU32 Operations ----
+
+@noalloc
+public atomic_load_u32(mut a: AtomicU32) -> u32:
+  var out: u32 = 0 to u32
+  unsafe:
+    out = addr_of(a.raw).atomic_load()
+  return out
+
+@noalloc
+public atomic_load_acquire_u32(mut a: AtomicU32) -> u32:
+  var out: u32 = 0 to u32
+  unsafe:
+    out = addr_of(a.raw).atomic_load_acquire()
+  return out
+
+@noalloc
+public atomic_load_relaxed_u32(mut a: AtomicU32) -> u32:
+  var out: u32 = 0 to u32
+  unsafe:
+    out = addr_of(a.raw).atomic_load_relaxed()
+  return out
+
+@noalloc
+public atomic_store_u32(mut a: AtomicU32, val: u32):
+  unsafe:
+    addr_of(a.raw).atomic_store(val)
+
+@noalloc
+public atomic_store_release_u32(mut a: AtomicU32, val: u32):
+  unsafe:
+    addr_of(a.raw).atomic_store_release(val)
+
+@noalloc
+public atomic_store_relaxed_u32(mut a: AtomicU32, val: u32):
+  unsafe:
+    addr_of(a.raw).atomic_store_relaxed(val)
+
+@noalloc
+public atomic_swap_u32(mut a: AtomicU32, val: u32) -> u32:
+  var prev: u32 = 0 to u32
+  unsafe:
+    prev = addr_of(a.raw).atomic_swap(val)
+  return prev
+
+@noalloc
+public atomic_fetch_add_u32(mut a: AtomicU32, delta: u32) -> u32:
+  var prev: u32 = 0 to u32
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_add(delta)
+  return prev
+
+@noalloc
+public atomic_fetch_sub_u32(mut a: AtomicU32, delta: u32) -> u32:
+  var prev: u32 = 0 to u32
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_sub(delta)
+  return prev
+
+@noalloc
+public atomic_fetch_and_u32(mut a: AtomicU32, mask: u32) -> u32:
+  var prev: u32 = 0 to u32
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_and(mask)
+  return prev
+
+@noalloc
+public atomic_fetch_or_u32(mut a: AtomicU32, mask: u32) -> u32:
+  var prev: u32 = 0 to u32
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_or(mask)
+  return prev
+
+@noalloc
+public atomic_fetch_xor_u32(mut a: AtomicU32, mask: u32) -> u32:
+  var prev: u32 = 0 to u32
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_xor(mask)
+  return prev
+
+@noalloc
+public atomic_cas_u32(mut a: AtomicU32, expected: u32, desired: u32) -> bool:
+  var ok = false
+  unsafe:
+    ok = addr_of(a.raw).atomic_cas(expected, desired)
+  return ok
+
+# ---- AtomicU64 Operations ----
+
+@noalloc
+public atomic_load_u64(mut a: AtomicU64) -> u64:
+  var out: u64 = 0 to u64
+  unsafe:
+    out = addr_of(a.raw).atomic_load()
+  return out
+
+@noalloc
+public atomic_load_acquire_u64(mut a: AtomicU64) -> u64:
+  var out: u64 = 0 to u64
+  unsafe:
+    out = addr_of(a.raw).atomic_load_acquire()
+  return out
+
+@noalloc
+public atomic_load_relaxed_u64(mut a: AtomicU64) -> u64:
+  var out: u64 = 0 to u64
+  unsafe:
+    out = addr_of(a.raw).atomic_load_relaxed()
+  return out
+
+@noalloc
+public atomic_store_u64(mut a: AtomicU64, val: u64):
+  unsafe:
+    addr_of(a.raw).atomic_store(val)
+
+@noalloc
+public atomic_store_release_u64(mut a: AtomicU64, val: u64):
+  unsafe:
+    addr_of(a.raw).atomic_store_release(val)
+
+@noalloc
+public atomic_store_relaxed_u64(mut a: AtomicU64, val: u64):
+  unsafe:
+    addr_of(a.raw).atomic_store_relaxed(val)
+
+@noalloc
+public atomic_swap_u64(mut a: AtomicU64, val: u64) -> u64:
+  var prev: u64 = 0 to u64
+  unsafe:
+    prev = addr_of(a.raw).atomic_swap(val)
+  return prev
+
+@noalloc
+public atomic_fetch_add_u64(mut a: AtomicU64, delta: u64) -> u64:
+  var prev: u64 = 0 to u64
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_add(delta)
+  return prev
+
+@noalloc
+public atomic_fetch_sub_u64(mut a: AtomicU64, delta: u64) -> u64:
+  var prev: u64 = 0 to u64
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_sub(delta)
+  return prev
+
+@noalloc
+public atomic_fetch_and_u64(mut a: AtomicU64, mask: u64) -> u64:
+  var prev: u64 = 0 to u64
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_and(mask)
+  return prev
+
+@noalloc
+public atomic_fetch_or_u64(mut a: AtomicU64, mask: u64) -> u64:
+  var prev: u64 = 0 to u64
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_or(mask)
+  return prev
+
+@noalloc
+public atomic_fetch_xor_u64(mut a: AtomicU64, mask: u64) -> u64:
+  var prev: u64 = 0 to u64
+  unsafe:
+    prev = addr_of(a.raw).atomic_fetch_xor(mask)
+  return prev
+
+@noalloc
+public atomic_cas_u64(mut a: AtomicU64, expected: u64, desired: u64) -> bool:
+  var ok = false
+  unsafe:
+    ok = addr_of(a.raw).atomic_cas(expected, desired)
+  return ok
+
+# ---- AtomicBool Operations ----
+
+@noalloc
+public atomic_load_bool(mut a: AtomicBool) -> bool:
+  var out = false
+  unsafe:
+    out = addr_of(a.raw).atomic_load()
+  return out
+
+@noalloc
+public atomic_store_bool(mut a: AtomicBool, val: bool):
+  unsafe:
+    addr_of(a.raw).atomic_store(val)
+
+@noalloc
+public atomic_swap_bool(mut a: AtomicBool, val: bool) -> bool:
+  var prev = false
+  unsafe:
+    prev = addr_of(a.raw).atomic_swap(val)
+  return prev
+
+@noalloc
+public atomic_cas_bool(mut a: AtomicBool, expected: bool, desired: bool) -> bool:
+  var ok = false
+  unsafe:
+    ok = addr_of(a.raw).atomic_cas(expected, desired)
+  return ok
+
+# ---- Hardware TTAS SpinLock (Zero-OS, Zero-Alloc, Multi-Core Safe) ----
+
+@noalloc
+public spin_try_lock(mut lk: SpinLock) -> bool:
+  var acquired = false
+  unsafe:
+    acquired = addr_of(lk.state).atomic_cas(0 to u32, 1 to u32)
+  return acquired
+
+@noalloc
+public spin_lock(mut lk: SpinLock):
+  unsafe:
+    p = addr_of(lk.state)
+    while not p.atomic_cas(0 to u32, 1 to u32):
+      while p.atomic_load_relaxed() != (0 to u32):
+        __cpu_relax()
+
+@noalloc
+public spin_unlock(mut lk: SpinLock):
+  unsafe:
+    addr_of(lk.state).atomic_store_release(0 to u32)
+
+@noalloc
+public spin_is_locked(mut lk: SpinLock) -> bool:
+  var s: u32 = 0 to u32
+  unsafe:
+    s = addr_of(lk.state).atomic_load_acquire()
+  return s != (0 to u32)

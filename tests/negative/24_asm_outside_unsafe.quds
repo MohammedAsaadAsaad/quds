@@ -1,0 +1,3 @@
+# Negative test: inline asm(...) outside unsafe: must fail with E261
+main():
+  asm("nop")

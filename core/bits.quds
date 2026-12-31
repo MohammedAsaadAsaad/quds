@@ -1,0 +1,166 @@
+# Quds Tier 1 Core Library — core/bits
+# Bit counting, rotations, byte swaps, and hardware register bitfield helpers.
+# Zero OS, zero heap, zero external symbols, 100% @noalloc, freestanding-safe.
+
+@noalloc
+public clz32(x: u32) -> u32:
+  if x == (0 to u32):
+    return 32 to u32
+  var n: u32 = 0 to u32
+  var v: u32 = x
+  if (v & (0xFFFF0000 to u32)) == (0 to u32):
+    n = n + (16 to u32)
+    v = v << (16 to u32)
+  if (v & (0xFF000000 to u32)) == (0 to u32):
+    n = n + (8 to u32)
+    v = v << (8 to u32)
+  if (v & (0xF0000000 to u32)) == (0 to u32):
+    n = n + (4 to u32)
+    v = v << (4 to u32)
+  if (v & (0xC0000000 to u32)) == (0 to u32):
+    n = n + (2 to u32)
+    v = v << (2 to u32)
+  if (v & (0x80000000 to u32)) == (0 to u32):
+    n = n + (1 to u32)
+  return n
+
+@noalloc
+public clz64(x: u64) -> u32:
+  if x == (0 to u64):
+    return 64 to u32
+  hi: u32 = (x >> (32 to u64)) to u32
+  if hi != (0 to u32):
+    return clz32(hi)
+  return (32 to u32) + clz32(x to u32)
+
+@noalloc
+public ctz32(x: u32) -> u32:
+  if x == (0 to u32):
+    return 32 to u32
+  var n: u32 = 0 to u32
+  var v: u32 = x
+  if (v & (0x0000FFFF to u32)) == (0 to u32):
+    n = n + (16 to u32)
+    v = v >> (16 to u32)
+  if (v & (0x000000FF to u32)) == (0 to u32):
+    n = n + (8 to u32)
+    v = v >> (8 to u32)
+  if (v & (0x0000000F to u32)) == (0 to u32):
+    n = n + (4 to u32)
+    v = v >> (4 to u32)
+  if (v & (0x00000003 to u32)) == (0 to u32):
+    n = n + (2 to u32)
+    v = v >> (2 to u32)
+  if (v & (0x00000001 to u32)) == (0 to u32):
+    n = n + (1 to u32)
+  return n
+
+@noalloc
+public ctz64(x: u64) -> u32:
+  if x == (0 to u64):
+    return 64 to u32
+  lo: u32 = x to u32
+  if lo != (0 to u32):
+    return ctz32(lo)
+  return (32 to u32) + ctz32((x >> (32 to u64)) to u32)
+
+@noalloc
+public popcnt32(x: u32) -> u32:
+  var v: u32 = x
+  v = v - ((v >> (1 to u32)) & (0x55555555 to u32))
+  v = (v & (0x33333333 to u32)) + ((v >> (2 to u32)) & (0x33333333 to u32))
+  v = (v + (v >> (4 to u32))) & (0x0F0F0F0F to u32)
+  return (v * (0x01010101 to u32)) >> (24 to u32)
+
+@noalloc
+public popcnt64(x: u64) -> u32:
+  return popcnt32(x to u32) + popcnt32((x >> (32 to u64)) to u32)
+
+@noalloc
+public rotl32(x: u32, r: u32) -> u32:
+  s: u32 = r & (31 to u32)
+  if s == (0 to u32):
+    return x
+  return (x << s) | (x >> ((32 to u32) - s))
+
+@noalloc
+public rotr32(x: u32, r: u32) -> u32:
+  s: u32 = r & (31 to u32)
+  if s == (0 to u32):
+    return x
+  return (x >> s) | (x << ((32 to u32) - s))
+
+@noalloc
+public rotl64(x: u64, r: u32) -> u64:
+  s: u64 = (r & (63 to u32)) to u64
+  if s == (0 to u64):
+    return x
+  return (x << s) | (x >> ((64 to u64) - s))
+
+@noalloc
+public rotr64(x: u64, r: u32) -> u64:
+  s: u64 = (r & (63 to u32)) to u64
+  if s == (0 to u64):
+    return x
+  return (x >> s) | (x << ((64 to u64) - s))
+
+@noalloc
+public bswap16(x: u16) -> u16:
+  return (x << (8 to u16)) | (x >> (8 to u16))
+
+@noalloc
+public bswap32(x: u32) -> u32:
+  b0: u32 = (x & (0x000000FF to u32)) << (24 to u32)
+  b1: u32 = (x & (0x0000FF00 to u32)) << (8 to u32)
+  b2: u32 = (x & (0x00FF0000 to u32)) >> (8 to u32)
+  b3: u32 = (x & (0xFF000000 to u32)) >> (24 to u32)
+  return b0 | b1 | b2 | b3
+
+@noalloc
+public bswap64(x: u64) -> u64:
+  lo: u64 = bswap32(x to u32) to u64
+  hi: u64 = bswap32((x >> (32 to u64)) to u32) to u64
+  return (lo << (32 to u64)) | hi
+
+@noalloc
+public bit_mask(width: u32) -> u64:
+  if width == (0 to u32):
+    return 0 to u64
+  if width >= (64 to u32):
+    return ~(0 to u64)
+  return ((1 to u64) << (width to u64)) - (1 to u64)
+
+@noalloc
+public bit_extract(val: u64, offset: u32, width: u32) -> u64:
+  if offset >= (64 to u32) or width == (0 to u32):
+    return 0 to u64
+  return (val >> (offset to u64)) & bit_mask(width)
+
+@noalloc
+public bit_insert(val: u64, field: u64, offset: u32, width: u32) -> u64:
+  if offset >= (64 to u32) or width == (0 to u32):
+    return val
+  m: u64 = bit_mask(width)
+  shifted_mask: u64 = m << (offset to u64)
+  return (val & (~shifted_mask)) | (((field & m) << (offset to u64)))
+
+@noalloc
+public lowest_set_bit(x: u64) -> u64:
+  if x == (0 to u64):
+    return 0 to u64
+  return x & ((0 to u64) - x)
+
+@noalloc
+public clear_lowest_bit(x: u64) -> u64:
+  if x == (0 to u64):
+    return 0 to u64
+  return x & (x - (1 to u64))
+
+@noalloc
+public next_power_of_two(x: u64) -> u64:
+  if x <= (1 to u64):
+    return 1 to u64
+  lz: u32 = clz64(x - (1 to u64))
+  if lz == (0 to u32):
+    return 0 to u64
+  return (1 to u64) << (((64 to u32) - lz) to u64)

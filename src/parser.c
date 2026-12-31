@@ -1150,6 +1150,121 @@ static QudsStmt *parse_stmt(Parser *p) {
         st->as.unsafe_stmt.body = body;
         return st;
     }
+    if (tok->kind == TOK_IDENT && quds_sv_eq_cstr(tok->lexeme, "asm") &&
+        peek(p, 1)->kind == TOK_LPAREN) {
+        QudsSpan start = tok->span;
+        advance(p); /* consume 'asm' */
+        advance(p); /* consume '(' */
+        QudsStrView tmpl = {NULL, 0};
+        if (check(p, TOK_STRING_LIT)) {
+            tmpl = quds_sv_from_parts(cur(p)->str_val, cur(p)->str_len);
+            advance(p);
+        } else {
+            quds_diag_errorf(p->diags, cur(p)->span, "E115",
+                             "asm(...) requires a string literal assembly template as its first argument");
+        }
+        QudsAsmOperand *outputs = NULL;
+        size_t out_count = 0, out_cap = 0;
+        QudsAsmOperand *inputs = NULL;
+        size_t in_count = 0, in_cap = 0;
+        QudsStrView *clobbers = NULL;
+        size_t clob_count = 0, clob_cap = 0;
+
+        while (match(p, TOK_COMMA)) {
+            if (check(p, TOK_RPAREN)) break;
+            if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "out")) {
+                QudsSpan osp = cur(p)->span;
+                advance(p);
+                expect(p, TOK_LPAREN, "expected '(' after 'out'");
+                QudsStrView cstr = {NULL, 0};
+                if (check(p, TOK_STRING_LIT)) {
+                    cstr = quds_sv_from_parts(cur(p)->str_val, cur(p)->str_len);
+                    advance(p);
+                } else {
+                    quds_diag_errorf(p->diags, cur(p)->span, "E115",
+                                     "expected output constraint string in out(\"=r\", var)");
+                }
+                expect(p, TOK_COMMA, "expected ',' between constraint and target in out(...)");
+                QudsExpr *target = parse_expr(p);
+                expect(p, TOK_RPAREN, "expected ')' after out(...) operand");
+                if (out_count >= out_cap) {
+                    size_t nc = out_cap ? out_cap * 2 : 4;
+                    QudsAsmOperand *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsAsmOperand, nc);
+                    if (out_count > 0) memcpy(next, outputs, sizeof(QudsAsmOperand) * out_count);
+                    outputs = next;
+                    out_cap = nc;
+                }
+                outputs[out_count].constraint = cstr;
+                outputs[out_count].expr = target;
+                outputs[out_count].span = quds_span_merge(osp, target->span);
+                out_count++;
+            } else if (check(p, TOK_KW_IN)) {
+                QudsSpan isp = cur(p)->span;
+                advance(p);
+                expect(p, TOK_LPAREN, "expected '(' after 'in'");
+                QudsStrView cstr = {NULL, 0};
+                if (check(p, TOK_STRING_LIT)) {
+                    cstr = quds_sv_from_parts(cur(p)->str_val, cur(p)->str_len);
+                    advance(p);
+                } else {
+                    quds_diag_errorf(p->diags, cur(p)->span, "E115",
+                                     "expected input constraint string in in(\"r\", expr)");
+                }
+                expect(p, TOK_COMMA, "expected ',' between constraint and value in in(...)");
+                QudsExpr *val = parse_expr(p);
+                expect(p, TOK_RPAREN, "expected ')' after in(...) operand");
+                if (in_count >= in_cap) {
+                    size_t nc = in_cap ? in_cap * 2 : 4;
+                    QudsAsmOperand *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsAsmOperand, nc);
+                    if (in_count > 0) memcpy(next, inputs, sizeof(QudsAsmOperand) * in_count);
+                    inputs = next;
+                    in_cap = nc;
+                }
+                inputs[in_count].constraint = cstr;
+                inputs[in_count].expr = val;
+                inputs[in_count].span = quds_span_merge(isp, val->span);
+                in_count++;
+            } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "clobber")) {
+                advance(p);
+                expect(p, TOK_LPAREN, "expected '(' after 'clobber'");
+                if (check(p, TOK_STRING_LIT)) {
+                    QudsStrView cl = quds_sv_from_parts(cur(p)->str_val, cur(p)->str_len);
+                    advance(p);
+                    if (clob_count >= clob_cap) {
+                        size_t nc = clob_cap ? clob_cap * 2 : 4;
+                        QudsStrView *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStrView, nc);
+                        if (clob_count > 0) memcpy(next, clobbers, sizeof(QudsStrView) * clob_count);
+                        clobbers = next;
+                        clob_cap = nc;
+                    }
+                    clobbers[clob_count++] = cl;
+                } else {
+                    quds_diag_errorf(p->diags, cur(p)->span, "E115",
+                                     "expected clobber string literal in clobber(\"cc\")");
+                }
+                expect(p, TOK_RPAREN, "expected ')' after clobber(...)");
+            } else {
+                quds_diag_errorf(p->diags, cur(p)->span, "E115",
+                                 "expected out(...), in(...), or clobber(...) in asm(...)");
+                while (!check(p, TOK_COMMA) && !check(p, TOK_RPAREN) &&
+                       !check(p, TOK_NEWLINE) && !check(p, TOK_EOF)) {
+                    advance(p);
+                }
+            }
+        }
+        QudsSpan end = cur(p)->span;
+        expect(p, TOK_RPAREN, "expected ')' after asm(...)");
+        if (check(p, TOK_NEWLINE)) advance(p);
+        QudsStmt *st = make_stmt(p, STMT_ASM, quds_span_merge(start, end));
+        st->as.asm_stmt.tmpl = tmpl;
+        st->as.asm_stmt.outputs = outputs;
+        st->as.asm_stmt.output_count = out_count;
+        st->as.asm_stmt.inputs = inputs;
+        st->as.asm_stmt.input_count = in_count;
+        st->as.asm_stmt.clobbers = clobbers;
+        st->as.asm_stmt.clobber_count = clob_count;
+        return st;
+    }
     if (tok->kind == TOK_KW_TASK_GROUP) {
         QudsSpan start = tok->span;
         advance(p);
@@ -2008,6 +2123,10 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
         bool is_noalloc = false;
         bool is_export = false;
         QudsStrView export_name = {NULL, 0};
+        QudsStrView section_name = {NULL, 0};
+        bool is_naked = false;
+        bool is_used = false;
+        bool is_noinline = false;
         bool is_packed = false;
         uint32_t align_bytes = 0;
         bool is_pub = false;
@@ -2022,6 +2141,30 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
                 } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "packed")) {
                     advance(&p);
                     is_packed = true;
+                } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "naked")) {
+                    advance(&p);
+                    is_naked = true;
+                } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "used")) {
+                    advance(&p);
+                    is_used = true;
+                } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "noinline")) {
+                    advance(&p);
+                    is_noinline = true;
+                } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "section")) {
+                    advance(&p);
+                    if (match(&p, TOK_LPAREN)) {
+                        if (check(&p, TOK_STRING_LIT) && cur(&p)->str_len > 0) {
+                            section_name = quds_sv_from_parts(cur(&p)->str_val, cur(&p)->str_len);
+                            advance(&p);
+                        } else {
+                            quds_diag_errorf(diags, cur(&p)->span, "E115",
+                                             "expected non-empty string section name in @section(\"...\")");
+                            if (check(&p, TOK_STRING_LIT)) advance(&p);
+                        }
+                        expect(&p, TOK_RPAREN, "expected ')' after @section name");
+                    } else {
+                        quds_diag_errorf(diags, cur(&p)->span, "E115", "expected '(' after @section");
+                    }
                 } else if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "align")) {
                     advance(&p);
                     if (match(&p, TOK_LPAREN)) {
@@ -2158,6 +2301,10 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             if (cd) {
                 if (is_static_var) cd->span = quds_span_merge(sstart, cd->span);
                 cd->align_bytes = align_bytes;
+                cd->section_name = section_name;
+                cd->is_used = is_used;
+                cd->is_export = is_export;
+                cd->export_name = export_name;
                 cd->is_pub = is_pub;
                 cd->is_private = is_private;
                 if (ccount >= ccap) {
@@ -2173,6 +2320,10 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
             fn->is_async = is_async;
             fn->is_export = is_export;
             fn->export_name = export_name;
+            fn->section_name = section_name;
+            fn->is_naked = is_naked;
+            fn->is_used = is_used;
+            fn->is_noinline = is_noinline;
             fn->is_pub = is_pub;
             fn->is_private = is_private;
             if (fcount >= fcap) {

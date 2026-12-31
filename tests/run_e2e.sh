@@ -93,6 +93,7 @@ run_conformance "tests/conformance/29_binary_io_endian_mutex_lock_proc.quds" "$(
 run_conformance "tests/conformance/30_named_and_default_params.quds" "$(printf 'http://quds.org:8123/default_heap_tag_0123456789\nhttps://127.0.0.1:8123/default_heap_tag_0123456789\nhttps://quds.dev:443/api\n29\n2\n3\n2\nQuds: أصيل!\nQuds — أصيل.\n11\n21')"
 run_conformance "tests/conformance/31_complete_builtin_types.quds" "$(printf 'true\nfalse\n6\n12\n-1\ntrue\ntrue\nabababab\nقدس!قدس!\ntrue\ntrue\ntrue\n4\nalpha\ntrue\ngamma\n3\nقدس\nأصيل\n3\nد\ntrue\n2\nk1_long_heap_key_0123456789\nv2_long_heap_val_0123456789\ntrue\n1\ntrue\n1\n-1\n42\n-3\ntrue\n-3\n100\n42\n100\n-3\nalpha_heap_string_0123456789\nzeta_heap_string_0123456789\n4\n2\ntrue\ntop_heap_item_0123456789\n10\npresent_heap_string_0123456789\npresent_heap_string_0123456789\nok_heap_payload_0123456789\nok_heap_payload_0123456789\nerr_heap_payload_0123456789\nmsg_one_heap_channel_0123456789\nmsg_two_heap_channel_0123456789\nرسالة_ثالثة_عبر_القناة_قدس\ntrue\n3\nitem_payload_heap_0123456789\n77\n1\ntrue')"
 run_conformance "tests/conformance/32_engine_fixes_regression.quds" "$(printf 'true\ntrue\n21\n42\n11\ntrue\ntrue\ntrue')"
+run_conformance "tests/conformance/33_hardware_atomics_asm_sections_bits.quds" "$(printf 'true\ntrue\n142\n1364542547\n100\n42\n1234\n1000\n1000')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -146,6 +147,9 @@ run_negative "tests/negative/20_immutable_fixed_array.quds" "E223"
 run_negative "tests/negative/21_embed_missing_asset.quds" "E262"
 run_negative "tests/negative/22_default_param_type_mismatch.quds" "E214"
 run_negative "tests/negative/23_list_sort_non_comparable.quds" "E214"
+run_negative "tests/negative/24_asm_outside_unsafe.quds" "E261"
+run_negative "tests/negative/25_atomic_outside_unsafe.quds" "E261"
+run_negative "tests/negative/26_asm_immutable_output.quds" "E223"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'
@@ -389,10 +393,24 @@ if printf '%s' "$elf_hdr" | grep -q "Type:.*EXEC" && \
    printf '%s' "$elf_hdr" | grep -q " kmain$" && \
    ! printf '%s' "$elf_hdr" | grep -q "INTERP" && \
    ! printf '%s' "$elf_hdr" | grep -q "DYNAMIC"; then
-    echo "  [PASS] freestanding bare-metal kernel ELF (0x100000, exported kmain, ZERO libc/INTERP/DYNAMIC)"
+    echo "  [PASS] freestanding pure-Quds bare-metal kernel ELF (0x100000, exported kmain, zero C files, zero libc)"
     PASS=$((PASS + 1))
 else
     echo "  [FAIL] bare-metal kernel ELF verification failed"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5b2. Hardware ELF @section, @used, @naked, and @export global symbol verification
+$QUDS build tests/conformance/33_hardware_atomics_asm_sections_bits.quds -c -o build/hw_verify.o --cc gcc
+hw_secs=$(readelf -SW build/hw_verify.o)
+hw_syms=$(nm build/hw_verify.o)
+if printf '%s' "$hw_secs" | grep -q '\.rodata\.quds_hw_hdr' && \
+   printf '%s' "$hw_syms" | grep -q ' D quds_hw_shared_reg$' && \
+   printf '%s' "$hw_syms" | grep -q ' T quds_naked_const$'; then
+    echo "  [PASS] @section(.rodata.quds_hw_hdr), @export static var, and @naked ELF symbols verified"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] hardware ELF section/symbol verification failed"
     FAIL=$((FAIL + 1))
 fi
 

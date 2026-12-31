@@ -231,6 +231,22 @@ static QudsStmt *clone_stmt(QudsArena *arena, const QudsStmt *st) {
         case STMT_USING_ARENA: c->as.using_arena.body = clone_block(arena, st->as.using_arena.body); break;
         case STMT_TASK_GROUP: c->as.task_group.body = clone_block(arena, st->as.task_group.body); break;
         case STMT_UNSAFE: c->as.unsafe_stmt.body = clone_block(arena, st->as.unsafe_stmt.body); break;
+        case STMT_ASM:
+            if (st->as.asm_stmt.output_count > 0) {
+                c->as.asm_stmt.outputs = QUDS_ARENA_NEW_ARRAY(arena, QudsAsmOperand, st->as.asm_stmt.output_count);
+                for (size_t i = 0; i < st->as.asm_stmt.output_count; i++) {
+                    c->as.asm_stmt.outputs[i] = st->as.asm_stmt.outputs[i];
+                    c->as.asm_stmt.outputs[i].expr = clone_expr(arena, st->as.asm_stmt.outputs[i].expr);
+                }
+            }
+            if (st->as.asm_stmt.input_count > 0) {
+                c->as.asm_stmt.inputs = QUDS_ARENA_NEW_ARRAY(arena, QudsAsmOperand, st->as.asm_stmt.input_count);
+                for (size_t i = 0; i < st->as.asm_stmt.input_count; i++) {
+                    c->as.asm_stmt.inputs[i] = st->as.asm_stmt.inputs[i];
+                    c->as.asm_stmt.inputs[i].expr = clone_expr(arena, st->as.asm_stmt.inputs[i].expr);
+                }
+            }
+            break;
         case STMT_TRY_CATCH:
             c->as.try_catch.try_body = clone_block(arena, st->as.try_catch.try_body);
             c->as.try_catch.catch_body = clone_block(arena, st->as.try_catch.catch_body);
@@ -2822,6 +2838,141 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         e->type = recv_t;
                         return e->type;
                     }
+                    bool elem_is_atomic_int = quds_type_is_int(*recv_t.elem);
+                    bool elem_is_atomic_scalar = elem_is_atomic_int || recv_t.elem->kind == TY_BOOL;
+                    if ((quds_sv_eq_cstr(mname, "atomic_load") ||
+                         quds_sv_eq_cstr(mname, "atomic_load_acquire") ||
+                         quds_sv_eq_cstr(mname, "atomic_load_relaxed")) &&
+                        e->as.call.arg_count == 0) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261",
+                                             "Ptr.%.*s() requires an 'unsafe:' block",
+                                             (int)mname.len, mname.data);
+                        }
+                        if (!elem_is_atomic_scalar) {
+                            quds_diag_errorf(s->diags, e->span, "E209",
+                                             "atomic load requires Ptr to an integer or bool type, got '%s'",
+                                             quds_type_name(*recv_t.elem));
+                        }
+                        if (quds_sv_eq_cstr(mname, "atomic_load_acquire"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_LOAD_ACQ;
+                        else if (quds_sv_eq_cstr(mname, "atomic_load_relaxed"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_LOAD_RELAXED;
+                        else
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_LOAD;
+                        e->type = *recv_t.elem;
+                        return e->type;
+                    }
+                    if ((quds_sv_eq_cstr(mname, "atomic_store") ||
+                         quds_sv_eq_cstr(mname, "atomic_store_release") ||
+                         quds_sv_eq_cstr(mname, "atomic_store_relaxed")) &&
+                        e->as.call.arg_count == 1) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261",
+                                             "Ptr.%.*s() requires an 'unsafe:' block",
+                                             (int)mname.len, mname.data);
+                        }
+                        if (!elem_is_atomic_scalar) {
+                            quds_diag_errorf(s->diags, e->span, "E209",
+                                             "atomic store requires Ptr to an integer or bool type, got '%s'",
+                                             quds_type_name(*recv_t.elem));
+                        }
+                        QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "Ptr.%.*s type mismatch: expected '%s', got '%s'",
+                                             (int)mname.len, mname.data,
+                                             quds_type_name(*recv_t.elem), quds_type_name(vt));
+                        }
+                        if (quds_sv_eq_cstr(mname, "atomic_store_release"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_STORE_REL;
+                        else if (quds_sv_eq_cstr(mname, "atomic_store_relaxed"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_STORE_RELAXED;
+                        else
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_STORE;
+                        e->type = quds_type_primitive(TY_VOID);
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "atomic_swap") && e->as.call.arg_count == 1) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.atomic_swap() requires an 'unsafe:' block");
+                        }
+                        if (!elem_is_atomic_scalar) {
+                            quds_diag_errorf(s->diags, e->span, "E209",
+                                             "atomic_swap requires Ptr to an integer or bool type, got '%s'",
+                                             quds_type_name(*recv_t.elem));
+                        }
+                        QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "Ptr.atomic_swap type mismatch: expected '%s', got '%s'",
+                                             quds_type_name(*recv_t.elem), quds_type_name(vt));
+                        }
+                        e->as.call.builtin_method = BM_PTR_ATOMIC_SWAP;
+                        e->type = *recv_t.elem;
+                        return e->type;
+                    }
+                    if ((quds_sv_eq_cstr(mname, "atomic_fetch_add") ||
+                         quds_sv_eq_cstr(mname, "atomic_fetch_sub") ||
+                         quds_sv_eq_cstr(mname, "atomic_fetch_and") ||
+                         quds_sv_eq_cstr(mname, "atomic_fetch_or") ||
+                         quds_sv_eq_cstr(mname, "atomic_fetch_xor")) &&
+                        e->as.call.arg_count == 1) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261",
+                                             "Ptr.%.*s() requires an 'unsafe:' block",
+                                             (int)mname.len, mname.data);
+                        }
+                        if (!elem_is_atomic_int) {
+                            quds_diag_errorf(s->diags, e->span, "E209",
+                                             "Ptr.%.*s() requires Ptr to an integer type, got '%s'",
+                                             (int)mname.len, mname.data, quds_type_name(*recv_t.elem));
+                        }
+                        QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "Ptr.%.*s type mismatch: expected '%s', got '%s'",
+                                             (int)mname.len, mname.data,
+                                             quds_type_name(*recv_t.elem), quds_type_name(vt));
+                        }
+                        if (quds_sv_eq_cstr(mname, "atomic_fetch_add"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_FETCH_ADD;
+                        else if (quds_sv_eq_cstr(mname, "atomic_fetch_sub"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_FETCH_SUB;
+                        else if (quds_sv_eq_cstr(mname, "atomic_fetch_and"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_FETCH_AND;
+                        else if (quds_sv_eq_cstr(mname, "atomic_fetch_or"))
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_FETCH_OR;
+                        else
+                            e->as.call.builtin_method = BM_PTR_ATOMIC_FETCH_XOR;
+                        e->type = *recv_t.elem;
+                        return e->type;
+                    }
+                    if (quds_sv_eq_cstr(mname, "atomic_cas") && e->as.call.arg_count == 2) {
+                        if (s->unsafe_depth == 0) {
+                            quds_diag_errorf(s->diags, e->span, "E261", "Ptr.atomic_cas() requires an 'unsafe:' block");
+                        }
+                        if (!elem_is_atomic_scalar) {
+                            quds_diag_errorf(s->diags, e->span, "E209",
+                                             "atomic_cas requires Ptr to an integer or bool type, got '%s'",
+                                             quds_type_name(*recv_t.elem));
+                        }
+                        QudsType et = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "Ptr.atomic_cas expected value mismatch: expected '%s', got '%s'",
+                                             quds_type_name(*recv_t.elem), quds_type_name(et));
+                        }
+                        QudsType dt = check_expr(s, e->as.call.args[1].value, *recv_t.elem);
+                        if (!check_assignable(e->as.call.args[1].value, *recv_t.elem)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[1].value->span, "E221",
+                                             "Ptr.atomic_cas desired value mismatch: expected '%s', got '%s'",
+                                             quds_type_name(*recv_t.elem), quds_type_name(dt));
+                        }
+                        e->as.call.builtin_method = BM_PTR_ATOMIC_CAS;
+                        e->type = quds_type_primitive(TY_BOOL);
+                        return e->type;
+                    }
                 }
 
                 quds_diag_errorf(s->diags, callee->span, "E209",
@@ -2832,7 +2983,49 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             }
 
             if (callee->kind == EXPR_IDENT) {
-                /* Systems / Bare-Metal builtins: addr_of(x), size_of<T>(), align_of<T>() */
+                /* Systems / Bare-Metal builtins: addr_of(x), size_of<T>(), align_of<T>(), fences, cpu_relax */
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "fence_acquire") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "__fence_acquire")) &&
+                    e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_FENCE_ACQUIRE;
+                    e->type = quds_type_primitive(TY_VOID);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "fence_release") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "__fence_release")) &&
+                    e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_FENCE_RELEASE;
+                    e->type = quds_type_primitive(TY_VOID);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "fence_acq_rel") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "__fence_acq_rel")) &&
+                    e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_FENCE_ACQ_REL;
+                    e->type = quds_type_primitive(TY_VOID);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "fence_seq_cst") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "__fence_seq_cst")) &&
+                    e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_FENCE_SEQ_CST;
+                    e->type = quds_type_primitive(TY_VOID);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "compiler_fence") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "__compiler_fence")) &&
+                    e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_COMPILER_FENCE;
+                    e->type = quds_type_primitive(TY_VOID);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "cpu_relax") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "__cpu_relax")) &&
+                    e->as.call.arg_count == 0) {
+                    e->as.call.builtin_method = BM_CPU_RELAX;
+                    e->type = quds_type_primitive(TY_VOID);
+                    return e->type;
+                }
                 if (quds_sv_eq_cstr(callee->as.ident.name, "addr_of") && e->as.call.arg_count == 1) {
                     if (s->unsafe_depth == 0) {
                         quds_diag_errorf(s->diags, e->span, "E261", "addr_of() requires an 'unsafe:' block");
@@ -3453,6 +3646,43 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             s->unsafe_depth--;
             return ret;
         }
+        case STMT_ASM: {
+            if (s->unsafe_depth == 0) {
+                quds_diag_errorf(s->diags, st->span, "E261",
+                                 "inline asm(...) requires an 'unsafe:' block");
+            }
+            for (size_t i = 0; i < st->as.asm_stmt.output_count; i++) {
+                QudsAsmOperand *op = &st->as.asm_stmt.outputs[i];
+                QudsType ot = check_expr(s, op->expr, quds_type_primitive(TY_UNKNOWN));
+                bool is_imm = false;
+                if (!is_mutable_lvalue(s, op->expr, &is_imm)) {
+                    if (is_imm) {
+                        quds_diag_errorf(s->diags, op->expr->span, "E223",
+                                         "cannot write asm output to immutable binding");
+                    } else {
+                        quds_diag_errorf(s->diags, op->expr->span, "E261",
+                                         "asm out(...) operand requires a mutable variable or storage location");
+                    }
+                }
+                if (ot.kind != TY_ERROR && !quds_type_is_numeric(ot) &&
+                    ot.kind != TY_BOOL && ot.kind != TY_PTR) {
+                    quds_diag_errorf(s->diags, op->expr->span, "E206",
+                                     "asm out(...) operand must be a scalar or Ptr<T>, got '%s'",
+                                     quds_type_name(ot));
+                }
+            }
+            for (size_t i = 0; i < st->as.asm_stmt.input_count; i++) {
+                QudsAsmOperand *op = &st->as.asm_stmt.inputs[i];
+                QudsType it = check_expr(s, op->expr, quds_type_primitive(TY_UNKNOWN));
+                if (it.kind != TY_ERROR && !quds_type_is_numeric(it) &&
+                    it.kind != TY_BOOL && it.kind != TY_PTR) {
+                    quds_diag_errorf(s->diags, op->expr->span, "E206",
+                                     "asm in(...) operand must be a scalar or Ptr<T>, got '%s'",
+                                     quds_type_name(it));
+                }
+            }
+            return false;
+        }
         case STMT_USING_ARENA: {
             push_scope(s);
             Symbol *sym = scope_add(s, st->as.using_arena.var_name, quds_type_primitive(TY_ARENA),
@@ -3589,6 +3819,10 @@ static void check_func_body(Sema *s, QudsFuncDecl *fn) {
         fn->param_sym_ids[i] = sym->sym_id;
     }
 
+    if (fn->is_naked && fn->is_async) {
+        quds_diag_errorf(s->diags, fn->span, "E261", "@naked function cannot be async");
+    }
+
     if (fn->is_expr_body) {
         QudsType hint = fn->has_return_type ? fn->resolved_return_type : quds_type_primitive(TY_UNKNOWN);
         QudsType body_t = check_expr(s, fn->expr_body, hint);
@@ -3601,7 +3835,7 @@ static void check_func_body(Sema *s, QudsFuncDecl *fn) {
         } else fn->resolved_return_type = body_t;
     } else {
         bool all_paths_return = check_block(s, &fn->block_body);
-        if (fn->resolved_return_type.kind != TY_VOID &&
+        if (!fn->is_naked && fn->resolved_return_type.kind != TY_VOID &&
             fn->resolved_return_type.kind != TY_ERROR && !all_paths_return) {
             quds_diag_errorf(s->diags, fn->span, "E236",
                              "function '%.*s' must explicitly return '%s' on all code paths (QUDS-032)",

@@ -1,0 +1,8 @@
+# Negative test: Ptr.atomic_load() outside unsafe: must fail with E261
+main():
+  var x: u32 = 1 to u32
+  var p: Ptr<u32> = (0 to usize) to Ptr<u32>
+  unsafe:
+    p = addr_of(x)
+  v = p.atomic_load()
+  print v
