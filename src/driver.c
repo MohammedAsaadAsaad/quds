@@ -13,6 +13,8 @@
 #include "source.h"
 #include "tools.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,6 +93,82 @@ static bool c_uses_math(const QudsBuf *c_out) {
     return c_out->data && strstr(c_out->data, "#include <math.h>") != NULL;
 }
 
+static bool probe_ndk_clang(const char *ndk_root, const char *host_tag, const char *wrapper,
+                            char *buf, size_t buf_size) {
+    if (!ndk_root || !ndk_root[0]) return false;
+    snprintf(buf, buf_size, "%s/toolchains/llvm/prebuilt/%s/bin/%s", ndk_root, host_tag, wrapper);
+    return file_exists(buf);
+}
+
+static bool probe_sdk_ndk_dir(const char *sdk_root, const char *host_tag, const char *wrapper,
+                              char *buf, size_t buf_size) {
+    if (!sdk_root || !sdk_root[0]) return false;
+    char ndk_parent[512];
+    snprintf(ndk_parent, sizeof(ndk_parent), "%s/ndk", sdk_root);
+    DIR *dp = opendir(ndk_parent);
+    if (!dp) return false;
+    char best_ver[256] = {0};
+    char candidate[1024];
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        int n = snprintf(candidate, sizeof(candidate), "%s/%s/toolchains/llvm/prebuilt/%s/bin/%s",
+                         ndk_parent, de->d_name, host_tag, wrapper);
+        if (n > 0 && (size_t)n < sizeof(candidate) && file_exists(candidate)) {
+            if (!best_ver[0] || strcmp(de->d_name, best_ver) > 0) {
+                snprintf(best_ver, sizeof(best_ver), "%.255s", de->d_name);
+            }
+        }
+    }
+    closedir(dp);
+    if (best_ver[0]) {
+        int n = snprintf(buf, buf_size, "%s/%s/toolchains/llvm/prebuilt/%s/bin/%s",
+                         ndk_parent, best_ver, host_tag, wrapper);
+        return n > 0 && (size_t)n < buf_size;
+    }
+    return false;
+}
+
+static const char *resolve_android_ndk_cc(const char *triple, char *buf, size_t buf_size) {
+    const char *arch_prefix = "aarch64-linux-android";
+    if (triple) {
+        if (strstr(triple, "x86_64")) arch_prefix = "x86_64-linux-android";
+        else if (strstr(triple, "armv7") || strstr(triple, "armeabi")) arch_prefix = "armv7a-linux-androideabi";
+        else if (strstr(triple, "i686") || (strstr(triple, "x86") && !strstr(triple, "x86_64"))) arch_prefix = "i686-linux-android";
+    }
+    int api_level = 24;
+    if (triple) {
+        const char *p = strstr(triple, "androideabi");
+        if (p) p += 11;
+        else {
+            p = strstr(triple, "android");
+            if (p) p += 7;
+        }
+        if (p && isdigit((unsigned char)*p)) {
+            int parsed = atoi(p);
+            if (parsed >= 21 && parsed <= 99) api_level = parsed;
+        }
+    }
+    char wrapper[128];
+    snprintf(wrapper, sizeof(wrapper), "%s%d-clang", arch_prefix, api_level);
+
+#if defined(__APPLE__)
+    const char *host_tag = "darwin-x86_64";
+#else
+    const char *host_tag = "linux-x86_64";
+#endif
+
+    if (probe_ndk_clang(getenv("ANDROID_NDK_HOME"), host_tag, wrapper, buf, buf_size)) return buf;
+    if (probe_ndk_clang(getenv("ANDROID_NDK_ROOT"), host_tag, wrapper, buf, buf_size)) return buf;
+    if (probe_ndk_clang(getenv("NDK_HOME"), host_tag, wrapper, buf, buf_size)) return buf;
+    if (probe_sdk_ndk_dir(getenv("ANDROID_HOME"), host_tag, wrapper, buf, buf_size)) return buf;
+    if (probe_sdk_ndk_dir(getenv("ANDROID_SDK_ROOT"), host_tag, wrapper, buf, buf_size)) return buf;
+    if (probe_sdk_ndk_dir("/opt/android-sdk", host_tag, wrapper, buf, buf_size)) return buf;
+
+    snprintf(buf, buf_size, "%s", wrapper);
+    return buf;
+}
+
 int quds_driver_run(const QudsDriverOptions *opts) {
     if (opts->command == CMD_BINDGEN) {
         return quds_bindgen_run(opts->input_path, opts->bindgen_include, opts->output_path);
@@ -161,7 +239,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     cg_opts.profile = opts->profile && !opts->freestanding;
     cg_opts.cycle_check_off = opts->cycle_check_off;
     cg_opts.freestanding = opts->freestanding;
-    cg_opts.no_main = opts->no_main || opts->emit_obj;
+    cg_opts.no_main = opts->no_main || opts->emit_obj || opts->shared_lib;
     quds_codegen_c(&prog, &src, cg_opts, &c_out);
 
     int exit_code = 0;
@@ -177,17 +255,21 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     } else {
         char rt_buf[512];
         const char *rt_dir = resolve_runtime_dir(opts, rt_buf, sizeof(rt_buf));
+        bool is_android_target = (opts->target_triple && strstr(opts->target_triple, "android") != NULL);
         bool is_win_target = false;
-        if (opts->target_triple) {
+        if (opts->target_triple && !is_android_target) {
             if (strstr(opts->target_triple, "windows") || strstr(opts->target_triple, "mingw") ||
                 strstr(opts->target_triple, "win64") || strstr(opts->target_triple, "win32")) {
                 is_win_target = true;
             }
         }
+        char ndk_cc_buf[768];
         const char *cc = opts->cc_path ? opts->cc_path :
+                         (is_android_target ? resolve_android_ndk_cc(opts->target_triple, ndk_cc_buf, sizeof(ndk_cc_buf)) :
                          (is_win_target ? "x86_64-w64-mingw32-gcc" :
-                         (getenv("CC") ? getenv("CC") : "cc"));
+                         (getenv("CC") ? getenv("CC") : "cc")));
         bool cc_is_clang = (strstr(cc, "clang") != NULL);
+        bool cc_has_android_triple = (is_android_target && strstr(cc, "android") != NULL);
 
         pid_t pid = getpid();
         char c_path[512];
@@ -195,7 +277,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         if (opts->command == CMD_BUILD && opts->output_path) {
             size_t olen = strlen(opts->output_path);
             bool has_exe = (olen >= 4 && strcmp(opts->output_path + olen - 4, ".exe") == 0);
-            if (is_win_target && !opts->emit_obj && !has_exe) {
+            if (is_win_target && !opts->emit_obj && !opts->shared_lib && !has_exe) {
                 snprintf(bin_path, sizeof(bin_path), "%s.exe", opts->output_path);
             } else {
                 snprintf(bin_path, sizeof(bin_path), "%s", opts->output_path);
@@ -204,6 +286,9 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         } else if (opts->command == CMD_BUILD && opts->emit_obj) {
             snprintf(bin_path, sizeof(bin_path), "a.o");
             snprintf(c_path, sizeof(c_path), "a.o.gen.c");
+        } else if (opts->command == CMD_BUILD && opts->shared_lib) {
+            snprintf(bin_path, sizeof(bin_path), is_win_target ? "a.dll" : "liba.so");
+            snprintf(c_path, sizeof(c_path), "liba.so.gen.c");
         } else if (opts->command == CMD_BUILD) {
             snprintf(bin_path, sizeof(bin_path), is_win_target ? "a.exe" : "a.out");
             snprintf(c_path, sizeof(c_path), "a.out.gen.c");
@@ -214,16 +299,25 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         const char *opt_flags = opts->release ? "-O3 -fno-math-errno -DNDEBUG" :
                                 opts->debug ? "-g -O0" : "-O2";
-        const char *san_flags = (opts->sanitize && !opts->freestanding && !is_win_target) ?
+        const char *san_flags = (opts->sanitize && !opts->freestanding && !is_win_target && !is_android_target) ?
                                 "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
-        const char *mode_cflags = opts->freestanding ?
-                                  "-ffreestanding -fno-builtin -ffunction-sections -fdata-sections -DQUDS_FREESTANDING" :
-                                  (is_win_target ? "-ffunction-sections -fdata-sections" :
-                                   "-pthread -ffunction-sections -fdata-sections");
+        QudsBuf mode_cf_buf;
+        quds_buf_init(&mode_cf_buf);
+        if (opts->freestanding) {
+            quds_buf_append(&mode_cf_buf, "-ffreestanding -fno-builtin -ffunction-sections -fdata-sections -DQUDS_FREESTANDING");
+        } else if (is_win_target || is_android_target) {
+            quds_buf_append(&mode_cf_buf, "-ffunction-sections -fdata-sections");
+        } else {
+            quds_buf_append(&mode_cf_buf, "-pthread -ffunction-sections -fdata-sections");
+        }
+        if (opts->shared_lib && !is_win_target) {
+            quds_buf_append(&mode_cf_buf, " -fPIC");
+        }
+        const char *mode_cflags = mode_cf_buf.data ? mode_cf_buf.data : "";
 
         QudsBuf target_flag;
         quds_buf_init(&target_flag);
-        if (opts->target_triple && cc_is_clang) {
+        if (opts->target_triple && cc_is_clang && !cc_has_android_triple) {
             quds_buf_appendf(&target_flag, "-target '%s'", opts->target_triple);
         }
 
@@ -241,10 +335,16 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         QudsBuf link_flags;
         quds_buf_init(&link_flags);
+        if (opts->shared_lib) {
+            quds_buf_append(&link_flags, " -shared");
+        }
         if (opts->freestanding) {
             quds_buf_append(&link_flags, " -ffreestanding -nostdlib");
-        } else if (!is_win_target) {
+        } else if (!is_win_target && !is_android_target) {
             quds_buf_append(&link_flags, " -pthread");
+        }
+        if (is_android_target && opts->shared_lib) {
+            quds_buf_append(&link_flags, " -Wl,-z,max-page-size=16384");
         }
 #if defined(__APPLE__)
         if (!opts->freestanding) quds_buf_append(&link_flags, " -Wl,-dead_strip");
@@ -304,6 +404,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                 base_h = fnv1a_str(base_h, mode_cflags);
                 base_h = fnv1a_str(base_h, opt_flags);
                 base_h = fnv1a_str(base_h, san_flags);
+                base_h = fnv1a_str(base_h, opts->shared_lib ? "shared" : "bin");
                 if (opts->target_triple) base_h = fnv1a_str(base_h, opts->target_triple);
                 if (extra_cf.data) base_h = fnv1a_str(base_h, extra_cf.data);
                 if (inc_flags.data) base_h = fnv1a_str(base_h, inc_flags.data);
@@ -454,6 +555,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
             }
         }
 
+        quds_buf_free(&mode_cf_buf);
         quds_buf_free(&extra_cf);
         quds_buf_free(&inc_flags);
         quds_buf_free(&target_flag);

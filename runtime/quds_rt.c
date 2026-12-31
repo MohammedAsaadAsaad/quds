@@ -2403,6 +2403,8 @@ QudsString quds_env_os(void) {
     const char *s = "windows";
 #elif defined(__APPLE__)
     const char *s = "macos";
+#elif defined(__ANDROID__)
+    const char *s = "android";
 #elif defined(__linux__)
     const char *s = "linux";
 #else
@@ -2416,6 +2418,8 @@ QudsString quds_env_arch(void) {
     const char *s = "x86_64";
 #elif defined(__aarch64__) || defined(_M_ARM64)
     const char *s = "aarch64";
+#elif defined(__arm__) || defined(_M_ARM)
+    const char *s = "arm";
 #elif defined(__i386__) || defined(_M_IX86)
     const char *s = "x86";
 #elif defined(__riscv)

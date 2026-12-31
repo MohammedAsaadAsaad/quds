@@ -40,6 +40,8 @@ typedef struct QudsManifest {
     bool cycle_check;
     bool has_freestanding;
     bool freestanding;
+    bool has_shared;
+    bool shared;
     char linker_script[256];
     char links[16][128];
     size_t link_count;
@@ -56,6 +58,7 @@ typedef struct QudsManifest {
     QudsTargetConfig target_linux;
     QudsTargetConfig target_windows;
     QudsTargetConfig target_macos;
+    QudsTargetConfig target_android;
     QudsManifestDep deps[32];
     size_t dep_count;
 } QudsManifest;

@@ -170,9 +170,11 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
         SEC_TARGET_LINUX,
         SEC_TARGET_WINDOWS,
         SEC_TARGET_MACOS,
+        SEC_TARGET_ANDROID,
         SEC_TARGET_LINUX_DEPS,
         SEC_TARGET_WINDOWS_DEPS,
-        SEC_TARGET_MACOS_DEPS
+        SEC_TARGET_MACOS_DEPS,
+        SEC_TARGET_ANDROID_DEPS
     } sec = SEC_NONE;
 
     for (uint32_t ln = 1; ln <= src.line_count; ln++) {
@@ -199,9 +201,11 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             else if (quds_sv_eq_cstr(sname, "target.linux")) sec = SEC_TARGET_LINUX;
             else if (quds_sv_eq_cstr(sname, "target.windows")) sec = SEC_TARGET_WINDOWS;
             else if (quds_sv_eq_cstr(sname, "target.macos")) sec = SEC_TARGET_MACOS;
+            else if (quds_sv_eq_cstr(sname, "target.android")) sec = SEC_TARGET_ANDROID;
             else if (quds_sv_eq_cstr(sname, "target.linux.dependencies")) sec = SEC_TARGET_LINUX_DEPS;
             else if (quds_sv_eq_cstr(sname, "target.windows.dependencies")) sec = SEC_TARGET_WINDOWS_DEPS;
             else if (quds_sv_eq_cstr(sname, "target.macos.dependencies")) sec = SEC_TARGET_MACOS_DEPS;
+            else if (quds_sv_eq_cstr(sname, "target.android.dependencies")) sec = SEC_TARGET_ANDROID_DEPS;
             else sec = SEC_NONE;
             continue;
         }
@@ -241,6 +245,14 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
                     out->has_freestanding = true;
                     out->freestanding = true;
                 }
+            } else if (quds_sv_eq_cstr(key, "shared")) {
+                if (i + 5 <= len && memcmp(lv.data + i, "false", 5) == 0) {
+                    out->has_shared = true;
+                    out->shared = false;
+                } else if (i + 4 <= len && memcmp(lv.data + i, "true", 4) == 0) {
+                    out->has_shared = true;
+                    out->shared = true;
+                }
             } else if (quds_sv_eq_cstr(key, "linker_script")) {
                 parse_quoted_str(lv.data, len, &i, out->linker_script, sizeof(out->linker_script));
             } else if (quds_sv_eq_cstr(key, "links")) {
@@ -256,9 +268,12 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             } else if (quds_sv_eq_cstr(key, "ldflags")) {
                 parse_string_array(lv.data, len, i, &out->ldflags[0][0], sizeof(out->ldflags[0]), 16, &out->ldflag_count);
             }
-        } else if (sec == SEC_TARGET_LINUX || sec == SEC_TARGET_WINDOWS || sec == SEC_TARGET_MACOS) {
+        } else if (sec == SEC_TARGET_LINUX || sec == SEC_TARGET_WINDOWS ||
+                   sec == SEC_TARGET_MACOS || sec == SEC_TARGET_ANDROID) {
             QudsTargetConfig *tc = (sec == SEC_TARGET_LINUX) ? &out->target_linux :
-                                   (sec == SEC_TARGET_WINDOWS) ? &out->target_windows : &out->target_macos;
+                                   (sec == SEC_TARGET_WINDOWS) ? &out->target_windows :
+                                   (sec == SEC_TARGET_MACOS) ? &out->target_macos :
+                                   &out->target_android;
             if (quds_sv_eq_cstr(key, "cc")) parse_quoted_str(lv.data, len, &i, tc->cc, sizeof(tc->cc));
             else if (quds_sv_eq_cstr(key, "links"))
                 parse_string_array(lv.data, len, i, &tc->links[0][0], sizeof(tc->links[0]), 16, &tc->link_count);
@@ -273,7 +288,8 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             else if (quds_sv_eq_cstr(key, "ldflags"))
                 parse_string_array(lv.data, len, i, &tc->ldflags[0][0], sizeof(tc->ldflags[0]), 16, &tc->ldflag_count);
         } else if (sec == SEC_DEPS || sec == SEC_TARGET_LINUX_DEPS ||
-                   sec == SEC_TARGET_WINDOWS_DEPS || sec == SEC_TARGET_MACOS_DEPS) {
+                   sec == SEC_TARGET_WINDOWS_DEPS || sec == SEC_TARGET_MACOS_DEPS ||
+                   sec == SEC_TARGET_ANDROID_DEPS) {
             QudsManifestDep *dep_arr = out->deps;
             size_t *dep_cnt = &out->dep_count;
             size_t dep_cap = 32;
@@ -288,6 +304,10 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             } else if (sec == SEC_TARGET_MACOS_DEPS) {
                 dep_arr = out->target_macos.deps;
                 dep_cnt = &out->target_macos.dep_count;
+                dep_cap = 16;
+            } else if (sec == SEC_TARGET_ANDROID_DEPS) {
+                dep_arr = out->target_android.deps;
+                dep_cnt = &out->target_android.dep_count;
                 dep_cap = 16;
             }
             if (*dep_cnt < dep_cap) {

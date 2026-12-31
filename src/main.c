@@ -10,7 +10,7 @@ static void print_usage(void) {
             "Usage:\n"
             "  quds check   [file.quds] [--memory-report]\n"
             "  quds emit-c  [file.quds] [-o out.c] [--freestanding] [--no-main] [--no-line-directives] [--leak-check] [--profile] [--cycle-check=off] [--target <triple>]\n"
-            "  quds build   [file.quds] [-o out] [--debug | --release] [--freestanding] [-c | --emit-obj] [--no-main] [-T | --linker-script <file.ld>] [--sanitize] [--leak-check] [--memory-report] [--profile] [--cycle-check=off|on] [--keep-c] [--no-cache] [--link <lib>] [--include-dir <dir>] [--c-src <file.c>] [--asm-src <file.S>] [--cflag <flag>] [--ldflag <flag>] [--target <triple>] [--cc <cc>] [--runtime-dir <dir>]\n"
+            "  quds build   [file.quds] [-o out] [--debug | --release] [--freestanding] [--shared] [-c | --emit-obj] [--no-main] [-T | --linker-script <file.ld>] [--sanitize] [--leak-check] [--memory-report] [--profile] [--cycle-check=off|on] [--keep-c] [--no-cache] [--link <lib>] [--include-dir <dir>] [--c-src <file.c>] [--asm-src <file.S>] [--cflag <flag>] [--ldflag <flag>] [--target <triple>] [--cc <cc>] [--runtime-dir <dir>]\n"
             "  quds run     [file.quds] [--debug | --release] [--sanitize] [--leak-check] [--memory-report] [--profile] [--cycle-check=off|on] [--no-cache] [--link <lib>] [--include-dir <dir>] [--c-src <file.c>] [--cc <cc>] [--runtime-dir <dir>]\n"
             "  quds test    [file_or_dir] [--cc <cc>] [--sanitize] [--runtime-dir <dir>]\n"
             "  quds fmt     <file.quds> [--write]\n"
@@ -29,11 +29,15 @@ static bool str_list_contains(const char *const *list, size_t count, const char 
 typedef enum ActiveTargetOS {
     TARGET_OS_LINUX = 0,
     TARGET_OS_WINDOWS,
-    TARGET_OS_MACOS
+    TARGET_OS_MACOS,
+    TARGET_OS_ANDROID
 } ActiveTargetOS;
 
 static ActiveTargetOS resolve_active_target(const char *triple) {
     if (triple && triple[0]) {
+        if (strstr(triple, "android")) {
+            return TARGET_OS_ANDROID;
+        }
         if (strstr(triple, "windows") || strstr(triple, "mingw") ||
             strstr(triple, "win64") || strstr(triple, "win32")) {
             return TARGET_OS_WINDOWS;
@@ -49,6 +53,8 @@ static ActiveTargetOS resolve_active_target(const char *triple) {
     return TARGET_OS_WINDOWS;
 #elif defined(__APPLE__)
     return TARGET_OS_MACOS;
+#elif defined(__ANDROID__)
+    return TARGET_OS_ANDROID;
 #else
     return TARGET_OS_LINUX;
 #endif
@@ -83,6 +89,7 @@ static void add_opt_unique(const char **dst, size_t *count, size_t cap, const ch
 static const QudsTargetConfig *manifest_target_config(const QudsManifest *m, ActiveTargetOS os) {
     if (os == TARGET_OS_WINDOWS) return &m->target_windows;
     if (os == TARGET_OS_MACOS) return &m->target_macos;
+    if (os == TARGET_OS_ANDROID) return &m->target_android;
     return &m->target_linux;
 }
 
@@ -152,6 +159,7 @@ int main(int argc, char **argv) {
     bool cli_opt = false;
     bool cli_cycle = false;
     bool cli_freestanding = false;
+    bool cli_shared = false;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -196,6 +204,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--freestanding") == 0) {
             opts.freestanding = true;
             cli_freestanding = true;
+        } else if (strcmp(argv[i], "--shared") == 0) {
+            opts.shared_lib = true;
+            opts.no_main = true;
+            cli_shared = true;
         } else if (strcmp(argv[i], "--emit-obj") == 0 || strcmp(argv[i], "-c") == 0) {
             opts.emit_obj = true;
         } else if (strcmp(argv[i], "--no-main") == 0) {
@@ -242,11 +254,29 @@ int main(int argc, char **argv) {
 
     if (has_manifest) {
         ActiveTargetOS active_os = resolve_active_target(opts.target_triple);
+        if (!cli_shared && manifest.has_shared) {
+            opts.shared_lib = manifest.shared;
+        }
+        if (opts.shared_lib) {
+            opts.no_main = true;
+        }
         if (!opts.input_path && opts.command != CMD_TEST) {
             const char *src_entry = manifest.entry[0] ? manifest.entry : manifest.lib;
             if (src_entry[0]) opts.input_path = src_entry;
             if (opts.command == CMD_BUILD && !opts.output_path && manifest.name[0]) {
-                opts.output_path = manifest.name;
+                if (opts.shared_lib) {
+                    char sh_name[320];
+                    if (active_os == TARGET_OS_WINDOWS) {
+                        snprintf(sh_name, sizeof(sh_name), "%s.dll", manifest.name);
+                    } else if (active_os == TARGET_OS_MACOS) {
+                        snprintf(sh_name, sizeof(sh_name), "lib%s.dylib", manifest.name);
+                    } else {
+                        snprintf(sh_name, sizeof(sh_name), "lib%s.so", manifest.name);
+                    }
+                    opts.output_path = pool_copy_str(sh_name);
+                } else {
+                    opts.output_path = manifest.name;
+                }
             }
         }
         if (!cli_cc && manifest.cc[0]) {

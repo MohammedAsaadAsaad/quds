@@ -56,6 +56,7 @@ typedef struct QudsDriverOptions {
     bool freestanding;
     bool emit_obj;
     bool no_main;
+    bool shared_lib;
 } QudsDriverOptions;
 
 int quds_driver_run(const QudsDriverOptions *opts);

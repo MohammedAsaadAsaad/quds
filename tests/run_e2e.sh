@@ -505,7 +505,7 @@ rm -rf build/trans_pkg_test
 
 # 5e. Target-specific [target.<os>.dependencies] resolution (same module name, per-OS package)
 rm -rf build/target_dep_test
-mkdir -p build/target_dep_test/gfx_linux/src build/target_dep_test/gfx_win/src build/target_dep_test/app/src
+mkdir -p build/target_dep_test/gfx_linux/src build/target_dep_test/gfx_win/src build/target_dep_test/gfx_android/src build/target_dep_test/app/src
 cat > build/target_dep_test/gfx_linux/quds.toml << 'EOF'
 [package]
 name = "gfx_linux"
@@ -526,6 +526,16 @@ cat > build/target_dep_test/gfx_win/src/lib.quds << 'EOF'
 public backend_tag() -> String:
   return "WINDOWS_BACKEND_OK"
 EOF
+cat > build/target_dep_test/gfx_android/quds.toml << 'EOF'
+[package]
+name = "gfx_android"
+version = "0.1.0"
+lib = "src/lib.quds"
+EOF
+cat > build/target_dep_test/gfx_android/src/lib.quds << 'EOF'
+public backend_tag() -> String:
+  return "ANDROID_BACKEND_OK"
+EOF
 cat > build/target_dep_test/app/quds.toml << 'EOF'
 [package]
 name = "target_dep_app"
@@ -537,6 +547,9 @@ gfx = { path = "../gfx_linux" }
 
 [target.windows.dependencies]
 gfx = { path = "../gfx_win" }
+
+[target.android.dependencies]
+gfx = { path = "../gfx_android" }
 EOF
 cat > build/target_dep_test/app/src/main.quds << 'EOF'
 use gfx as g
@@ -555,7 +568,52 @@ else
     echo "  [FAIL] target.windows.dependencies did not resolve Windows package"
     FAIL=$((FAIL + 1))
 fi
+tdep_and_c=$(cd build/target_dep_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" emit-c --target aarch64-linux-android24)
+if printf '%s' "$tdep_and_c" | grep -q "ANDROID_BACKEND_OK" && \
+   ! printf '%s' "$tdep_and_c" | grep -q "LINUX_BACKEND_OK"; then
+    echo "  [PASS] target.android.dependencies resolves Android package before Linux triple match"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] target.android.dependencies did not resolve Android package"
+    FAIL=$((FAIL + 1))
+fi
 rm -rf build/target_dep_test
+
+# 5f. Shared library (--shared) build + std/dynlib runtime loading (+ Android NDK cross-compile if available)
+rm -rf build/shared_test
+mkdir -p build/shared_test
+cat > build/shared_test/plugin.quds << 'EOF'
+@export("quds_plug_mul")
+public quds_plug_mul(a: int, b: int) -> int:
+  return a * b + 7
+EOF
+cat > build/shared_test/host.quds << 'EOF'
+use std/dynlib as dl
+
+main():
+  lib = dl.open("build/shared_test/libquds_plug.so").unwrap()
+  var res: int = 0
+  unsafe:
+    var fn_mul: CFn<(int, int) -> int> = lib.sym("quds_plug_mul") to CFn<(int, int) -> int>
+    res = fn_mul(6, 7)
+  lib.close()
+  print res
+EOF
+$QUDS build build/shared_test/plugin.quds --shared --release -o build/shared_test/libquds_plug.so --cc gcc
+sh_out=$($QUDS run build/shared_test/host.quds --cc gcc)
+assert_eq "--shared builds loadable .so invoked via std/dynlib" "$sh_out" "49"
+if [ -d "${ANDROID_HOME:-/opt/android-sdk}/ndk" ]; then
+    $QUDS build build/shared_test/plugin.quds --target android-arm64 --shared --release -o build/shared_test/libquds_plug_arm64.so
+    if readelf -h build/shared_test/libquds_plug_arm64.so | grep -q "AArch64" && \
+       readelf --dyn-syms build/shared_test/libquds_plug_arm64.so | grep -q "quds_plug_mul"; then
+        echo "  [PASS] --target android-arm64 --shared emits AArch64 Android ELF .so with exported symbol"
+        PASS=$((PASS + 1))
+    else
+        echo "  [FAIL] --target android-arm64 --shared output verification failed"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+rm -rf build/shared_test
 
 echo "--- GDB #line DWARF Debug Mapping & Pretty-Printer Verification ---"
 if command -v gdb >/dev/null 2>&1; then
