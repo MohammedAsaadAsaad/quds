@@ -497,6 +497,60 @@ else
 fi
 rm -rf build/trans_pkg_test
 
+# 5e. Target-specific [target.<os>.dependencies] resolution (same module name, per-OS package)
+rm -rf build/target_dep_test
+mkdir -p build/target_dep_test/gfx_linux/src build/target_dep_test/gfx_win/src build/target_dep_test/app/src
+cat > build/target_dep_test/gfx_linux/quds.toml << 'EOF'
+[package]
+name = "gfx_linux"
+version = "0.1.0"
+lib = "src/lib.quds"
+EOF
+cat > build/target_dep_test/gfx_linux/src/lib.quds << 'EOF'
+public backend_tag() -> String:
+  return "LINUX_BACKEND_OK"
+EOF
+cat > build/target_dep_test/gfx_win/quds.toml << 'EOF'
+[package]
+name = "gfx_win"
+version = "0.1.0"
+lib = "src/lib.quds"
+EOF
+cat > build/target_dep_test/gfx_win/src/lib.quds << 'EOF'
+public backend_tag() -> String:
+  return "WINDOWS_BACKEND_OK"
+EOF
+cat > build/target_dep_test/app/quds.toml << 'EOF'
+[package]
+name = "target_dep_app"
+version = "0.1.0"
+entry = "src/main.quds"
+
+[target.linux.dependencies]
+gfx = { path = "../gfx_linux" }
+
+[target.windows.dependencies]
+gfx = { path = "../gfx_win" }
+EOF
+cat > build/target_dep_test/app/src/main.quds << 'EOF'
+use gfx as g
+
+main():
+  print g.backend_tag()
+EOF
+tdep_linux_out=$(cd build/target_dep_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_HOME_ABS/build/quds_asan" run --cc gcc)
+assert_eq "target.linux.dependencies resolves Linux package under unified alias" "$tdep_linux_out" "LINUX_BACKEND_OK"
+tdep_win_c=$(cd build/target_dep_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" emit-c --target windows-x86_64)
+if printf '%s' "$tdep_win_c" | grep -q "WINDOWS_BACKEND_OK" && \
+   ! printf '%s' "$tdep_win_c" | grep -q "LINUX_BACKEND_OK"; then
+    echo "  [PASS] target.windows.dependencies resolves Windows package under unified alias"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] target.windows.dependencies did not resolve Windows package"
+    FAIL=$((FAIL + 1))
+fi
+rm -rf build/target_dep_test
+
 echo "--- GDB #line DWARF Debug Mapping & Pretty-Printer Verification ---"
 if command -v gdb >/dev/null 2>&1; then
     $QUDS build examples/fibonacci.quds -o build/fib_dbg --debug --cc gcc

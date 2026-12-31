@@ -169,7 +169,10 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
         SEC_DEPS,
         SEC_TARGET_LINUX,
         SEC_TARGET_WINDOWS,
-        SEC_TARGET_MACOS
+        SEC_TARGET_MACOS,
+        SEC_TARGET_LINUX_DEPS,
+        SEC_TARGET_WINDOWS_DEPS,
+        SEC_TARGET_MACOS_DEPS
     } sec = SEC_NONE;
 
     for (uint32_t ln = 1; ln <= src.line_count; ln++) {
@@ -184,7 +187,7 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
         size_t i = skip_ws(lv.data, len, 0);
         if (i >= len) continue;
 
-        /* Section header: [package], [build], [dependencies], [target.linux|windows|macos] */
+        /* Section header: [package], [build], [dependencies], [target.<os>], [target.<os>.dependencies] */
         if (lv.data[i] == '[') {
             i++;
             size_t sstart = i;
@@ -196,6 +199,9 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
             else if (quds_sv_eq_cstr(sname, "target.linux")) sec = SEC_TARGET_LINUX;
             else if (quds_sv_eq_cstr(sname, "target.windows")) sec = SEC_TARGET_WINDOWS;
             else if (quds_sv_eq_cstr(sname, "target.macos")) sec = SEC_TARGET_MACOS;
+            else if (quds_sv_eq_cstr(sname, "target.linux.dependencies")) sec = SEC_TARGET_LINUX_DEPS;
+            else if (quds_sv_eq_cstr(sname, "target.windows.dependencies")) sec = SEC_TARGET_WINDOWS_DEPS;
+            else if (quds_sv_eq_cstr(sname, "target.macos.dependencies")) sec = SEC_TARGET_MACOS_DEPS;
             else sec = SEC_NONE;
             continue;
         }
@@ -266,28 +272,47 @@ bool quds_manifest_load(const char *toml_path, QudsManifest *out) {
                 parse_string_array(lv.data, len, i, &tc->cflags[0][0], sizeof(tc->cflags[0]), 16, &tc->cflag_count);
             else if (quds_sv_eq_cstr(key, "ldflags"))
                 parse_string_array(lv.data, len, i, &tc->ldflags[0][0], sizeof(tc->ldflags[0]), 16, &tc->ldflag_count);
-        } else if (sec == SEC_DEPS && out->dep_count < 32) {
-            char dep_path[512] = {0};
-            if (i < len && lv.data[i] == '"') {
-                parse_quoted_str(lv.data, len, &i, dep_path, sizeof(dep_path));
-            } else if (i < len && lv.data[i] == '{') {
-                /* Inline table: { path = "../foo" } */
-                const char *pp = strstr(lv.data + i, "path");
-                if (pp && (size_t)(pp - lv.data) < len) {
-                    size_t pi = (size_t)(pp - lv.data) + 4;
-                    pi = skip_ws(lv.data, len, pi);
-                    if (pi < len && lv.data[pi] == '=') {
-                        pi++;
-                        parse_quoted_str(lv.data, len, &pi, dep_path, sizeof(dep_path));
+        } else if (sec == SEC_DEPS || sec == SEC_TARGET_LINUX_DEPS ||
+                   sec == SEC_TARGET_WINDOWS_DEPS || sec == SEC_TARGET_MACOS_DEPS) {
+            QudsManifestDep *dep_arr = out->deps;
+            size_t *dep_cnt = &out->dep_count;
+            size_t dep_cap = 32;
+            if (sec == SEC_TARGET_LINUX_DEPS) {
+                dep_arr = out->target_linux.deps;
+                dep_cnt = &out->target_linux.dep_count;
+                dep_cap = 16;
+            } else if (sec == SEC_TARGET_WINDOWS_DEPS) {
+                dep_arr = out->target_windows.deps;
+                dep_cnt = &out->target_windows.dep_count;
+                dep_cap = 16;
+            } else if (sec == SEC_TARGET_MACOS_DEPS) {
+                dep_arr = out->target_macos.deps;
+                dep_cnt = &out->target_macos.dep_count;
+                dep_cap = 16;
+            }
+            if (*dep_cnt < dep_cap) {
+                char dep_path[512] = {0};
+                if (i < len && lv.data[i] == '"') {
+                    parse_quoted_str(lv.data, len, &i, dep_path, sizeof(dep_path));
+                } else if (i < len && lv.data[i] == '{') {
+                    /* Inline table: { path = "../foo" } */
+                    const char *pp = strstr(lv.data + i, "path");
+                    if (pp && (size_t)(pp - lv.data) < len) {
+                        size_t pi = (size_t)(pp - lv.data) + 4;
+                        pi = skip_ws(lv.data, len, pi);
+                        if (pi < len && lv.data[pi] == '=') {
+                            pi++;
+                            parse_quoted_str(lv.data, len, &pi, dep_path, sizeof(dep_path));
+                        }
                     }
                 }
-            }
-            if (dep_path[0]) {
-                QudsManifestDep *d = &out->deps[out->dep_count++];
-                size_t dn = key.len < sizeof(d->name) - 1 ? key.len : sizeof(d->name) - 1;
-                memcpy(d->name, key.data, dn);
-                d->name[dn] = '\0';
-                snprintf(d->path, sizeof(d->path), "%s", dep_path);
+                if (dep_path[0]) {
+                    QudsManifestDep *d = &dep_arr[(*dep_cnt)++];
+                    size_t dn = key.len < sizeof(d->name) - 1 ? key.len : sizeof(d->name) - 1;
+                    memcpy(d->name, key.data, dn);
+                    d->name[dn] = '\0';
+                    snprintf(d->path, sizeof(d->path), "%s", dep_path);
+                }
             }
         }
     }

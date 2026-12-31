@@ -295,6 +295,14 @@ int main(int argc, char **argv) {
             opts.deps[opts.dep_count].path = pool_copy_str(manifest.deps[i].path);
             opts.dep_count++;
         }
+        const QudsTargetConfig *root_tc = manifest_target_config(&manifest, active_os);
+        if (root_tc) {
+            for (size_t i = 0; i < root_tc->dep_count && opts.dep_count < 32; i++) {
+                opts.deps[opts.dep_count].name = pool_copy_str(root_tc->deps[i].name);
+                opts.deps[opts.dep_count].path = pool_copy_str(root_tc->deps[i].path);
+                opts.dep_count++;
+            }
+        }
 
         /* BFS over direct and transitive [dependencies] to inherit native build & target configs */
         for (size_t i = 0; i < opts.dep_count; i++) {
@@ -325,7 +333,8 @@ int main(int argc, char **argv) {
                 for (size_t j = 0; j < dep_m.ldflag_count; j++) {
                     add_opt_unique(opts.extra_ldflags, &opts.extra_ldflag_count, 16, pool_copy_str(dep_m.ldflags[j]));
                 }
-                merge_target_config(&opts, manifest_target_config(&dep_m, active_os), false, dep_dir);
+                const QudsTargetConfig *dep_tc = manifest_target_config(&dep_m, active_os);
+                merge_target_config(&opts, dep_tc, false, dep_dir);
                 for (size_t k = 0; k < dep_m.dep_count && opts.dep_count < 32; k++) {
                     const char *sub_path = pool_join_path(dep_dir, dep_m.deps[k].path);
                     bool seen = false;
@@ -340,6 +349,24 @@ int main(int argc, char **argv) {
                         opts.deps[opts.dep_count].name = pool_copy_str(dep_m.deps[k].name);
                         opts.deps[opts.dep_count].path = sub_path;
                         opts.dep_count++;
+                    }
+                }
+                if (dep_tc) {
+                    for (size_t k = 0; k < dep_tc->dep_count && opts.dep_count < 32; k++) {
+                        const char *sub_path = pool_join_path(dep_dir, dep_tc->deps[k].path);
+                        bool seen = false;
+                        for (size_t e = 0; e < opts.dep_count; e++) {
+                            if (strcmp(opts.deps[e].name, dep_tc->deps[k].name) == 0 ||
+                                strcmp(opts.deps[e].path, sub_path) == 0) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen) {
+                            opts.deps[opts.dep_count].name = pool_copy_str(dep_tc->deps[k].name);
+                            opts.deps[opts.dep_count].path = sub_path;
+                            opts.dep_count++;
+                        }
                     }
                 }
             }

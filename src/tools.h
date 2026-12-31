@@ -25,6 +25,8 @@ typedef struct QudsTargetConfig {
     size_t cflag_count;
     char ldflags[16][128];
     size_t ldflag_count;
+    QudsManifestDep deps[16];
+    size_t dep_count;
 } QudsTargetConfig;
 
 typedef struct QudsManifest {
