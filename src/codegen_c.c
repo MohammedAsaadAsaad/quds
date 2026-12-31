@@ -2752,6 +2752,7 @@ static void emit_mono_array_helpers(QudsBuf *out, QudsType arr_t) {
     quds_buf_append(out, ")) return false;\n    return true;\n}\n");
 
     quds_buf_appendf(out, "static inline QUDS_UNUSED void quds_write_%s(quds_%s v) {\n"
+                          "    (void)v;\n"
                           "    quds_write_ch('[');\n"
                           "    for (int64_t i = 0; i < INT64_C(%" PRId64 "); i++) {\n"
                           "        if (i > 0) quds_write_cstr(\", \");\n"
