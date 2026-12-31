@@ -1,0 +1,41 @@
+use std/math as sm
+
+value class TokenItem:
+  value: int
+
+  public @noalloc doubled() -> int:
+    return value * 2
+
+class OuterHolder:
+  var inner: InnerPool
+  var dt: double
+
+  public @noalloc step_dt() -> double:
+    return dt
+
+class InnerPool:
+  var count: int
+
+  public bump() -> void:
+    count += 1
+
+public @noalloc half_sixtieth() -> double:
+  return 1.0 / 60.0
+
+@noalloc public quarter_val() -> double:
+  return 1.0 / 4.0
+
+main():
+  dt = half_sixtieth()
+  print dt > 0.016 and dt < 0.017
+  print quarter_val() == 0.25
+  t = TokenItem(value: 21)
+  print t.value
+  print t.doubled()
+  var pool = InnerPool(count: 10)
+  pool.bump()
+  var holder = OuterHolder(inner: pool, dt: 1.0 / 60.0)
+  print holder.inner.count
+  print holder.step_dt() > 0.016
+  print sm.math_cos(0.0) == 1.0
+  print sm.math_sin(0.0) == 0.0

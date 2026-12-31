@@ -291,13 +291,16 @@ int main(int argc, char **argv) {
         merge_target_config(&opts, manifest_target_config(&manifest, active_os), !cli_cc, NULL);
 
         for (size_t i = 0; i < manifest.dep_count && opts.dep_count < 32; i++) {
-            opts.deps[opts.dep_count].name = manifest.deps[i].name;
-            opts.deps[opts.dep_count].path = manifest.deps[i].path;
+            opts.deps[opts.dep_count].name = pool_copy_str(manifest.deps[i].name);
+            opts.deps[opts.dep_count].path = pool_copy_str(manifest.deps[i].path);
             opts.dep_count++;
+        }
 
-            /* Inherit native build & active target config from dependency's quds.toml */
+        /* BFS over direct and transitive [dependencies] to inherit native build & target configs */
+        for (size_t i = 0; i < opts.dep_count; i++) {
+            const char *dep_dir = opts.deps[i].path;
             char dep_toml[640];
-            snprintf(dep_toml, sizeof(dep_toml), "%s/quds.toml", manifest.deps[i].path);
+            snprintf(dep_toml, sizeof(dep_toml), "%s/quds.toml", dep_dir);
             QudsManifest dep_m;
             memset(&dep_m, 0, sizeof(dep_m));
             if (quds_manifest_load(dep_toml, &dep_m)) {
@@ -306,15 +309,15 @@ int main(int argc, char **argv) {
                 }
                 for (size_t j = 0; j < dep_m.include_dir_count; j++) {
                     add_opt_unique(opts.include_dirs, &opts.include_dir_count, 16,
-                                   pool_join_path(manifest.deps[i].path, dep_m.include_dirs[j]));
+                                   pool_join_path(dep_dir, dep_m.include_dirs[j]));
                 }
                 for (size_t j = 0; j < dep_m.c_source_count; j++) {
                     add_opt_unique(opts.c_sources, &opts.c_source_count, 16,
-                                   pool_join_path(manifest.deps[i].path, dep_m.c_sources[j]));
+                                   pool_join_path(dep_dir, dep_m.c_sources[j]));
                 }
                 for (size_t j = 0; j < dep_m.asm_source_count; j++) {
                     add_opt_unique(opts.asm_sources, &opts.asm_source_count, 16,
-                                   pool_join_path(manifest.deps[i].path, dep_m.asm_sources[j]));
+                                   pool_join_path(dep_dir, dep_m.asm_sources[j]));
                 }
                 for (size_t j = 0; j < dep_m.cflag_count; j++) {
                     add_opt_unique(opts.extra_cflags, &opts.extra_cflag_count, 16, pool_copy_str(dep_m.cflags[j]));
@@ -322,8 +325,23 @@ int main(int argc, char **argv) {
                 for (size_t j = 0; j < dep_m.ldflag_count; j++) {
                     add_opt_unique(opts.extra_ldflags, &opts.extra_ldflag_count, 16, pool_copy_str(dep_m.ldflags[j]));
                 }
-                merge_target_config(&opts, manifest_target_config(&dep_m, active_os),
-                                    false, manifest.deps[i].path);
+                merge_target_config(&opts, manifest_target_config(&dep_m, active_os), false, dep_dir);
+                for (size_t k = 0; k < dep_m.dep_count && opts.dep_count < 32; k++) {
+                    const char *sub_path = pool_join_path(dep_dir, dep_m.deps[k].path);
+                    bool seen = false;
+                    for (size_t e = 0; e < opts.dep_count; e++) {
+                        if (strcmp(opts.deps[e].name, dep_m.deps[k].name) == 0 ||
+                            strcmp(opts.deps[e].path, sub_path) == 0) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        opts.deps[opts.dep_count].name = pool_copy_str(dep_m.deps[k].name);
+                        opts.deps[opts.dep_count].path = sub_path;
+                        opts.dep_count++;
+                    }
+                }
             }
         }
     }

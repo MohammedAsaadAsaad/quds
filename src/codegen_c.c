@@ -1148,10 +1148,21 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_appendf(em->out, ")%" PRId64 "LL)", e->as.int_val);
             }
             break;
-        case EXPR_FLOAT:
-            if (e->type.kind == TY_F32) quds_buf_appendf(em->out, "((float)%.17g)", e->as.float_val);
-            else quds_buf_appendf(em->out, "%.17g", e->as.float_val);
+        case EXPR_FLOAT: {
+            char fbuf[64];
+            snprintf(fbuf, sizeof(fbuf), "%.17g", e->as.float_val);
+            if (!strchr(fbuf, '.') && !strchr(fbuf, 'e') && !strchr(fbuf, 'E')) {
+                size_t flen = strlen(fbuf);
+                if (flen + 2 < sizeof(fbuf)) {
+                    fbuf[flen] = '.';
+                    fbuf[flen + 1] = '0';
+                    fbuf[flen + 2] = '\0';
+                }
+            }
+            if (e->type.kind == TY_F32) quds_buf_appendf(em->out, "((float)%s)", fbuf);
+            else quds_buf_append(em->out, fbuf);
             break;
+        }
         case EXPR_BOOL: quds_buf_append(em->out, e->as.bool_val ? "true" : "false"); break;
         case EXPR_STRING:
             quds_buf_append(em->out, "quds_str_lit(");
@@ -3173,9 +3184,9 @@ static void emit_class_def(Emitter *em, const QudsClassDecl *cls) {
         QudsType ft = cls->fields[f].type_ref.resolved;
         QudsStrView fn = cls->fields[f].name;
         if (ft.kind == TY_CLASS) {
-            quds_buf_appendf(em->out, "    if (self->qf_%.*s) visit(&self->qf_%.*s->hdr, ctx);\n", (int)fn.len, fn.data, (int)fn.len, fn.data);
+            quds_buf_appendf(em->out, "    if (self->qf_%.*s) visit((QudsRcHeader *)self->qf_%.*s, ctx);\n", (int)fn.len, fn.data, (int)fn.len, fn.data);
         } else if (ft.kind == TY_OPTIONAL && ft.elem && ft.elem->kind == TY_CLASS) {
-            quds_buf_appendf(em->out, "    if (self->qf_%.*s.has_value && self->qf_%.*s.value) visit(&self->qf_%.*s.value->hdr, ctx);\n",
+            quds_buf_appendf(em->out, "    if (self->qf_%.*s.has_value && self->qf_%.*s.value) visit((QudsRcHeader *)self->qf_%.*s.value, ctx);\n",
                              (int)fn.len, fn.data, (int)fn.len, fn.data, (int)fn.len, fn.data);
         } else if (ft.kind == TY_INTERFACE) {
             quds_buf_appendf(em->out, "    if (self->qf_%.*s.obj) visit(self->qf_%.*s.obj, ctx);\n", (int)fn.len, fn.data, (int)fn.len, fn.data);
