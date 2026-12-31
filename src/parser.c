@@ -1441,6 +1441,12 @@ static QudsFuncDecl *parse_func_decl(Parser *p, QudsValueClassDecl *owner_vc,
             expect(p, TOK_COLON, "expected ':' after parameter name");
             param.type_ref = parse_type_ref(p);
             param.span = quds_span_merge(pstart, param.type_ref.span);
+            if (match(p, TOK_ASSIGN)) {
+                param.default_expr = parse_expr(p);
+                if (param.default_expr) {
+                    param.span = quds_span_merge(pstart, param.default_expr->span);
+                }
+            }
 
             if (pcount >= pcap) {
                 size_t nc = pcap ? pcap * 2 : 4;

@@ -1,0 +1,62 @@
+# Conformance 30: Named Parameters & Default Parameter Values on Functions, Methods, and Generics
+
+const DEFAULT_PORT = 8080
+
+make_default_port() -> int:
+  return DEFAULT_PORT + 43
+
+connect(host: String, port: int = make_default_port(), tls: bool = false, tag: String = "default_heap_tag_" + "0123456789") -> String:
+  proto = if tls: "https" else: "http"
+  return "{proto}://{host}:{port}/{tag}"
+
+consume(take msg: String = "owned_heap_default_" + "0123456789") -> int:
+  return msg.byteLength
+
+wrap<T>(val: T, repeat_n: int = 3) -> List<T>:
+  var out: List<T> = []
+  var i = 0
+  while i < repeat_n:
+    out.add(val)
+    i += 1
+  return out
+
+value class Formatter:
+  prefix: String
+
+  format(body: String, sep: String = ": ", suffix: String = "!") -> String:
+    return prefix + sep + body + suffix
+
+class Counter:
+  var total: int
+
+  add(delta: int = 1, scale: int = 1) -> int:
+    total = total + (delta * scale)
+    return total
+
+main():
+  # 1. All defaults (exercises helper call in default + heap String temp drop)
+  print connect("quds.org")
+  # 2. Positional + selective named override
+  print connect("127.0.0.1", tls: true)
+  # 3. Full named reordering
+  print connect(tag: "api", tls: true, port: 443, host: "quds.dev")
+
+  # 4. take param with owned heap default (0 leaks, 0 double-free)
+  print consume()
+  print consume(msg: "hi")
+
+  # 5. Generic function with defaulted parameter
+  nums_def = wrap<int>(7)
+  nums_named = wrap<int>(repeat_n: 2, val: 9)
+  print nums_def.length
+  print nums_named.length
+
+  # 6. Value class method with default & named params
+  fmt = Formatter("Quds")
+  print fmt.format("أصيل")
+  print fmt.format(suffix: ".", body: "أصيل", sep: " — ")
+
+  # 7. Heap class method with default & named params
+  c = Counter(10)
+  print c.add()
+  print c.add(scale: 5, delta: 2)

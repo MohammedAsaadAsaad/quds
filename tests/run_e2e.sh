@@ -90,6 +90,7 @@ run_conformance "tests/conformance/26_embed_assets.quds" "$(printf '8\n81\n68\n3
 run_conformance "tests/conformance/27_if_temps_slice_utf8.quds" "$(printf '2895\n8\n327\n4\n85\n90\n85\nق\nمرحب\nقدس\n1605\n1602\n-1')"
 run_conformance "tests/conformance/28_list_insert_remove_fs_dir.quds" "$(printf '4\nfirst_heap_allocated_line_alpha\nsecond_heap_allocated_line_beta\n2\nfirst_heap_allocated_line_alpha\n24\n29\n-1\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n2')"
 run_conformance "tests/conformance/29_binary_io_endian_mutex_lock_proc.quds" "$(printf 'true\ntrue\ntrue\nقدس-Quds\n5\n2\n153\ntrue\n9876543210\ntrue\n64\ntrue\n64\n100\n100\ntrue\ntrue\ntrue\n0\nquds_proc_ok')"
+run_conformance "tests/conformance/30_named_and_default_params.quds" "$(printf 'http://quds.org:8123/default_heap_tag_0123456789\nhttps://127.0.0.1:8123/default_heap_tag_0123456789\nhttps://quds.dev:443/api\n29\n2\n3\n2\nQuds: أصيل!\nQuds — أصيل.\n11\n21')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -141,6 +142,7 @@ run_negative "tests/negative/18_private_module_symbol.quds" "E274"
 run_negative "tests/negative/19_static_var_heap_type.quds" "E222"
 run_negative "tests/negative/20_immutable_fixed_array.quds" "E223"
 run_negative "tests/negative/21_embed_missing_asset.quds" "E262"
+run_negative "tests/negative/22_default_param_type_mismatch.quds" "E214"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'

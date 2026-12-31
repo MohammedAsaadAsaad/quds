@@ -266,6 +266,7 @@ static QudsFuncDecl *clone_func(QudsArena *arena, const QudsFuncDecl *fn, QudsVa
         for (size_t i = 0; i < fn->param_count; i++) {
             c->params[i] = fn->params[i];
             c->params[i].type_ref = clone_type_ref(arena, fn->params[i].type_ref);
+            c->params[i].default_expr = clone_expr(arena, fn->params[i].default_expr);
         }
     }
     if (fn->is_expr_body) c->expr_body = clone_expr(arena, fn->expr_body);
@@ -665,6 +666,7 @@ static void check_noalloc_violation(Sema *s, QudsSpan span, const char *what) {
 
 static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr);
 static void check_func_body(Sema *s, QudsFuncDecl *fn);
+static void check_func_param_defaults(Sema *s, QudsFuncDecl *fn);
 
 static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
                                               const QudsType *args, size_t arg_count, QudsSpan span) {
@@ -731,6 +733,7 @@ static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
         for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(s, &fn->params[p].type_ref);
         if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(s, &fn->return_type_ref);
         else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
+        check_func_param_defaults(s, fn);
         check_func_body(s, fn);
     }
 
@@ -791,6 +794,7 @@ static QudsFuncDecl *instantiate_func(Sema *s, QudsFuncDecl *tmpl,
     for (size_t p = 0; p < spec->param_count; p++) resolve_type_ref(s, &spec->params[p].type_ref);
     if (spec->has_return_type) spec->resolved_return_type = resolve_type_ref(s, &spec->return_type_ref);
     else if (!spec->is_expr_body) spec->resolved_return_type = quds_type_primitive(TY_VOID);
+    check_func_param_defaults(s, spec);
     check_func_body(s, spec);
 
     s->scope = saved_scope;
@@ -1379,7 +1383,7 @@ static void check_call_args_against_params(Sema *s, QudsExpr *call,
 
     for (size_t j = 0; j < target_count; j++) {
         if (order[j] == -1) {
-            if (is_ctor && fields[j].default_expr != NULL) continue;
+            if (is_ctor ? (fields[j].default_expr != NULL) : (params[j].default_expr != NULL)) continue;
             QudsStrView pname = is_ctor ? fields[j].name : params[j].name;
             quds_diag_errorf(s->diags, call->span, "E216",
                              "missing required argument '%.*s' in call to '%s'",
@@ -3316,6 +3320,37 @@ static bool check_block(Sema *s, QudsBlock *block) {
     return returns;
 }
 
+static void check_func_param_defaults(Sema *s, QudsFuncDecl *fn) {
+    if (!fn) return;
+    uint32_t saved_mod = s->cur_mod_id;
+    QudsFuncDecl *saved_fn = s->cur_func;
+    Scope *saved_scope = s->scope;
+    Scope *root = s->scope;
+    while (root && root->parent) root = root->parent;
+    s->cur_mod_id = fn->mod_id;
+    s->cur_func = NULL;
+    s->scope = root;
+    for (size_t p = 0; p < fn->param_count; p++) {
+        if (!fn->params[p].default_expr) continue;
+        if (fn->params[p].is_mut) {
+            quds_diag_errorf(s->diags, fn->params[p].span, "E215",
+                             "'mut' parameter '%.*s' cannot have a default value",
+                             (int)fn->params[p].name.len, fn->params[p].name.data);
+        }
+        QudsType expected = fn->params[p].type_ref.resolved;
+        QudsType got = check_expr(s, fn->params[p].default_expr, expected);
+        if (!check_assignable(fn->params[p].default_expr, expected)) {
+            quds_diag_errorf(s->diags, fn->params[p].default_expr->span, "E214",
+                             "default value type mismatch for parameter '%.*s': expected '%s', got '%s'",
+                             (int)fn->params[p].name.len, fn->params[p].name.data,
+                             quds_type_name(expected), quds_type_name(got));
+        }
+    }
+    s->scope = saved_scope;
+    s->cur_func = saved_fn;
+    s->cur_mod_id = saved_mod;
+}
+
 static void check_func_body(Sema *s, QudsFuncDecl *fn) {
     if (fn->is_checked || fn->is_signature_only) return;
     fn->is_checked = true;
@@ -3583,6 +3618,24 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
     }
     s.cur_mod_id = 0;
+
+    /* Check parameter defaults on all interfaces, value classes, classes, and non-generic functions */
+    for (size_t i = 0; i < prog->iface_count; i++) {
+        QudsInterfaceDecl *ifc = prog->interfaces[i];
+        for (size_t m = 0; m < ifc->method_count; m++) check_func_param_defaults(&s, ifc->methods[m]);
+    }
+    for (size_t i = 0; i < prog->vclass_count; i++) {
+        QudsValueClassDecl *vc = prog->vclasses[i];
+        if (vc->type_param_count > 0) continue;
+        for (size_t m = 0; m < vc->method_count; m++) check_func_param_defaults(&s, vc->methods[m]);
+    }
+    for (size_t i = 0; i < prog->class_count; i++) {
+        QudsClassDecl *cls = prog->classes[i];
+        for (size_t m = 0; m < cls->method_count; m++) check_func_param_defaults(&s, cls->methods[m]);
+    }
+    for (size_t i = 0; i < prog->func_count; i++) {
+        if (prog->funcs[i]->type_param_count == 0) check_func_param_defaults(&s, prog->funcs[i]);
+    }
 
     /* Check defaults & method bodies on value classes and heap classes */
     for (size_t i = 0; i < prog->vclass_count; i++) {

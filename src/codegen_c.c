@@ -461,6 +461,13 @@ static bool expr_needs_hoist(const QudsExpr *e) {
             for (size_t i = 0; i < e->as.call.arg_count; i++) {
                 if (expr_needs_hoist(e->as.call.args[i].value)) return true;
             }
+            if (e->as.call.resolved_func && e->as.call.arg_order) {
+                const QudsFuncDecl *rf = e->as.call.resolved_func;
+                for (size_t p = 0; p < rf->param_count; p++) {
+                    if (e->as.call.arg_order[p] < 0 && rf->params[p].default_expr &&
+                        expr_needs_hoist(rf->params[p].default_expr)) return true;
+                }
+            }
             return false;
         case EXPR_INTERP:
             for (size_t i = 0; i < e->as.interp.count; i++) {
@@ -785,6 +792,15 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
                     }
                 }
                 if (!consumes) hoist_temp_owned(em, arg);
+            }
+            if (e->as.call.resolved_func && e->as.call.arg_order) {
+                const QudsFuncDecl *rf = e->as.call.resolved_func;
+                for (size_t p = 0; p < rf->param_count; p++) {
+                    if (e->as.call.arg_order[p] < 0 && rf->params[p].default_expr) {
+                        hoist_exprs(em, rf->params[p].default_expr);
+                        if (!rf->params[p].is_take) hoist_temp_owned(em, rf->params[p].default_expr);
+                    }
+                }
             }
             if (e->as.call.builtin_method == BM_TG_SPAWN) {
                 uint32_t tid = ++em->tmp_counter;
@@ -1694,7 +1710,8 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 for (size_t i = 0; i < m->param_count; i++) {
                     quds_buf_append(em->out, ", ");
                     int arg_idx = e->as.call.arg_order ? e->as.call.arg_order[i] : (int)i;
-                    emit_expr_as(em, e->as.call.args[arg_idx].value, m->params[i].type_ref.resolved);
+                    const QudsExpr *arg_val = (arg_idx >= 0) ? e->as.call.args[arg_idx].value : m->params[i].default_expr;
+                    emit_expr_as(em, arg_val, m->params[i].type_ref.resolved);
                 }
                 quds_buf_push_char(em->out, ')');
                 break;
@@ -1774,7 +1791,7 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                     if (!first) quds_buf_append(em->out, ", ");
                     first = false;
                     int arg_idx = e->as.call.arg_order ? e->as.call.arg_order[i] : (int)i;
-                    const QudsExpr *arg_val = e->as.call.args[arg_idx].value;
+                    const QudsExpr *arg_val = (arg_idx >= 0) ? e->as.call.args[arg_idx].value : fn->params[i].default_expr;
                     if (fn->params[i].is_mut) {
                         if (arg_val->kind == EXPR_IDENT && arg_val->as.ident.is_mut_param) {
                             quds_buf_appendf(em->out, "quds_v_%.*s_%u",
@@ -3559,7 +3576,15 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e) {
                 reach_walk_expr(rs, e->as.call.args[i].value);
             }
             if (e->as.call.resolved_func) {
-                reach_mark_func(rs, e->as.call.resolved_func);
+                const QudsFuncDecl *rf = e->as.call.resolved_func;
+                reach_mark_func(rs, rf);
+                if (e->as.call.arg_order) {
+                    for (size_t p = 0; p < rf->param_count; p++) {
+                        if (e->as.call.arg_order[p] < 0 && rf->params[p].default_expr) {
+                            reach_walk_expr(rs, rf->params[p].default_expr);
+                        }
+                    }
+                }
             }
             if (e->as.call.resolved_ctor) {
                 const QudsValueClassDecl *vc = e->as.call.resolved_ctor;

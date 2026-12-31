@@ -115,6 +115,7 @@ struct QudsTypeRef {
 typedef struct QudsParam {
     QudsStrView name;
     QudsTypeRef type_ref;
+    QudsExpr *default_expr; /* optional */
     bool is_mut;
     bool is_take;
     QudsMemTier mem_tier;

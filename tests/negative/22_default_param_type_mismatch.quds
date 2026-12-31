@@ -1,0 +1,7 @@
+# Negative 22: Default parameter value type mismatch (E214)
+
+bad_fn(x: int = "not_an_int") -> int:
+  return x
+
+main():
+  print bad_fn()
