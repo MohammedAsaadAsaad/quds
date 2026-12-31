@@ -47,6 +47,300 @@ QUDS_WEAK size_t strlen(const char *s) {
     return n;
 }
 
+#ifdef QUDS_WASM
+
+__attribute__((import_module("env"), import_name("quds_wasm_write")))
+extern void quds_wasm_write(const char *data, int32_t len);
+
+extern unsigned char __heap_base;
+
+typedef struct QudsWasmBlock {
+    size_t size;
+    size_t is_free;
+    struct QudsWasmBlock *next;
+    size_t _pad;
+} QudsWasmBlock;
+
+static QudsWasmBlock *g_wasm_head = NULL;
+static QudsWasmBlock *g_wasm_tail = NULL;
+static uintptr_t g_wasm_brk = 0;
+static uintptr_t g_wasm_end = 0;
+
+void quds_kprint(const char *data, size_t len) {
+    if (data && len > 0) {
+        quds_wasm_write(data, (int32_t)len);
+    }
+}
+
+_Noreturn void quds_kpanic(const char *file, uint32_t line, const char *msg, size_t len) {
+    (void)file;
+    (void)line;
+    quds_kprint("panic: ", 7);
+    if (msg && len > 0) quds_kprint(msg, len);
+    quds_kprint("\n", 1);
+    __builtin_trap();
+}
+
+void *quds_kalloc(size_t size) {
+    if (size == 0) size = 16;
+    size = (size + 15U) & ~(size_t)15U;
+
+    if (g_wasm_brk == 0) {
+        g_wasm_brk = ((uintptr_t)&__heap_base + 15U) & ~(uintptr_t)15U;
+        g_wasm_end = (uintptr_t)__builtin_wasm_memory_size(0) * (uintptr_t)65536U;
+    }
+
+    /* First-fit search with adjacent free-block coalescing */
+    for (QudsWasmBlock *cur = g_wasm_head; cur != NULL; cur = cur->next) {
+        if (cur->is_free) {
+            while (cur->next && cur->next->is_free &&
+                   ((uintptr_t)(cur + 1) + cur->size) == (uintptr_t)cur->next) {
+                cur->size += sizeof(QudsWasmBlock) + cur->next->size;
+                cur->next = cur->next->next;
+                if (cur->next == NULL) g_wasm_tail = cur;
+            }
+            if (cur->size >= size) {
+                if (cur->size >= size + sizeof(QudsWasmBlock) + 16U) {
+                    QudsWasmBlock *rem = (QudsWasmBlock *)((unsigned char *)(cur + 1) + size);
+                    rem->size = cur->size - size - sizeof(QudsWasmBlock);
+                    rem->is_free = 1;
+                    rem->next = cur->next;
+                    rem->_pad = 0;
+                    cur->size = size;
+                    cur->next = rem;
+                    if (g_wasm_tail == cur) g_wasm_tail = rem;
+                }
+                cur->is_free = 0;
+                return (void *)(cur + 1);
+            }
+        }
+    }
+
+    size_t total = sizeof(QudsWasmBlock) + size;
+    if (g_wasm_brk + total > g_wasm_end) {
+        size_t deficit = (size_t)((g_wasm_brk + total) - g_wasm_end);
+        size_t pages = (deficit + 65535U) / 65536U;
+        if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) {
+            quds_kpanic("quds_rt", 0, "wasm out of memory", 18);
+        }
+        g_wasm_end += (uintptr_t)pages * (uintptr_t)65536U;
+    }
+
+    QudsWasmBlock *blk = (QudsWasmBlock *)g_wasm_brk;
+    g_wasm_brk += total;
+    blk->size = size;
+    blk->is_free = 0;
+    blk->next = NULL;
+    blk->_pad = 0;
+    if (!g_wasm_head) {
+        g_wasm_head = blk;
+        g_wasm_tail = blk;
+    } else {
+        g_wasm_tail->next = blk;
+        g_wasm_tail = blk;
+    }
+    return (void *)(blk + 1);
+}
+
+void quds_kfree(void *ptr, size_t size) {
+    (void)size;
+    if (!ptr) return;
+    QudsWasmBlock *blk = ((QudsWasmBlock *)ptr) - 1;
+    blk->is_free = 1;
+}
+
+QudsString quds_env_os(void) {
+    return quds_str_lit("wasm", 4);
+}
+
+QudsString quds_env_arch(void) {
+    return quds_str_lit("wasm32", 6);
+}
+
+/* Self-contained IEEE-754 math for WebAssembly (hardware ops + high-precision C11) */
+double sqrt(double x) { return __builtin_sqrt(x); }
+double floor(double x) { return __builtin_floor(x); }
+double ceil(double x) { return __builtin_ceil(x); }
+double fabs(double x) { return __builtin_fabs(x); }
+
+double fmod(double x, double y) {
+    if (y == 0.0) return 0.0;
+    double q = __builtin_trunc(x / y);
+    return x - q * y;
+}
+
+static double quds_wasm_sin_reduced(double r) {
+    double r2 = r * r;
+    return r * (1.0 + r2 * (-1.66666666666666657e-1 +
+                      r2 * ( 8.33333333333333322e-3 +
+                      r2 * (-1.98412698412698413e-4 +
+                      r2 * ( 2.75573192239858925e-6 +
+                      r2 * (-2.50521083854417202e-8 +
+                      r2 * ( 1.60590438368216133e-10 +
+                      r2 * (-7.64716373181981641e-13))))))));
+}
+
+static double quds_wasm_cos_reduced(double r) {
+    double r2 = r * r;
+    return 1.0 + r2 * (-0.5 +
+                 r2 * ( 4.16666666666666644e-2 +
+                 r2 * (-1.38888888888888894e-3 +
+                 r2 * ( 2.48015873015873016e-5 +
+                 r2 * (-2.75573192239858925e-7 +
+                 r2 * ( 2.08767569878680990e-9 +
+                 r2 * (-1.14707455977297247e-11)))))));
+}
+
+double sin(double x) {
+    const double INV_HALF_PI = 0.63661977236758134308;
+    const double HALF_PI_HI = 1.57079632673412561417;
+    const double HALF_PI_LO = 6.07710050650619224932e-11;
+    double qd = __builtin_floor(x * INV_HALF_PI + 0.5);
+    int64_t q = (int64_t)qd;
+    double r = (x - qd * HALF_PI_HI) - qd * HALF_PI_LO;
+    int quad = (int)(q & 3);
+    if (quad == 0) return quds_wasm_sin_reduced(r);
+    if (quad == 1) return quds_wasm_cos_reduced(r);
+    if (quad == 2) return -quds_wasm_sin_reduced(r);
+    return -quds_wasm_cos_reduced(r);
+}
+
+double cos(double x) {
+    const double INV_HALF_PI = 0.63661977236758134308;
+    const double HALF_PI_HI = 1.57079632673412561417;
+    const double HALF_PI_LO = 6.07710050650619224932e-11;
+    double qd = __builtin_floor(x * INV_HALF_PI + 0.5);
+    int64_t q = (int64_t)qd;
+    double r = (x - qd * HALF_PI_HI) - qd * HALF_PI_LO;
+    int quad = (int)(q & 3);
+    if (quad == 0) return quds_wasm_cos_reduced(r);
+    if (quad == 1) return -quds_wasm_sin_reduced(r);
+    if (quad == 2) return -quds_wasm_cos_reduced(r);
+    return quds_wasm_sin_reduced(r);
+}
+
+double tan(double x) {
+    double c = cos(x);
+    if (c == 0.0) return 0.0;
+    return sin(x) / c;
+}
+
+static double quds_wasm_atan_pos(double x) {
+    const double HALF_PI = 1.57079632679489661923;
+    const double SIXTH_PI = 0.52359877559829887308;
+    const double SQRT3 = 1.73205080756887729353;
+    const double TAN_PI_12 = 0.26794919243112270647;
+    bool invert = false;
+    bool shift = false;
+    if (x > 1.0) {
+        x = 1.0 / x;
+        invert = true;
+    }
+    if (x > TAN_PI_12) {
+        x = (x * SQRT3 - 1.0) / (SQRT3 + x);
+        shift = true;
+    }
+    double x2 = x * x;
+    double res = x * (1.0 + x2 * (-1.0/3.0 +
+                       x2 * ( 1.0/5.0 +
+                       x2 * (-1.0/7.0 +
+                       x2 * ( 1.0/9.0 +
+                       x2 * (-1.0/11.0 +
+                       x2 * ( 1.0/13.0 +
+                       x2 * (-1.0/15.0 +
+                       x2 * ( 1.0/17.0)))))))));
+    if (shift) res += SIXTH_PI;
+    if (invert) res = HALF_PI - res;
+    return res;
+}
+
+double atan2(double y, double x) {
+    const double PI = 3.14159265358979323846;
+    const double HALF_PI = 1.57079632679489661923;
+    if (x == 0.0) {
+        if (y > 0.0) return HALF_PI;
+        if (y < 0.0) return -HALF_PI;
+        return 0.0;
+    }
+    double a = quds_wasm_atan_pos(fabs(y / x));
+    if (x > 0.0) return y < 0.0 ? -a : a;
+    return y < 0.0 ? -(PI - a) : (PI - a);
+}
+
+double asin(double x) {
+    if (x <= -1.0) return -1.57079632679489661923;
+    if (x >= 1.0) return 1.57079632679489661923;
+    return atan2(x, sqrt(1.0 - x * x));
+}
+
+double acos(double x) {
+    if (x <= -1.0) return 3.14159265358979323846;
+    if (x >= 1.0) return 0.0;
+    return atan2(sqrt(1.0 - x * x), x);
+}
+
+double exp(double x) {
+    if (x > 709.78) return 1.7976931348623157e308;
+    if (x < -745.13) return 0.0;
+    const double INV_LN2 = 1.44269504088896340736;
+    const double LN2_HI = 0.69314718036912381649;
+    const double LN2_LO = 1.90821492927058770002e-10;
+    double kd = __builtin_floor(x * INV_LN2 + 0.5);
+    int64_t k = (int64_t)kd;
+    double r = (x - kd * LN2_HI) - kd * LN2_LO;
+    double p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0/6.0 + r * (1.0/24.0 +
+                     r * (1.0/120.0 + r * (1.0/720.0 + r * (1.0/5040.0 +
+                     r * (1.0/40320.0 + r * (1.0/362880.0 + r * (1.0/3628800.0))))))))));
+    union { double d; uint64_t u; } scale;
+    int64_t biased = k + 1023;
+    if (biased <= 0) return 0.0;
+    if (biased >= 2047) return 1.7976931348623157e308;
+    scale.u = (uint64_t)biased << 52;
+    return p * scale.d;
+}
+
+double log(double x) {
+    if (x <= 0.0) return -1.7976931348623157e308;
+    const double LN2 = 0.69314718055994530942;
+    union { double d; uint64_t u; } v;
+    v.d = x;
+    int64_t k = (int64_t)((v.u >> 52) & 0x7FFULL) - 1023;
+    v.u = (v.u & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52);
+    double m = v.d;
+    if (m > 1.4142135623730950488) {
+        m *= 0.5;
+        k += 1;
+    }
+    double t = (m - 1.0) / (m + 1.0);
+    double t2 = t * t;
+    double s = t * (1.0 + t2 * (1.0/3.0 + t2 * (1.0/5.0 + t2 * (1.0/7.0 +
+                    t2 * (1.0/9.0 + t2 * (1.0/11.0 + t2 * (1.0/13.0 + t2 * (1.0/15.0))))))));
+    return 2.0 * s + (double)k * LN2;
+}
+
+double pow(double x, double y) {
+    if (y == 0.0) return 1.0;
+    if (x == 0.0) return 0.0;
+    double yi = __builtin_trunc(y);
+    if (y == yi && fabs(yi) < 1e9) {
+        int64_t n = (int64_t)yi;
+        bool neg = n < 0;
+        uint64_t e = neg ? (uint64_t)(-n) : (uint64_t)n;
+        double base = x;
+        double acc = 1.0;
+        while (e > 0) {
+            if (e & 1ULL) acc *= base;
+            base *= base;
+            e >>= 1;
+        }
+        return neg ? (1.0 / acc) : acc;
+    }
+    if (x < 0.0) return 0.0;
+    return exp(y * log(x));
+}
+
+#else /* Bare-metal freestanding kernel hooks */
+
 QUDS_WEAK _Noreturn void quds_kpanic(const char *file, uint32_t line, const char *msg, size_t len) {
     (void)file;
     (void)line;
@@ -70,6 +364,8 @@ QUDS_WEAK void quds_kprint(const char *data, size_t len) {
     (void)data;
     (void)len;
 }
+
+#endif /* QUDS_WASM */
 
 void *quds_rt_alloc(size_t size) {
     if (size == 0) size = 1;

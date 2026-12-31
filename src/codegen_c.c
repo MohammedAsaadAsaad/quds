@@ -3740,6 +3740,12 @@ static void emit_vclass_helpers(Emitter *em, const QudsValueClassDecl *vc) {
 static void emit_func_signature(Emitter *em, const QudsFuncDecl *fn) {
     bool is_exported = (!fn->owner_class && !fn->owner_vclass && fn->is_export);
     if (!is_exported) quds_buf_append(em->out, "static QUDS_UNUSED ");
+    else {
+        QudsStrView ename = fn->export_name.len ? fn->export_name : fn->name;
+        quds_buf_append(em->out, "QUDS_EXPORT(");
+        emit_escaped_c_str(em->out, ename.data, ename.len);
+        quds_buf_append(em->out, ") ");
+    }
     if (fn->is_used) quds_buf_append(em->out, "QUDS_USED ");
     if (fn->is_noinline) quds_buf_append(em->out, "QUDS_NOINLINE ");
     if (fn->is_naked) quds_buf_append(em->out, "QUDS_NAKED ");
@@ -4416,15 +4422,18 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
                     "#else\n"
                     "#define QUDS_CALLCONV_STDCALL\n"
                     "#endif\n"
-                    "#if defined(__GNUC__) || defined(__clang__)\n"
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)\n"
                     "#define QUDS_CALLCONV_WIN64 __attribute__((ms_abi))\n"
                     "#define QUDS_CALLCONV_SYSV64 __attribute__((sysv_abi))\n"
+                    "#else\n"
+                    "#define QUDS_CALLCONV_WIN64\n"
+                    "#define QUDS_CALLCONV_SYSV64\n"
+                    "#endif\n"
+                    "#if defined(__GNUC__) || defined(__clang__)\n"
                     "#define QUDS_ASM_STR2(x) #x\n"
                     "#define QUDS_ASM_STR(x) QUDS_ASM_STR2(x)\n"
                     "#define QUDS_ASM_SYM(name) __asm__(QUDS_ASM_STR(__USER_LABEL_PREFIX__) name)\n"
                     "#else\n"
-                    "#define QUDS_CALLCONV_WIN64\n"
-                    "#define QUDS_CALLCONV_SYSV64\n"
                     "#define QUDS_ASM_SYM(name)\n"
                     "#endif\n");
     /* Extern "C" headers */
@@ -4432,8 +4441,11 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
         if (prog->externs[e]->header.len > 0) {
             QudsStrView h = prog->externs[e]->header;
             if (quds_sv_eq_cstr(h, "quds_rt.h") || quds_sv_eq_cstr(h, "\"quds_rt.h\"")) continue;
+            bool is_math_h = quds_sv_eq_cstr(h, "<math.h>") || quds_sv_eq_cstr(h, "math.h");
+            if (is_math_h) quds_buf_append(out_c, "#ifndef QUDS_WASM\n");
             if (h.data[0] == '<' || h.data[0] == '"') quds_buf_appendf(out_c, "#include %.*s\n", (int)h.len, h.data);
             else quds_buf_appendf(out_c, "#include \"%.*s\"\n", (int)h.len, h.data);
+            if (is_math_h) quds_buf_append(out_c, "#endif\n");
         }
     }
     quds_buf_push_char(out_c, '\n');
@@ -4781,8 +4793,13 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
 
     /* 11. C entry point */
     if (main_fn && !opts.freestanding && !opts.no_main) {
-        quds_buf_append(out_c, "int main(int argc, char **argv) {\n");
-        quds_buf_append(out_c, "    quds_rt_init_args(argc, argv);\n");
+        quds_buf_append(out_c,
+                        "#ifdef QUDS_WASM\n"
+                        "QUDS_EXPORT(\"main\") int main(void) {\n"
+                        "#else\n"
+                        "int main(int argc, char **argv) {\n"
+                        "    quds_rt_init_args(argc, argv);\n"
+                        "#endif\n");
         if (opts.cycle_check_off) quds_buf_append(out_c, "    quds_orc_set_enabled(false);\n");
         if (quds_type_is_int(main_fn->resolved_return_type)) {
             quds_buf_append(out_c, "    int _rc = (int)quds_fn_main();\n");

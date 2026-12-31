@@ -255,9 +255,10 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     } else {
         char rt_buf[512];
         const char *rt_dir = resolve_runtime_dir(opts, rt_buf, sizeof(rt_buf));
-        bool is_android_target = (opts->target_triple && strstr(opts->target_triple, "android") != NULL);
+        bool is_wasm_target = (opts->target_triple && strstr(opts->target_triple, "wasm") != NULL);
+        bool is_android_target = (!is_wasm_target && opts->target_triple && strstr(opts->target_triple, "android") != NULL);
         bool is_win_target = false;
-        if (opts->target_triple && !is_android_target) {
+        if (opts->target_triple && !is_android_target && !is_wasm_target) {
             if (strstr(opts->target_triple, "windows") || strstr(opts->target_triple, "mingw") ||
                 strstr(opts->target_triple, "win64") || strstr(opts->target_triple, "win32")) {
                 is_win_target = true;
@@ -265,9 +266,10 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         }
         char ndk_cc_buf[768];
         const char *cc = opts->cc_path ? opts->cc_path :
+                         (is_wasm_target ? "clang" :
                          (is_android_target ? resolve_android_ndk_cc(opts->target_triple, ndk_cc_buf, sizeof(ndk_cc_buf)) :
                          (is_win_target ? "x86_64-w64-mingw32-gcc" :
-                         (getenv("CC") ? getenv("CC") : "cc")));
+                         (getenv("CC") ? getenv("CC") : "cc"))));
         bool cc_is_clang = (strstr(cc, "clang") != NULL);
         bool cc_has_android_triple = (is_android_target && strstr(cc, "android") != NULL);
 
@@ -286,6 +288,9 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         } else if (opts->command == CMD_BUILD && opts->emit_obj) {
             snprintf(bin_path, sizeof(bin_path), "a.o");
             snprintf(c_path, sizeof(c_path), "a.o.gen.c");
+        } else if (opts->command == CMD_BUILD && is_wasm_target) {
+            snprintf(bin_path, sizeof(bin_path), "a.wasm");
+            snprintf(c_path, sizeof(c_path), "a.wasm.gen.c");
         } else if (opts->command == CMD_BUILD && opts->shared_lib) {
             snprintf(bin_path, sizeof(bin_path), is_win_target ? "a.dll" : "liba.so");
             snprintf(c_path, sizeof(c_path), "liba.so.gen.c");
@@ -299,25 +304,32 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         const char *opt_flags = opts->release ? "-O3 -fno-math-errno -DNDEBUG" :
                                 opts->debug ? "-g -O0" : "-O2";
-        const char *san_flags = (opts->sanitize && !opts->freestanding && !is_win_target && !is_android_target) ?
+        const char *san_flags = (opts->sanitize && !opts->freestanding && !is_win_target && !is_android_target && !is_wasm_target) ?
                                 "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
         QudsBuf mode_cf_buf;
         quds_buf_init(&mode_cf_buf);
-        if (opts->freestanding) {
+        if (is_wasm_target) {
+            quds_buf_append(&mode_cf_buf, "-ffreestanding -fno-builtin -ffunction-sections -fdata-sections -DQUDS_FREESTANDING -DQUDS_WASM");
+        } else if (opts->freestanding) {
             quds_buf_append(&mode_cf_buf, "-ffreestanding -fno-builtin -ffunction-sections -fdata-sections -DQUDS_FREESTANDING");
         } else if (is_win_target || is_android_target) {
             quds_buf_append(&mode_cf_buf, "-ffunction-sections -fdata-sections");
         } else {
             quds_buf_append(&mode_cf_buf, "-pthread -ffunction-sections -fdata-sections");
         }
-        if (opts->shared_lib && !is_win_target) {
+        if (opts->shared_lib && !is_win_target && !is_wasm_target) {
             quds_buf_append(&mode_cf_buf, " -fPIC");
         }
         const char *mode_cflags = mode_cf_buf.data ? mode_cf_buf.data : "";
 
         QudsBuf target_flag;
         quds_buf_init(&target_flag);
-        if (opts->target_triple && cc_is_clang && !cc_has_android_triple) {
+        if (is_wasm_target && cc_is_clang) {
+            const char *wt = (strcmp(opts->target_triple, "wasm") == 0 || strcmp(opts->target_triple, "wasm32") == 0)
+                                 ? "wasm32-unknown-unknown"
+                                 : opts->target_triple;
+            quds_buf_appendf(&target_flag, "-target '%s'", wt);
+        } else if (opts->target_triple && cc_is_clang && !cc_has_android_triple) {
             quds_buf_appendf(&target_flag, "-target '%s'", opts->target_triple);
         }
 
@@ -335,30 +347,37 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 
         QudsBuf link_flags;
         quds_buf_init(&link_flags);
-        if (opts->shared_lib) {
-            quds_buf_append(&link_flags, " -shared");
-        }
-        if (opts->freestanding) {
-            quds_buf_append(&link_flags, " -ffreestanding -nostdlib");
-        } else if (!is_win_target && !is_android_target) {
-            quds_buf_append(&link_flags, " -pthread");
-        }
-        if (is_android_target && opts->shared_lib) {
-            quds_buf_append(&link_flags, " -Wl,-z,max-page-size=16384");
-        }
+        if (is_wasm_target) {
+            quds_buf_append(&link_flags, " -nostdlib -Wl,--no-entry -Wl,--gc-sections -Wl,--allow-undefined -Wl,--export-memory");
+            if (opts->release && !opts->debug) {
+                quds_buf_append(&link_flags, " -Wl,--strip-all");
+            }
+        } else {
+            if (opts->shared_lib) {
+                quds_buf_append(&link_flags, " -shared");
+            }
+            if (opts->freestanding) {
+                quds_buf_append(&link_flags, " -ffreestanding -nostdlib");
+            } else if (!is_win_target && !is_android_target) {
+                quds_buf_append(&link_flags, " -pthread");
+            }
+            if (is_android_target && opts->shared_lib) {
+                quds_buf_append(&link_flags, " -Wl,-z,max-page-size=16384");
+            }
 #if defined(__APPLE__)
-        if (!opts->freestanding) quds_buf_append(&link_flags, " -Wl,-dead_strip");
-        if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
-            quds_buf_append(&link_flags, " -Wl,-x");
-        }
+            if (!opts->freestanding) quds_buf_append(&link_flags, " -Wl,-dead_strip");
+            if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
+                quds_buf_append(&link_flags, " -Wl,-x");
+            }
 #else
-        if (!opts->sanitize) {
-            quds_buf_append(&link_flags, " -Wl,--gc-sections");
-        }
-        if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
-            quds_buf_append(&link_flags, " -s");
-        }
+            if (!opts->sanitize) {
+                quds_buf_append(&link_flags, " -Wl,--gc-sections");
+            }
+            if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
+                quds_buf_append(&link_flags, " -s");
+            }
 #endif
+        }
         if (opts->linker_script && opts->linker_script[0]) {
             quds_buf_appendf(&link_flags, " -T '%s'", opts->linker_script);
         }
@@ -368,9 +387,11 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         bool has_m = false;
         for (size_t i = 0; i < opts->link_lib_count; i++) {
             if (strcmp(opts->link_libs[i], "m") == 0) has_m = true;
-            quds_buf_appendf(&link_flags, " -l%s", opts->link_libs[i]);
+            if (!is_wasm_target) {
+                quds_buf_appendf(&link_flags, " -l%s", opts->link_libs[i]);
+            }
         }
-        if (!opts->freestanding && !has_m && c_uses_math(&c_out)) {
+        if (!opts->freestanding && !is_wasm_target && !has_m && c_uses_math(&c_out)) {
             quds_buf_append(&link_flags, " -lm");
         }
 

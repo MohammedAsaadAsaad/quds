@@ -59,6 +59,7 @@ typedef struct QudsManifest {
     QudsTargetConfig target_windows;
     QudsTargetConfig target_macos;
     QudsTargetConfig target_android;
+    QudsTargetConfig target_wasm;
     QudsManifestDep deps[32];
     size_t dep_count;
 } QudsManifest;

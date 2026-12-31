@@ -550,6 +550,20 @@ gfx = { path = "../gfx_win" }
 
 [target.android.dependencies]
 gfx = { path = "../gfx_android" }
+
+[target.wasm.dependencies]
+gfx = { path = "../gfx_wasm" }
+EOF
+mkdir -p build/target_dep_test/gfx_wasm/src
+cat > build/target_dep_test/gfx_wasm/quds.toml << 'EOF'
+[package]
+name = "gfx_wasm"
+version = "0.1.0"
+lib = "src/lib.quds"
+EOF
+cat > build/target_dep_test/gfx_wasm/src/lib.quds << 'EOF'
+public backend_tag() -> String:
+  return "WASM_BACKEND_OK"
 EOF
 cat > build/target_dep_test/app/src/main.quds << 'EOF'
 use gfx as g
@@ -575,6 +589,15 @@ if printf '%s' "$tdep_and_c" | grep -q "ANDROID_BACKEND_OK" && \
     PASS=$((PASS + 1))
 else
     echo "  [FAIL] target.android.dependencies did not resolve Android package"
+    FAIL=$((FAIL + 1))
+fi
+tdep_wasm_c=$(cd build/target_dep_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" emit-c --target wasm32)
+if printf '%s' "$tdep_wasm_c" | grep -q "WASM_BACKEND_OK" && \
+   ! printf '%s' "$tdep_wasm_c" | grep -q "LINUX_BACKEND_OK"; then
+    echo "  [PASS] target.wasm.dependencies resolves Wasm package under unified alias"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] target.wasm.dependencies did not resolve Wasm package"
     FAIL=$((FAIL + 1))
 fi
 rm -rf build/target_dep_test
@@ -614,6 +637,64 @@ if [ -d "${ANDROID_HOME:-/opt/android-sdk}/ndk" ]; then
     fi
 fi
 rm -rf build/shared_test
+
+# 5g. WebAssembly (--target wasm32) build & live Node.js execution (minimal tree-shaken + full runtime)
+if command -v wasm-ld >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+    rm -rf build/wasm_test
+    mkdir -p build/wasm_test
+    cat > build/wasm_test/tiny.quds << 'EOF'
+@export("wasm_fib")
+public wasm_fib(n: i32) -> i32:
+  if n <= (1 to i32):
+    return n
+  return wasm_fib(n - (1 to i32)) + wasm_fib(n - (2 to i32))
+EOF
+    cat > build/wasm_test/full.quds << 'EOF'
+use std/math as m
+
+class Box:
+  var name: String
+  var total: int = 0
+
+  add(v: int) -> void:
+    total = total + v
+
+@export("wasm_add")
+public wasm_add(a: i32, b: i32) -> i32:
+  return a + b
+
+main():
+  var b = Box(name: "قدس-Wasm")
+  var xs = [10, 20, 30]
+  xs.add(40)
+  for v in xs:
+    b.add(v)
+  s = m.math_sin(m.PI / 2.0)
+  r = m.math_sqrt(81.0)
+  p = m.math_powf(2.0, 8.0)
+  print "{b.name}:{b.total}:{(s * 100.0) to int}:{r to int}:{p to int}"
+EOF
+    $QUDS build build/wasm_test/tiny.quds --target wasm32 --release --no-main -o build/wasm_test/tiny.wasm
+    $QUDS build build/wasm_test/full.quds --target wasm32 --release --leak-check -o build/wasm_test/full.wasm
+    wasm_out=$(node -e '
+      const fs = require("fs");
+      (async () => {
+        const tiny = await WebAssembly.instantiate(fs.readFileSync("build/wasm_test/tiny.wasm"));
+        const f15 = tiny.instance.exports.wasm_fib(15);
+        let mem = null, out = "";
+        const dec = new TextDecoder("utf-8");
+        const full = await WebAssembly.instantiate(fs.readFileSync("build/wasm_test/full.wasm"), {
+          env: { quds_wasm_write(p, l) { out += dec.decode(new Uint8Array(mem.buffer, p, l)); } }
+        });
+        mem = full.instance.exports.memory;
+        const sum = full.instance.exports.wasm_add(19, 23);
+        full.instance.exports.main();
+        console.log(`${f15}|${sum}|${out.trim()}`);
+      })();
+    ')
+    assert_eq "--target wasm32 executes tree-shaken & full leak-checked Wasm in Node.js" "$wasm_out" "610|42|قدس-Wasm:100:100:9:256"
+    rm -rf build/wasm_test
+fi
 
 echo "--- GDB #line DWARF Debug Mapping & Pretty-Printer Verification ---"
 if command -v gdb >/dev/null 2>&1; then

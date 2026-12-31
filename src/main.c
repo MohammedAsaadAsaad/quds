@@ -30,11 +30,15 @@ typedef enum ActiveTargetOS {
     TARGET_OS_LINUX = 0,
     TARGET_OS_WINDOWS,
     TARGET_OS_MACOS,
-    TARGET_OS_ANDROID
+    TARGET_OS_ANDROID,
+    TARGET_OS_WASM
 } ActiveTargetOS;
 
 static ActiveTargetOS resolve_active_target(const char *triple) {
     if (triple && triple[0]) {
+        if (strstr(triple, "wasm")) {
+            return TARGET_OS_WASM;
+        }
         if (strstr(triple, "android")) {
             return TARGET_OS_ANDROID;
         }
@@ -55,6 +59,8 @@ static ActiveTargetOS resolve_active_target(const char *triple) {
     return TARGET_OS_MACOS;
 #elif defined(__ANDROID__)
     return TARGET_OS_ANDROID;
+#elif defined(__wasm__)
+    return TARGET_OS_WASM;
 #else
     return TARGET_OS_LINUX;
 #endif
@@ -90,6 +96,7 @@ static const QudsTargetConfig *manifest_target_config(const QudsManifest *m, Act
     if (os == TARGET_OS_WINDOWS) return &m->target_windows;
     if (os == TARGET_OS_MACOS) return &m->target_macos;
     if (os == TARGET_OS_ANDROID) return &m->target_android;
+    if (os == TARGET_OS_WASM) return &m->target_wasm;
     return &m->target_linux;
 }
 
@@ -264,7 +271,11 @@ int main(int argc, char **argv) {
             const char *src_entry = manifest.entry[0] ? manifest.entry : manifest.lib;
             if (src_entry[0]) opts.input_path = src_entry;
             if (opts.command == CMD_BUILD && !opts.output_path && manifest.name[0]) {
-                if (opts.shared_lib) {
+                if (active_os == TARGET_OS_WASM) {
+                    char w_name[320];
+                    snprintf(w_name, sizeof(w_name), "%s.wasm", manifest.name);
+                    opts.output_path = pool_copy_str(w_name);
+                } else if (opts.shared_lib) {
                     char sh_name[320];
                     if (active_os == TARGET_OS_WINDOWS) {
                         snprintf(sh_name, sizeof(sh_name), "%s.dll", manifest.name);

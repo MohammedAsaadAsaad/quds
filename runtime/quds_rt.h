@@ -41,6 +41,29 @@ void quds_kprint(const char *data, size_t len);
 #define QUDS_SECTION(s)
 #endif
 
+#if defined(__wasm__)
+#define QUDS_EXPORT(name) __attribute__((export_name(name)))
+#else
+#define QUDS_EXPORT(name)
+#endif
+
+#ifdef QUDS_WASM
+double sqrt(double x);
+double sin(double x);
+double cos(double x);
+double tan(double x);
+double asin(double x);
+double acos(double x);
+double atan2(double y, double x);
+double pow(double x, double y);
+double floor(double x);
+double ceil(double x);
+double fabs(double x);
+double exp(double x);
+double log(double x);
+double fmod(double x, double y);
+#endif
+
 static inline QUDS_UNUSED void quds_cpu_relax(void) {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(__i386__)
@@ -630,6 +653,9 @@ int64_t quds_proc_exec(QudsString cmd);
 void *quds_dynlib_open(QudsString path, QudsString *err_out);
 void *quds_dynlib_sym(void *handle, QudsString name);
 void  quds_dynlib_close(void *handle);
+#elif defined(QUDS_WASM)
+QudsString quds_env_os(void);
+QudsString quds_env_arch(void);
 #endif
 
 #endif /* QUDS_RT_H */
