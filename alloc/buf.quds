@@ -5,7 +5,7 @@ extern "C" header "quds_rt.h":
   quds_str_from_raw(data: Ptr<u8>, byte_len: int) -> String
   quds_str_copy_bytes(s: String, dst: Ptr<u8>, max_len: int) -> int
 
-pub value class StringBuf:
+public value class StringBuf:
   parts: List<String>
 
   length() -> int:
@@ -21,14 +21,14 @@ pub value class StringBuf:
       i += 1
     return out
 
-pub new_string_buf() -> StringBuf:
+public new_string_buf() -> StringBuf:
   var items: List<String> = []
   return StringBuf(items)
 
-pub buf_append(mut b: StringBuf, s: String):
+public buf_append(mut b: StringBuf, s: String):
   b.parts.add(s)
 
-pub join_strings(items: List<String>, sep: String) -> String:
+public join_strings(items: List<String>, sep: String) -> String:
   var out = ""
   var i = 0
   while i < items.length:
@@ -38,7 +38,7 @@ pub join_strings(items: List<String>, sep: String) -> String:
     i += 1
   return out
 
-pub repeat_string(s: String, count: int) -> String:
+public repeat_string(s: String, count: int) -> String:
   var out = ""
   var i = 0
   while i < count:
@@ -49,57 +49,57 @@ pub repeat_string(s: String, count: int) -> String:
 # ---- Byte-Buffer Encoders & UTF-8 Conversions on List<u8> ----
 
 @noalloc
-pub put_u16_le(mut buf: List<u8>, off: int, v: u16):
+public put_u16_le(mut buf: List<u8>, off: int, v: u16):
   buf[off] = (v & (0xFF to u16)) to u8
   buf[off + 1] = ((v >> (8 to u16)) & (0xFF to u16)) to u8
 
 @noalloc
-pub put_u32_le(mut buf: List<u8>, off: int, v: u32):
+public put_u32_le(mut buf: List<u8>, off: int, v: u32):
   buf[off] = (v & (0xFF to u32)) to u8
   buf[off + 1] = ((v >> (8 to u32)) & (0xFF to u32)) to u8
   buf[off + 2] = ((v >> (16 to u32)) & (0xFF to u32)) to u8
   buf[off + 3] = ((v >> (24 to u32)) & (0xFF to u32)) to u8
 
 @noalloc
-pub put_u64_le(mut buf: List<u8>, off: int, v: u64):
+public put_u64_le(mut buf: List<u8>, off: int, v: u64):
   put_u32_le(buf, off, (v & (0xFFFFFFFF to u64)) to u32)
   put_u32_le(buf, off + 4, ((v >> (32 to u64)) & (0xFFFFFFFF to u64)) to u32)
 
 @noalloc
-pub put_i64_le(mut buf: List<u8>, off: int, v: int):
+public put_i64_le(mut buf: List<u8>, off: int, v: int):
   put_u64_le(buf, off, v to u64)
 
 @noalloc
-pub put_u32_be(mut buf: List<u8>, off: int, v: u32):
+public put_u32_be(mut buf: List<u8>, off: int, v: u32):
   buf[off] = ((v >> (24 to u32)) & (0xFF to u32)) to u8
   buf[off + 1] = ((v >> (16 to u32)) & (0xFF to u32)) to u8
   buf[off + 2] = ((v >> (8 to u32)) & (0xFF to u32)) to u8
   buf[off + 3] = (v & (0xFF to u32)) to u8
 
-pub push_u16_le(mut buf: List<u8>, v: u16):
+public push_u16_le(mut buf: List<u8>, v: u16):
   buf.add((v & (0xFF to u16)) to u8)
   buf.add(((v >> (8 to u16)) & (0xFF to u16)) to u8)
 
-pub push_u32_le(mut buf: List<u8>, v: u32):
+public push_u32_le(mut buf: List<u8>, v: u32):
   buf.add((v & (0xFF to u32)) to u8)
   buf.add(((v >> (8 to u32)) & (0xFF to u32)) to u8)
   buf.add(((v >> (16 to u32)) & (0xFF to u32)) to u8)
   buf.add(((v >> (24 to u32)) & (0xFF to u32)) to u8)
 
-pub push_u64_le(mut buf: List<u8>, v: u64):
+public push_u64_le(mut buf: List<u8>, v: u64):
   push_u32_le(buf, (v & (0xFFFFFFFF to u64)) to u32)
   push_u32_le(buf, ((v >> (32 to u64)) & (0xFFFFFFFF to u64)) to u32)
 
-pub push_i64_le(mut buf: List<u8>, v: int):
+public push_i64_le(mut buf: List<u8>, v: int):
   push_u64_le(buf, v to u64)
 
-pub push_bytes(mut buf: List<u8>, src: Slice<u8>):
+public push_bytes(mut buf: List<u8>, src: Slice<u8>):
   var i = 0
   while i < src.length:
     buf.add(src[i])
     i += 1
 
-pub push_str_bytes(mut buf: List<u8>, s: String):
+public push_str_bytes(mut buf: List<u8>, s: String):
   n = s.byteLength
   if n <= 0:
     return
@@ -109,7 +109,7 @@ pub push_str_bytes(mut buf: List<u8>, s: String):
     p = buf.asPtr()
     quds_str_copy_bytes(s, p.offset(old_len), n)
 
-pub bytes_to_string(src: Slice<u8>) -> String:
+public bytes_to_string(src: Slice<u8>) -> String:
   if src.length <= 0:
     return ""
   var out = ""
@@ -117,7 +117,7 @@ pub bytes_to_string(src: Slice<u8>) -> String:
     out = quds_str_from_raw(src.asPtr(), src.length)
   return out
 
-pub string_to_bytes(s: String) -> List<u8>:
+public string_to_bytes(s: String) -> List<u8>:
   var out: List<u8> = []
   push_str_bytes(out, s)
   return out

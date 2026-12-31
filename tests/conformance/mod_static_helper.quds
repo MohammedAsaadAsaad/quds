@@ -1,9 +1,9 @@
-# Helper module for testing cross-module pub const and pub static var
+# Helper module for testing cross-module public const and public static var
 
-pub const SECTOR_SIZE: int = 512
-pub static var g_shared_counter: int = 10
-pub static var g_shared_table: [u8; 4] = [1, 2, 3, 4]
+public const SECTOR_SIZE: int = 512
+public static var g_shared_counter: int = 10
+public static var g_shared_table: [u8; 4] = [1, 2, 3, 4]
 
 @noalloc
-pub bump_shared(delta: int):
+public bump_shared(delta: int):
   g_shared_counter += delta

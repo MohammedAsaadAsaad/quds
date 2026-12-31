@@ -17,16 +17,16 @@ extern "C" header "quds_rt.h":
   quds_fs_file_truncate(handle: int, size: int) -> bool
   quds_fs_file_close(handle: int) -> void
 
-pub const OPEN_READ = 0
-pub const OPEN_RDWR = 1
-pub const OPEN_CREATE = 2
-pub const OPEN_APPEND = 3
+public const OPEN_READ = 0
+public const OPEN_RDWR = 1
+public const OPEN_CREATE = 2
+public const OPEN_APPEND = 3
 
-pub const SEEK_SET = 0
-pub const SEEK_CUR = 1
-pub const SEEK_END = 2
+public const SEEK_SET = 0
+public const SEEK_CUR = 1
+public const SEEK_END = 2
 
-pub value class File:
+public value class File:
   handle: int
 
   is_valid() -> bool:
@@ -102,7 +102,7 @@ pub value class File:
       unsafe:
         quds_fs_file_close(handle)
 
-pub open(path: String, mode: int) -> Result<File, String>:
+public open(path: String, mode: int) -> Result<File, String>:
   var h = -1
   unsafe:
     h = quds_fs_file_open(path, mode)
@@ -110,13 +110,13 @@ pub open(path: String, mode: int) -> Result<File, String>:
     return Error("failed to open file: {path}")
   return Ok(File(h))
 
-pub read_text(path: String) -> Result<String, String>:
+public read_text(path: String) -> Result<String, String>:
   return fs_read(path)
 
-pub write_text(path: String, content: String) -> Result<bool, String>:
+public write_text(path: String, content: String) -> Result<bool, String>:
   return fs_write(path, content)
 
-pub read_bytes(path: String) -> Result<List<u8>, String>:
+public read_bytes(path: String) -> Result<List<u8>, String>:
   f = open(path, OPEN_READ)?
   sz = f.size()
   if sz < 0:
@@ -128,7 +128,7 @@ pub read_bytes(path: String) -> Result<List<u8>, String>:
   f.close()
   return Ok(data)
 
-pub write_bytes(path: String, data: Slice<u8>) -> Result<int, String>:
+public write_bytes(path: String, data: Slice<u8>) -> Result<int, String>:
   f = open(path, OPEN_CREATE)?
   n = f.write_bytes(data)
   f.flush()
@@ -137,37 +137,37 @@ pub write_bytes(path: String, data: Slice<u8>) -> Result<int, String>:
     return Error("failed to write bytes: {path}")
   return Ok(n)
 
-pub file_exists(path: String) -> bool:
+public file_exists(path: String) -> bool:
   return fs_exists(path)
 
-pub delete_file(path: String) -> bool:
+public delete_file(path: String) -> bool:
   return fs_remove(path)
 
-pub is_dir(path: String) -> bool:
+public is_dir(path: String) -> bool:
   var ok = false
   unsafe:
     ok = quds_fs_is_dir(path)
   return ok
 
-pub mkdir(path: String) -> bool:
+public mkdir(path: String) -> bool:
   var ok = false
   unsafe:
     ok = quds_fs_mkdir(path)
   return ok
 
-pub rename(old_path: String, new_path: String) -> bool:
+public rename(old_path: String, new_path: String) -> bool:
   var ok = false
   unsafe:
     ok = quds_fs_rename(old_path, new_path)
   return ok
 
-pub file_size(path: String) -> int:
+public file_size(path: String) -> int:
   var sz = -1
   unsafe:
     sz = quds_fs_path_size(path)
   return sz
 
-pub list_dir(path: String) -> List<String>:
+public list_dir(path: String) -> List<String>:
   var raw = ""
   unsafe:
     raw = quds_fs_list_dir(path)

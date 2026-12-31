@@ -1,6 +1,6 @@
 # Conformance Test 25:
 # - Fixed-size zero-alloc arrays [T; N], nested [[T; M]; N], repeat [v; N], literals [a, b, c]
-# - Module-level mutable static storage (static var), zero-init .bss, @align(4096), cross-module pub static var
+# - Module-level mutable static storage (static var), zero-init .bss, @align(4096), cross-module public static var
 # - Value classes containing fixed arrays and fixed arrays of value classes
 # - @noalloc functions mutating static var and mut [T; N] parameters (including 2D rows)
 # - size_of<[T; N]>(), .length, for-in over fixed arrays, unsafe .asPtr(), equality, and drop-safe [String; N]

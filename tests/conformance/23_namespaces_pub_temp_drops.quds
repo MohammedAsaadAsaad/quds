@@ -1,4 +1,4 @@
-# Conformance 23: Module Namespaces (`use ... as ...`), `pub` Visibility, & Automatic Temporary Drops
+# Conformance 23: Module Namespaces (`use ... as ...`), `public` Visibility, & Automatic Temporary Drops
 
 use mod_a as a
 use mod_b as b
@@ -14,7 +14,7 @@ main():
 
   # Automatic temporary heap value drops (zero leaks under ASan/UBSan + --leak-check!)
   print env.cwd().byteLength > 0
-  print buf.join_strings(["ns", "pub", "drops"], ":")
+  print buf.join_strings(["ns", "public", "drops"], ":")
   n = ("quds-" + "auto-" + "drop").byteLength
   print n
   print ["first", "second", "third"][1]

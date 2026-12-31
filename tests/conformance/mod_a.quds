@@ -1,6 +1,6 @@
-# Helper module A with explicit pub API and private internal helpers
+# Helper module A with explicit public API and private internal helpers
 
-pub const TAG = 100
+public const TAG = 100
 
 helper(x: int) -> int:
   return x * 2 + 1
@@ -8,5 +8,5 @@ helper(x: int) -> int:
 secret() -> int:
   return 777
 
-pub compute(x: int) -> int:
+public compute(x: int) -> int:
   return helper(x) + TAG

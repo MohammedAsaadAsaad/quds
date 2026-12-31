@@ -72,10 +72,10 @@ When compiling a `.quds` file, `use <path>` resolves in this deterministic order
 5. **Tiered standard library directories** (`std/`, `core/`, `alloc/`).
 6. **`$QUDS_HOME`** (`$QUDS_HOME/<path>.quds`, plus `std/`, `core/`, `alloc/`).
 
-### Namespaces (`as <alias>`) & Encapsulation (`pub` / `private`)
+### Namespaces (`as <alias>`) & Encapsulation (`public` / `private`)
 
 - **Aliased imports:** `use pkg_a as a` keeps all symbols from `pkg_a` scoped under `a.*` (`a.parse(...)`, `a.VERSION`), preventing name collisions across packages even when two packages export functions or constants with the exact same name.
-- **Visibility:** Marking public declarations with `pub` (`pub fn(...)`, `pub value class`, `pub const`) keeps all unmarked declarations private to their defining module; attempting to access a private symbol from another module raises compile-time error `E274`.
+- **Visibility:** Marking public declarations with `public` (`public fn(...)`, `public value class`, `public const`) keeps all unmarked declarations private to their defining module; attempting to access a private symbol from another module raises compile-time error `E274`.
 
 ## CLI Workflows Inside a Project
 

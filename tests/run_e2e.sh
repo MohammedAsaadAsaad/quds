@@ -83,7 +83,7 @@ run_conformance "tests/conformance/19_threads_mutex_channel_task_group.quds" "$(
 run_conformance "tests/conformance/20_stdlib_modules_math_fs_json.quds" "$(printf '6\n1024\n9\nnull,true,2026,\"Quds\"\n1234\ntrue\nNative Quds FS OK\ntrue\nfalse')"
 run_conformance "tests/conformance/21_systems_ptr_volatile_packed_export.quds" "$(printf '7\n64\n42\n300\n300\ntrue')"
 run_conformance "tests/conformance/22_tiered_stdlib_core_alloc_std_net.quds" "$(printf '6\n1024\n50\ntrue\n8192\ntrue\nfalse\ncore->alloc->std\nQQQ\ntrue\ntrue\ntrue\ntrue\nfallback-ok\nping-quds\nudp-quds-ok')"
-run_conformance "tests/conformance/23_namespaces_pub_temp_drops.quds" "$(printf '100\n200\n111\n250\ntrue\nns:pub:drops\n14\nsecond')"
+run_conformance "tests/conformance/23_namespaces_pub_temp_drops.quds" "$(printf '100\n200\n111\n250\ntrue\nns:public:drops\n14\nsecond')"
 run_conformance "tests/conformance/24_qualified_types_case_clear_return_borrow.quds" "ok_24"
 run_conformance "tests/conformance/25_fixed_arrays_and_static_var.quds" "ok_25"
 run_conformance "tests/conformance/26_embed_assets.quds" "$(printf '8\n81\n68\n327\ntrue\ntrue')"
@@ -422,13 +422,13 @@ version = "0.1.0"
 lib = "src/lib.quds"
 EOF
 cat > build/trans_pkg_test/pkg_leaf/src/lib.quds << 'EOF'
-pub leaf_val(x: int) -> int:
+public leaf_val(x: int) -> int:
   return internal_scale(x) + 1
 
 internal_scale(x: int) -> int:
   return x * 3
 
-pub leaf_unused_dead_fn() -> int:
+public leaf_unused_dead_fn() -> int:
   return 999999
 EOF
 cat > build/trans_pkg_test/pkg_mid/quds.toml << 'EOF'
@@ -443,7 +443,7 @@ EOF
 cat > build/trans_pkg_test/pkg_mid/src/lib.quds << 'EOF'
 use pkg_leaf as leaf
 
-pub mid_compute(x: int) -> int:
+public mid_compute(x: int) -> int:
   return leaf.leaf_val(x) * 2
 EOF
 cat > build/trans_pkg_test/app/quds.toml << 'EOF'
@@ -462,7 +462,7 @@ main():
   print mid.mid_compute(6)
 EOF
 trans_out=$(cd build/trans_pkg_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_HOME_ABS/build/quds_asan" run --sanitize --leak-check --cc gcc)
-assert_eq "transitive package deps (app -> pkg_mid -> pkg_leaf) with alias + pub + ASan/leak" "$trans_out" "38"
+assert_eq "transitive package deps (app -> pkg_mid -> pkg_leaf) with alias + public + ASan/leak" "$trans_out" "38"
 (cd build/trans_pkg_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" emit-c src/main.quds -o ../trans_app.gen.c)
 if grep -q "leaf_val" build/trans_pkg_test/trans_app.gen.c && \
    ! grep -q "leaf_unused_dead_fn" build/trans_pkg_test/trans_app.gen.c; then

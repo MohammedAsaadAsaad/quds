@@ -16,7 +16,7 @@ extern "C" header "quds_rt.h":
   quds_net_udp_recv(fd: int, max_bytes: int) -> String
   quds_net_close(fd: int) -> void
 
-pub value class TcpStream:
+public value class TcpStream:
   fd: int
 
   send(data: String) -> Result<int, String>:
@@ -67,7 +67,7 @@ pub value class TcpStream:
     unsafe:
       quds_net_close(fd)
 
-pub value class TcpListener:
+public value class TcpListener:
   fd: int
 
   local_port() -> int:
@@ -88,7 +88,7 @@ pub value class TcpListener:
     unsafe:
       quds_net_close(fd)
 
-pub value class UdpSocket:
+public value class UdpSocket:
   fd: int
 
   local_port() -> int:
@@ -115,7 +115,7 @@ pub value class UdpSocket:
     unsafe:
       quds_net_close(fd)
 
-pub tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
+public tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
   var fd = -1
   unsafe:
     fd = quds_net_tcp_listen(host, port)
@@ -123,7 +123,7 @@ pub tcp_listen(host: String, port: int) -> Result<TcpListener, String>:
     return Error("failed to listen on {host}:{port}")
   return Ok(TcpListener(fd))
 
-pub tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
+public tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
   var fd = -1
   unsafe:
     fd = quds_net_tcp_connect(host, port)
@@ -131,7 +131,7 @@ pub tcp_connect(host: String, port: int) -> Result<TcpStream, String>:
     return Error("failed to connect to {host}:{port}")
   return Ok(TcpStream(fd))
 
-pub udp_bind(host: String, port: int) -> Result<UdpSocket, String>:
+public udp_bind(host: String, port: int) -> Result<UdpSocket, String>:
   var fd = -1
   unsafe:
     fd = quds_net_udp_bind(host, port)

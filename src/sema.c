@@ -536,7 +536,7 @@ static bool check_decl_visibility(Sema *s, uint32_t decl_mod, bool is_pub, bool 
     if (decl_mod == sema_cur_mod(s)) return true;
     if (is_private || (mod_has_pub(s->prog, decl_mod) && !is_pub)) {
         quds_diag_errorf(s->diags, span, "E274",
-                         "symbol '%.*s' is private to its module (mark it 'pub' to export)",
+                         "symbol '%.*s' is private to its module (mark it 'public' to export)",
                          (int)name.len, name.data);
         return false;
     }

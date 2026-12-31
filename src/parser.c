@@ -2004,7 +2004,7 @@ bool quds_parse(const QudsTokenList *tokens, QudsArena *arena, QudsDiagList *dia
 
         bool is_pub = false;
         bool is_private = false;
-        if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "pub")) {
+        if (check(&p, TOK_IDENT) && quds_sv_eq_cstr(cur(&p)->lexeme, "public")) {
             QudsTokenKind nk = peek(&p, 1)->kind;
             if (nk != TOK_LPAREN && nk != TOK_EQ && nk != TOK_COLON && nk != TOK_LT) {
                 advance(&p);
