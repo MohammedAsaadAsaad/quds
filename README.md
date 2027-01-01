@@ -44,3 +44,14 @@ make test
 - **Phase 5 (Universal Systems & Bare-Metal / OS Kernel Mode — `--freestanding` zero-libc runtime, `@export`, `@packed`, `@align(N)`, `Ptr<T>`, `addr_of`, `volatile_read`/`volatile_write`, `size_of`/`align_of`, `-c`/`--emit-obj`, custom `-T` linker scripts, `.S` assembly support, and minimal bare-metal ELF kernel in `examples/baremetal_kernel/`):** Complete and verified (**16/16 unit + ASan/UBSan**, **86/86 E2E** with zero leaks, **CMake/CTest 1/1**).
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) for the full milestone breakdown and verification gates.
+
+### Generic reference classes
+
+Declare `class Box<T>:` with fields and instance methods using T. Supply
+explicit arguments at construction and in types, e.g. `Box<int>(1)`.
+Assignments share the same object. Each concrete argument list specializes
+the fields and methods at compile time and uses ordinary class RC.
+See [the executable example](tests/conformance/generic_reference.quds).
+Inheritance, interface declarations, weak fields, static methods and casts
+on generic reference classes are currently unsupported. The compiler caps
+reference class specializations at 1024 per program.

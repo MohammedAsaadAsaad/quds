@@ -1,0 +1,14 @@
+class Box<T>:
+  var item: T
+  set(next: T) -> void:
+    item = next
+  get() -> T = item
+
+main():
+  b = Box<int>(1)
+  alias: Box<int> = b
+  b.set(5)
+  print alias.get()
+  s = Box<String>("hey")
+  s.set("ok")
+  print s.get()

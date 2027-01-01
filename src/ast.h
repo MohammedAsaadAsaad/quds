@@ -847,6 +847,9 @@ struct QudsInterfaceDecl {
 };
 
 struct QudsClassDecl {
+    QudsStrView *type_params;
+    size_t type_param_count;
+    QudsTypeParamBounds *type_param_bounds;
     QudsStrView name;
     QudsStrView base_mod_alias;
     QudsStrView base_name;

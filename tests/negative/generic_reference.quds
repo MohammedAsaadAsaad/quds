@@ -1,0 +1,8 @@
+class Box<T>:
+  var item: T
+  set(next: T) -> void:
+    item = next
+
+main():
+  b = Box<int>(1)
+  b.set("bad")

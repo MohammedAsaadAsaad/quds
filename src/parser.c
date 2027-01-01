@@ -2324,6 +2324,7 @@ static QudsClassDecl *parse_heap_class(Parser *p) {
     QudsClassDecl *cls = QUDS_ARENA_NEW(p->arena, QudsClassDecl);
     cls->name = quds_sv_from_cstr(quds_arena_strdup(p->arena, ntok->lexeme.data, ntok->lexeme.len));
     cls->span = quds_span_merge(start, ntok->span);
+    parse_type_param_list(p, &cls->type_params, &cls->type_param_count, &cls->type_param_bounds);
 
     if (match(p, TOK_KW_EXTENDS)) {
         if (check(p, TOK_IDENT)) {

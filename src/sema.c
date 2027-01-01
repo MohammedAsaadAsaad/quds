@@ -47,7 +47,15 @@ typedef struct ReflectBinding {
 
 #define SEMA_MAX_REFLECT 16
 
+typedef struct ClassInstance {
+    QudsClassDecl *decl;
+    TypeEnv env;
+    struct ClassInstance *next;
+} ClassInstance;
+
 typedef struct Sema {
+    ClassInstance *instances, *last_instance;
+    size_t instance_count;
     QudsProgram *prog;
     QudsArena *arena;
     QudsDiagList *diags;
@@ -1348,6 +1356,90 @@ static void resolve_and_validate_casts(Sema *s, QudsType owner_t, const char *pr
     }
 }
 
+static QudsClassDecl *specialize_class(Sema *s, QudsClassDecl *tmpl,
+                                              QudsTypeRef *refs, size_t arg_count, QudsSpan span) {
+    if (!arg_count && !tmpl->type_param_count) return tmpl;
+    if (arg_count != tmpl->type_param_count) {
+        quds_diag_errorf(s->diags, span, "E200",
+                         "class '%.*s' expects %zu type arguments, got %zu",
+                         (int)tmpl->name.len, tmpl->name.data, tmpl->type_param_count, arg_count);
+        return NULL;
+    }
+    QudsType *args = QUDS_ARENA_NEW_ARRAY(s->arena, QudsType, arg_count);
+    for (size_t i = 0; i < arg_count; i++) {
+        args[i] = resolve_type_ref(s, &refs[i]);
+        if (args[i].kind == TY_ERROR) return NULL;
+    }
+    if (!check_generic_bounds(s, tmpl->name, tmpl->type_params, tmpl->type_param_bounds, args, arg_count, span))
+        return NULL;
+    QudsBuf mname;
+    quds_buf_init(&mname);
+    quds_buf_append_n(&mname, tmpl->name.data, tmpl->name.len);
+    for (size_t i = 0; i < arg_count; i++) {
+        quds_buf_append(&mname, "__");
+        quds_type_mangle(args[i], &mname);
+    }
+    QudsStrView mangled = quds_sv_from_cstr(quds_arena_strdup(s->arena, mname.data, mname.len));
+    quds_buf_free(&mname);
+
+    for (ClassInstance *it = s->instances; it; it = it->next)
+        if (it->decl->mod_id == tmpl->mod_id && quds_sv_eq(it->decl->name, mangled)) return it->decl;
+    if (s->instance_count >= 1024) {
+        quds_diag_errorf(s->diags, span, "E200", "generic class specialization limit exceeded");
+        return NULL;
+    }
+    QudsClassDecl *spec = QUDS_ARENA_NEW(s->arena, QudsClassDecl);
+    spec->name = mangled;
+    spec->is_pub = tmpl->is_pub;
+    spec->mod_id = tmpl->mod_id;
+    spec->span = tmpl->span;
+    spec->field_count = tmpl->field_count;
+    spec->fields = QUDS_ARENA_NEW_ARRAY(s->arena, QudsFieldDecl, tmpl->field_count ? tmpl->field_count : 1);
+    for (size_t f = 0; f < tmpl->field_count; f++) {
+        spec->fields[f] = tmpl->fields[f];
+        spec->fields[f].type_ref = clone_type_ref(s->arena, tmpl->fields[f].type_ref);
+        spec->fields[f].default_expr = clone_expr(s->arena, tmpl->fields[f].default_expr);
+    }
+    spec->method_count = tmpl->method_count;
+    spec->methods = QUDS_ARENA_NEW_ARRAY(s->arena, QudsFuncDecl *, tmpl->method_count ? tmpl->method_count : 1);
+    for (size_t m = 0; m < tmpl->method_count; m++) {
+        spec->methods[m] = clone_func(s->arena, tmpl->methods[m], NULL);
+        spec->methods[m]->owner_class = spec;
+        spec->methods[m]->mod_id = spec->mod_id;
+    }
+    TypeBinding *binds = QUDS_ARENA_NEW_ARRAY(s->arena, TypeBinding, arg_count ? arg_count : 1);
+    for (size_t i = 0; i < arg_count; i++) {
+        binds[i].name = tmpl->type_params[i];
+        binds[i].type = args[i];
+    }
+
+    // Publish before resolving recursive fields. Check bodies after all signatures.
+    ClassInstance *entry = QUDS_ARENA_NEW(s->arena, ClassInstance);
+    entry->decl = spec;
+    entry->env = (TypeEnv){binds, arg_count};
+    if (s->last_instance) s->last_instance->next = entry;
+    else s->instances = entry;
+    s->last_instance = entry;
+    s->instance_count++;
+    TypeEnv saved_env = s->type_env;
+    QudsFuncDecl *saved_fn = s->cur_func;
+    uint32_t saved_mod = s->cur_mod_id;
+    s->cur_func = NULL;
+    s->cur_mod_id = spec->mod_id;
+    s->type_env = entry->env;
+    for (size_t f = 0; f < spec->field_count; f++) resolve_type_ref(s, &spec->fields[f].type_ref);
+    for (size_t m = 0; m < spec->method_count; m++) {
+        QudsFuncDecl *fn = spec->methods[m];
+        for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(s, &fn->params[p].type_ref);
+        if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(s, &fn->return_type_ref);
+        else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
+    }
+    s->type_env = saved_env;
+    s->cur_func = saved_fn;
+    s->cur_mod_id = saved_mod;
+    return spec;
+}
+
 static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
                                               const QudsType *args, size_t arg_count, QudsSpan span) {
     if (arg_count != tmpl->type_param_count) {
@@ -1581,7 +1673,8 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
             }
         } else if (cls) {
             check_decl_visibility(s, cls->mod_id, cls->is_pub, cls->is_private, cls->name, tr->span);
-            out = quds_type_class(cls);
+            cls = specialize_class(s, cls, tr->type_args, tr->type_arg_count, tr->span);
+            if (cls) out = quds_type_class(cls);
         } else if (ifc) {
             check_decl_visibility(s, ifc->mod_id, ifc->is_pub, ifc->is_private, ifc->name, tr->span);
             out = quds_type_interface(ifc);
@@ -1732,7 +1825,8 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
                 out = quds_type_vclass(vc);
             }
         } else if (cls) {
-            out = quds_type_class(cls);
+            cls = specialize_class(s, cls, tr->type_args, tr->type_arg_count, tr->span);
+            if (cls) out = quds_type_class(cls);
         } else if (ifc) {
             out = quds_type_interface(ifc);
         } else if (sd) {
@@ -3853,6 +3947,8 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         if (cls) {
                             check_decl_visibility(s, cls->mod_id, cls->is_pub, cls->is_private, cls->name, e->span);
                             check_noalloc_violation(s, e->span, "heap class allocation");
+                            cls = specialize_class(s, cls, e->as.call.type_args, e->as.call.type_arg_count, e->span);
+                            if (!cls) return e->type = quds_type_primitive(TY_ERROR);
                             e->as.call.resolved_class_ctor = cls;
                             check_call_args_against_params(s, e, cls->name.data, NULL, 0, cls->fields, cls->field_count);
                             e->type = quds_type_class(cls);
@@ -5213,6 +5309,8 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 if (cls) {
                     check_decl_visibility(s, cls->mod_id, cls->is_pub, cls->is_private, cls->name, e->span);
                     check_noalloc_violation(s, e->span, "heap class allocation");
+                    cls = specialize_class(s, cls, e->as.call.type_args, e->as.call.type_arg_count, e->span);
+                    if (!cls) return e->type = quds_type_primitive(TY_ERROR);
                     e->as.call.resolved_class_ctor = cls;
                     check_call_args_against_params(s, e, cls->name.data, NULL, 0, cls->fields, cls->field_count);
                     e->type = quds_type_class(cls);
@@ -5931,6 +6029,14 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     Sema s;
     memset(&s, 0, sizeof(s));
     s.prog = prog;
+    for (size_t i = 0; i < prog->class_count; i++) {
+        QudsClassDecl *c = prog->classes[i];
+        if (!c->type_param_count) continue;
+        if (c->base_name.len || c->implements_count || c->cast_count || c->static_method_count)
+            quds_diag_errorf(diags, c->span, "E200", "generic classes support fields and instance methods only");
+        for (size_t f = 0; f < c->field_count; f++)
+            if (c->fields[f].is_weak) quds_diag_errorf(diags, c->span, "E200", "weak generic fields unsupported");
+    }
     s.arena = arena;
     s.diags = diags;
     push_scope(&s);
@@ -6012,6 +6118,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     /* Resolve heap class base/implements/fields/methods */
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
+        if (cls->type_param_count) continue;
         s.cur_mod_id = cls->mod_id;
         if (cls->base_name.len > 0) {
             if (cls->base_mod_alias.len > 0) {
@@ -6022,6 +6129,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             } else {
                 cls->base_class = find_class(prog, cls->base_name);
             }
+            if (cls->base_class && cls->base_class->type_param_count) cls->base_class = NULL;
             if (!cls->base_class) {
                 quds_diag_errorf(diags, cls->span, "E200", "unknown base class '%.*s'", (int)cls->base_name.len, cls->base_name.data);
             }
@@ -6126,6 +6234,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         }
         for (size_t i = 0; i < prog->class_count; i++) {
             QudsClassDecl *cls = prog->classes[i];
+            if (cls->type_param_count) continue;
             if (!cls->base_class) continue;
             size_t chain_idx[32];
             size_t depth = 0;
@@ -6162,6 +6271,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     /* Verify interface conformance */
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
+        if (cls->type_param_count) continue;
         for (size_t k = 0; k < cls->implements_count; k++) {
             QudsInterfaceDecl *ifc = cls->implements_ifaces[k];
             if (!ifc) continue;
@@ -6179,8 +6289,6 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         }
     }
 
-    /* Static acyclicity analysis for heap classes (Nim-ORC) */
-    compute_class_acyclicity(prog);
 
     /* Extern "C" function signatures */
     for (size_t e = 0; e < prog->extern_count; e++) {
@@ -6308,6 +6416,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
+        if (cls->type_param_count) continue;
         for (size_t m = 0; m < cls->method_count; m++) check_func_param_defaults(&s, cls->methods[m]);
         for (size_t smi = 0; smi < cls->static_method_count; smi++) check_func_param_defaults(&s, cls->static_methods[smi]);
     }
@@ -6337,6 +6446,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
+        if (cls->type_param_count) continue;
         for (size_t f = 0; f < cls->field_count; f++) {
             if (cls->fields[f].default_expr) {
                 s.cur_mod_id = cls->fields[f].mod_id;
@@ -6363,6 +6473,29 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         if (prog->funcs[i]->type_param_count == 0 && !prog->funcs[i]->is_expr_body) check_func_body(&s, prog->funcs[i]);
     }
 
+    for (ClassInstance *it = s.instances; it; it = it->next) {
+        QudsClassDecl *c = it->decl;
+        s.type_env = it->env;
+        s.cur_mod_id = c->mod_id;
+        for (size_t i = 0; i < c->field_count; i++) {
+            QudsFieldDecl *field = &c->fields[i];
+            if (!field->default_expr) continue;
+            check_expr(&s, field->default_expr, field->type_ref.resolved);
+            check_assignable(&s, field->default_expr, field->type_ref.resolved);
+        }
+        for (size_t i = 0; i < c->method_count; i++) {
+            check_func_param_defaults(&s, c->methods[i]);
+            check_func_body(&s, c->methods[i]);
+        }
+    }
+    QudsClassDecl **classes = QUDS_ARENA_NEW_ARRAY(arena, QudsClassDecl *, prog->class_count + s.instance_count + 1);
+    size_t count = 0;
+    for (size_t i = 0; i < prog->class_count; i++)
+        if (!prog->classes[i]->type_param_count) classes[count++] = prog->classes[i];
+    for (ClassInstance *it = s.instances; it; it = it->next) classes[count++] = it->decl;
+    prog->classes = classes;
+    prog->class_count = count;
+    compute_class_acyclicity(prog);
     pop_scope(&s);
     return !quds_diag_has_errors(diags);
 }
