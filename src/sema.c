@@ -1593,6 +1593,8 @@ static QudsFuncDecl *instantiate_func(Sema *s, QudsFuncDecl *tmpl,
     Scope *global = s->scope;
     while (global->parent) global = global->parent;
     s->scope = global;
+    /* Resolve imported aliases in the defining module, independent of caller imports. */
+    s->cur_func = spec;
     s->type_env.bindings = binds;
     s->type_env.count = arg_count;
 

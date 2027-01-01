@@ -474,6 +474,9 @@ version = "0.1.0"
 lib = "src/lib.quds"
 EOF
 cat > build/trans_pkg_test/pkg_leaf/src/lib.quds << 'EOF'
+public class Cell<T>:
+  item: T
+
 public leaf_val(x: int) -> int:
   return internal_scale(x) + 1
 
@@ -494,6 +497,9 @@ pkg_leaf = { path = "../pkg_leaf" }
 EOF
 cat > build/trans_pkg_test/pkg_mid/src/lib.quds << 'EOF'
 use pkg_leaf as leaf
+public wrap<T>(x: T) -> leaf.Cell<T>:
+  return leaf.Cell<T>(x)
+
 
 public mid_compute(x: int) -> int:
   return leaf.leaf_val(x) * 2
@@ -512,9 +518,11 @@ use pkg_mid as mid
 
 main():
   print mid.mid_compute(6)
+  wrapped = mid.wrap<int>(42)
+  print wrapped.item
 EOF
 trans_out=$(cd build/trans_pkg_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_HOME_ABS/build/quds_asan" run --sanitize --leak-check --cc gcc)
-assert_eq "transitive package deps (app -> pkg_mid -> pkg_leaf) with alias + public + ASan/leak" "$trans_out" "38"
+assert_eq "transitive package deps (app -> pkg_mid -> pkg_leaf) with alias + public + ASan/leak" "$trans_out" "$(printf '38\n42')"
 (cd build/trans_pkg_test/app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" emit-c src/main.quds -o ../trans_app.gen.c)
 if grep -q "leaf_val" build/trans_pkg_test/trans_app.gen.c && \
    ! grep -q "leaf_unused_dead_fn" build/trans_pkg_test/trans_app.gen.c; then
