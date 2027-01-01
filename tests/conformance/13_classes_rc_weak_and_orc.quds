@@ -52,3 +52,9 @@ main():
   make_cycle()
   orc_collect()
   test_weak()
+
+  # Const qualifies each pointer slot, preserving mutable class references.
+  var counters = [c, c]
+  counters[1].bump(1)
+  if counters[0].get() != 16:
+    panic "list lost class identity"

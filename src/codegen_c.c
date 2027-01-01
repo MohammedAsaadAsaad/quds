@@ -1412,7 +1412,12 @@ static void emit_expr_owned(Emitter *em, const QudsExpr *e, QudsType target) {
 
 static void emit_to_string_expr(Emitter *em, const QudsExpr *e) {
     QudsType t = e->type;
-    if (t.kind == TY_STRING) emit_expr(em, e);
+    /* Hoisted temporaries already have a scope cleanup. */
+    if (t.kind == TY_STRING && find_hoisted_temp_str(em, e)) {
+        quds_buf_append(em->out, "quds_str_retain(");
+        emit_expr(em, e);
+        quds_buf_push_char(em->out, ')');
+    } else if (t.kind == TY_STRING) emit_expr_owned(em, e, t);
     else if (quds_type_is_signed_int(t)) { quds_buf_append(em->out, "quds_i64_to_str((int64_t)("); emit_expr(em, e); quds_buf_append(em->out, "))"); }
     else if (quds_type_is_unsigned_int(t)) { quds_buf_append(em->out, "quds_u64_to_str((uint64_t)("); emit_expr(em, e); quds_buf_append(em->out, "))"); }
     else if (quds_type_is_float(t)) { quds_buf_append(em->out, "quds_f64_to_str((double)("); emit_expr(em, e); quds_buf_append(em->out, "))"); }
@@ -1544,7 +1549,7 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
         case EXPR_INTERP:
             if (e->as.interp.count == 0) quds_buf_append(em->out, "quds_str_lit(\"\", 0)");
             else {
-                for (size_t i = 1; i < e->as.interp.count; i++) quds_buf_append(em->out, "quds_str_concat_owned(");
+                for (size_t i = 1; i < e->as.interp.count; i++) quds_buf_append(em->out, "quds_str_join_owned(");
                 emit_to_string_expr(em, e->as.interp.parts[0]);
                 for (size_t i = 1; i < e->as.interp.count; i++) {
                     quds_buf_append(em->out, ", ");
@@ -3471,7 +3476,7 @@ static void emit_mono_list_def(QudsBuf *out, const QudsProgram *prog, QudsType l
     QudsBuf m, et; quds_buf_init(&m); quds_buf_init(&et);
     quds_type_mangle(list_t, &m); format_c_type(*list_t.elem, &et);
     quds_buf_appendf(out, "struct quds_data_%s { uint32_t rc; int64_t len; int64_t cap; %s *data; };\n", m.data, et.data);
-    quds_buf_appendf(out, "static inline QUDS_UNUSED quds_%s quds_new_%s(size_t count, const %s *items) {\n"
+    quds_buf_appendf(out, "static inline QUDS_UNUSED quds_%s quds_new_%s(size_t count, %s const *items) {\n"
                           "    struct quds_data_%s *d = (struct quds_data_%s *)quds_rt_alloc(sizeof(struct quds_data_%s));\n"
                           "    d->rc = 1; d->len = (int64_t)count; d->cap = count > 4 ? (int64_t)count : 4;\n"
                           "    d->data = (%s *)quds_rt_alloc(sizeof(%s) * (size_t)d->cap);\n"

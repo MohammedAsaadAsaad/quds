@@ -23,3 +23,13 @@ main():
     buf += "!"
   print buf.byteLength
   print buf.endsWith("!!!!!")
+
+  # Interpolation must preserve borrowed heap storage and release temporaries.
+  var history = "abcdefghijklmnopqrstuvwxyz0123456789"
+  snapshot = history
+  history = "{history}{history}"
+  if snapshot.byteLength != 36 or history.byteLength != 72:
+    panic "interpolation alias"
+  history = "{history}{history + snapshot}"
+  if history.byteLength != 180:
+    panic "interpolation temporary"

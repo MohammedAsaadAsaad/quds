@@ -258,6 +258,12 @@ void quds_str_release(QudsString s);
 QudsString quds_str_concat(QudsString a, QudsString b);
 /* Perceus in-place reuse concat when caller transfers ownership of `a` (rc==1) */
 QudsString quds_str_concat_owned(QudsString a, QudsString b);
+/* Interpolation supplies two owned operands. concat_owned borrows its RHS. */
+static inline QudsString quds_str_join_owned(QudsString a, QudsString b) {
+    QudsString result = quds_str_concat_owned(a, b);
+    quds_str_release(b);
+    return result;
+}
 QudsString quds_str_slice_copy(QudsString s, int64_t start, int64_t end);
 QudsString quds_str_char_slice(QudsString s, int64_t start_char, int64_t end_char);
 QudsString quds_str_from_codepoint(int64_t cp);
