@@ -1,0 +1,89 @@
+# Conformance 41: Package 2 — generic constraints and variadic parameters
+
+interface Shape:
+  area() -> f64
+  label() -> String
+
+value class Square:
+  side: f64
+  area() -> f64 = self.side * self.side
+  label() -> String = "square"
+
+class Circle implements Shape:
+  r: f64
+  area() -> f64 = 3.0 * self.r * self.r
+  label() -> String = "circle"
+
+# Structural conformance through an extension on a primitive
+extend int:
+  area() -> f64 = self to f64
+  label() -> String = "int"
+
+value class Money:
+  cents: int
+  operator <(other: Money) -> bool = self.cents < other.cents
+
+# --- Constrained generics ---
+largest<T: Ordered>(a: T, b: T) -> T:
+  return if a < b: b else: a
+
+sum2<T: Numeric>(a: T, b: T) -> T = a + b
+
+describe<T: Shape>(s: T) -> String:
+  return s.label() + "=" + (s.area() to String)
+
+same<T: Equatable>(a: T, b: T) -> bool = a == b
+
+value class Boxed<T: Numeric>:
+  v: T
+  doubled() -> T = self.v + self.v
+
+# --- Variadics ---
+total(xs: int...) -> int:
+  var acc = 0
+  for x in xs:
+    acc += x
+  return acc
+
+join(sep: String, parts: String...) -> String:
+  var out = ""
+  var first = true
+  for p in parts:
+    if !first:
+      out += sep
+    out += p
+    first = false
+  return out
+
+count_all<T>(items: T...) -> int = items.length
+
+log_line(prefix: String, values: int...) -> String:
+  return prefix + ":" + (values.length to String)
+
+main():
+  print(largest(3, 9))
+  print(largest("apple", "pear"))
+  print(largest(Money(150), Money(99)).cents)
+  print(sum2(2.5, 4.0))
+  print(sum2(40, 2))
+  print(describe(Square(3.0)))
+  print(describe(Circle(1.0)))
+  print(describe(7))
+  print(same("q", "q"))
+  print(same(Square(1.0), Square(2.0)))
+  b = Boxed<int>(21)
+  print(b.doubled())
+
+  print(total())
+  print(total(5))
+  print(total(1, 2, 3, 4))
+  arr: [int; 3] = [10, 20, 30]
+  print(total(...arr))
+  var lst: List<int> = [7, 8, 9]
+  print(total(...lst))
+  print(join(", ", "a", "b" + "b", "c"))
+  print(join("-"))
+  words: List<String> = ["x", "y", "z"]
+  print(join("/", ...words))
+  print(count_all<String>("p", "q", "r"))
+  print(log_line("n", 1, 2))

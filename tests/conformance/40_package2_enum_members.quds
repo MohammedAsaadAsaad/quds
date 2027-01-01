@@ -1,0 +1,56 @@
+# Conformance 40: Package 2 — complete enums (members, name/index, count/values, from_index/from_name)
+
+enum Direction:
+  north
+  east
+  south
+  west
+
+  opposite() -> Direction:
+    return match self:
+      Direction.north => Direction.south
+      Direction.east => Direction.west
+      Direction.south => Direction.north
+      Direction.west => Direction.east
+
+  property is_vertical: bool = self == Direction.north or self == Direction.south
+
+  operator +(steps: int) -> Direction:
+    return Direction.from_index((self.index + steps) % Direction.count) ?? Direction.north
+
+enum Level: low, medium, high
+
+main():
+  d = Direction.east
+  print(d)
+  print(d.name)
+  print(d.index)
+  print(d.opposite())
+  print(d.is_vertical)
+  print(Direction.north.is_vertical)
+  print(d + 3)
+  print(Direction.count)
+
+  for dir in Direction.values:
+    print(dir.name + "->" + dir.opposite().name)
+
+  if let lv = Level.from_name("high"):
+    print(lv.index)
+  if let lv2 = Level.from_index(1):
+    print(lv2)
+  missing_lv = Level.from_index(9)
+  print(missing_lv.isMissing)
+  key = "med" + "ium"
+  if let lv3 = Level.from_name(key):
+    print(lv3.name)
+  print(Level.from_name("none").isPresent)
+
+  var total = 0
+  for lvl in Level.values:
+    total += lvl.index
+  print(total)
+
+  # Enum.count is a compile-time constant
+  var hits: [int; Direction.count] = [0; Direction.count]
+  hits[Direction.west.index] = 7
+  print(hits[3] + hits.length)

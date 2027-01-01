@@ -1,0 +1,5 @@
+total(xs: int...) -> int = xs.length
+
+main():
+  names: List<String> = ["a"]
+  print(total(...names))

@@ -1,0 +1,12 @@
+interface Shape:
+  area() -> f64
+
+value class Tag:
+  name: String
+
+sum2<T: Numeric>(a: T, b: T) -> T = a + b
+describe<T: Shape>(s: T) -> f64 = s.area()
+
+main():
+  print(sum2("a", "b"))
+  print(describe(Tag("x")))

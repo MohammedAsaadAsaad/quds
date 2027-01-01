@@ -88,6 +88,7 @@ typedef enum QudsTokenKind {
     TOK_DOT,
     TOK_DOT_DOT,
     TOK_DOT_DOT_LT,
+    TOK_ELLIPSIS,
     TOK_ARROW,
     TOK_FAT_ARROW,
     TOK_ASSIGN,

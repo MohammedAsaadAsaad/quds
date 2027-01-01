@@ -1544,6 +1544,13 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_appendf(em->out, "__q_lc_%u", tid);
                 break;
             }
+            if (e->type.kind == TY_SLICE) {
+                /* Empty variadic argument: zero-length view. */
+                quds_buf_append(em->out, "((");
+                emit_c_type(em, e->type);
+                quds_buf_append(em->out, "){ .data = NULL, .len = 0 })");
+                break;
+            }
             if (e->type.kind == TY_ARRAY) {
                 quds_buf_append(em->out, "((");
                 emit_c_type(em, e->type);
@@ -1903,6 +1910,28 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 case BP_OPT_IS_PRESENT: quds_buf_push_char(em->out, '('); emit_expr(em, e->as.field.object); quds_buf_append(em->out, ").has_value"); break;
                 case BP_OPT_IS_MISSING: quds_buf_append(em->out, "(!("); emit_expr(em, e->as.field.object); quds_buf_append(em->out, ").has_value)"); break;
                 case BP_ARENA_USED: quds_buf_append(em->out, "((int64_t)("); emit_expr(em, e->as.field.object); quds_buf_append(em->out, ").total_bytes)"); break;
+                case BP_ENUM_NAME:
+                    quds_buf_appendf(em->out, "quds_enum_name_%.*s(", (int)e->as.field.object->type.sealed->name.len,
+                                     e->as.field.object->type.sealed->name.data);
+                    emit_expr(em, e->as.field.object);
+                    quds_buf_push_char(em->out, ')');
+                    break;
+                case BP_ENUM_INDEX:
+                    quds_buf_append(em->out, "((int64_t)("); emit_expr(em, e->as.field.object); quds_buf_append(em->out, ").tag)");
+                    break;
+                case BP_ENUM_COUNT:
+                    quds_buf_appendf(em->out, "INT64_C(%d)", e->as.field.resolved_enum_idx);
+                    break;
+                case BP_ENUM_VALUES: {
+                    quds_buf_append(em->out, "((");
+                    emit_c_type(em, e->type);
+                    quds_buf_append(em->out, "){ {");
+                    for (int64_t vi = 0; vi < e->type.array_len; vi++) {
+                        quds_buf_appendf(em->out, "%s{ .tag = %" PRId64 " }", vi ? ", " : " ", vi);
+                    }
+                    quds_buf_append(em->out, " } })");
+                    break;
+                }
                 case BP_NONE:
                     quds_buf_push_char(em->out, '(');
                     emit_expr(em, e->as.field.object);
@@ -2094,6 +2123,16 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             }
             if (e->as.call.builtin_method == BM_CPU_RELAX) {
                 quds_buf_append(em->out, "quds_cpu_relax()");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_ENUM_FROM_INDEX || e->as.call.builtin_method == BM_ENUM_FROM_NAME) {
+                const QudsSealedDecl *esd = e->type.elem->sealed;
+                bool by_name = e->as.call.builtin_method == BM_ENUM_FROM_NAME;
+                quds_buf_appendf(em->out, "quds_enum_from_%s_%.*s(", by_name ? "name" : "index",
+                                 (int)esd->name.len, esd->name.data);
+                if (by_name) emit_expr(em, e->as.call.args[0].value);
+                else { quds_buf_append(em->out, "(int64_t)("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); }
+                quds_buf_push_char(em->out, ')');
                 break;
             }
             if (e->as.call.builtin_method == BM_ADDR_OF) {
@@ -3899,6 +3938,52 @@ static void emit_sealed_def(Emitter *em, const QudsSealedDecl *sd) {
         quds_buf_append(em->out, ";\n");
     }
     quds_buf_append(em->out, "        default: return false;\n    }\n}\n\n");
+
+    if (sd->is_enum) {
+        QudsStrView n = sd->name;
+        quds_buf_appendf(em->out, "static inline QUDS_UNUSED QudsString quds_enum_name_%.*s(quds_sd_%.*s v) {\n    switch (v.tag) {\n",
+                         (int)n.len, n.data, (int)n.len, n.data);
+        for (size_t vi = 0; vi < sd->variant_count; vi++) {
+            quds_buf_appendf(em->out, "        case %zu: return quds_str_lit(\"%.*s\", %zu);\n", vi,
+                             (int)sd->variants[vi].name.len, sd->variants[vi].name.data, sd->variants[vi].name.len);
+        }
+        quds_buf_append(em->out, "        default: return quds_str_lit(\"\", 0);\n    }\n}\n\n");
+    }
+}
+
+/* Emits `E.from_index` / `E.from_name` for enums whose Optional<E> was instantiated.
+ * Must run after the monomorphized Optional structs are defined. */
+static void emit_enum_conversions(QudsBuf *out, const QudsProgram *prog) {
+    for (size_t i = 0; i < prog->sealed_count; i++) {
+        const QudsSealedDecl *sd = prog->sealeds[i];
+        if (!sd->is_enum) continue;
+        bool has_opt = false;
+        QudsBuf m; quds_buf_init(&m);
+        for (size_t o = 0; o < prog->mono_opt_count; o++) {
+            QudsType ot = prog->mono_optionals[o];
+            if (ot.elem && ot.elem->kind == TY_SEALED && ot.elem->sealed == sd) {
+                quds_type_mangle(ot, &m);
+                has_opt = true;
+                break;
+            }
+        }
+        if (!has_opt) { quds_buf_free(&m); continue; }
+        QudsStrView n = sd->name;
+        quds_buf_appendf(out, "static inline QUDS_UNUSED quds_%s quds_enum_from_index_%.*s(int64_t i) {\n"
+                              "    quds_%s r = { .has_value = false };\n"
+                              "    if (i >= 0 && i < %zu) { r.has_value = true; r.value.tag = (uint32_t)i; }\n"
+                              "    return r;\n}\n",
+                         m.data, (int)n.len, n.data, m.data, sd->variant_count);
+        quds_buf_appendf(out, "static inline QUDS_UNUSED quds_%s quds_enum_from_name_%.*s(QudsString s) {\n"
+                              "    quds_%s r = { .has_value = false };\n",
+                         m.data, (int)n.len, n.data, m.data);
+        for (size_t vi = 0; vi < sd->variant_count; vi++) {
+            quds_buf_appendf(out, "    if (quds_str_eq(s, quds_str_lit(\"%.*s\", %zu))) { r.has_value = true; r.value.tag = %zu; return r; }\n",
+                             (int)sd->variants[vi].name.len, sd->variants[vi].name.data, sd->variants[vi].name.len, vi);
+        }
+        quds_buf_append(out, "    return r;\n}\n\n");
+        quds_buf_free(&m);
+    }
 }
 
 static void emit_class_def(Emitter *em, const QudsClassDecl *cls) {
@@ -5180,6 +5265,7 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     /* 4. Sealed ADTs & Monomorphized Optionals, Results, Lists, Maps, Channels & Remaining Arrays */
     for (size_t i = 0; i < prog->sealed_count; i++) emit_sealed_def(&em, prog->sealeds[i]);
     for (size_t i = 0; i < prog->mono_opt_count; i++) emit_mono_optional_def(out_c, prog->mono_optionals[i]);
+    emit_enum_conversions(out_c, prog);
     for (size_t i = 0; i < prog->mono_res_count; i++) emit_mono_result_def(out_c, prog->mono_results[i]);
     for (size_t i = 0; i < prog->mono_list_count; i++) emit_mono_list_def(out_c, prog, prog->mono_lists[i]);
     for (size_t i = 0; i < prog->mono_map_count; i++) emit_mono_map_def(out_c, prog, prog->mono_maps[i]);

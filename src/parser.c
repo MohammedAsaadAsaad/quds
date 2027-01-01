@@ -855,8 +855,10 @@ static QudsExpr *parse_call_args(Parser *p, QudsExpr *callee, QudsTypeRef *type_
                 arg.span = quds_span_merge(ntok->span, arg.value->span);
             } else {
                 arg.is_named = false;
+                QudsSpan sp0 = cur(p)->span;
+                arg.is_spread = match(p, TOK_ELLIPSIS);
                 arg.value = parse_expr(p);
-                arg.span = arg.value->span;
+                arg.span = arg.is_spread ? quds_span_merge(sp0, arg.value->span) : arg.value->span;
             }
             if (count >= cap) {
                 size_t nc = cap ? cap * 2 : 4;
@@ -1670,11 +1672,15 @@ static QudsStmt *parse_stmt(Parser *p) {
     return st;
 }
 
-static void parse_type_param_list(Parser *p, QudsStrView **out_params, size_t *out_count) {
+static void parse_type_param_list(Parser *p, QudsStrView **out_params, size_t *out_count,
+                                  QudsTypeParamBounds **out_bounds) {
     *out_params = NULL;
     *out_count = 0;
+    *out_bounds = NULL;
     if (!match(p, TOK_LT)) return;
     QudsStrView *list = NULL;
+    QudsTypeParamBounds *bounds = NULL;
+    bool any_bound = false;
     size_t count = 0, cap = 0;
     for (;;) {
         if (!check(p, TOK_IDENT)) {
@@ -1686,15 +1692,39 @@ static void parse_type_param_list(Parser *p, QudsStrView **out_params, size_t *o
             size_t nc = cap ? cap * 2 : 4;
             QudsStrView *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsStrView, nc);
             if (count > 0) memcpy(next, list, sizeof(QudsStrView) * count);
+            QudsTypeParamBounds *nb = QUDS_ARENA_NEW_ARRAY(p->arena, QudsTypeParamBounds, nc);
+            memset(nb, 0, sizeof(QudsTypeParamBounds) * nc);
+            if (count > 0) memcpy(nb, bounds, sizeof(QudsTypeParamBounds) * count);
             list = next;
+            bounds = nb;
             cap = nc;
         }
-        list[count++] = quds_sv_from_cstr(quds_arena_strdup(p->arena, tok->lexeme.data, tok->lexeme.len));
+        list[count] = quds_sv_from_cstr(quds_arena_strdup(p->arena, tok->lexeme.data, tok->lexeme.len));
+        if (match(p, TOK_COLON)) {
+            /* Constraint list: `T: Iface` or `T: A + B` */
+            QudsTypeRef *refs = NULL;
+            size_t rc = 0, rcap = 0;
+            do {
+                QudsTypeRef r = parse_type_ref(p);
+                if (rc >= rcap) {
+                    size_t nc = rcap ? rcap * 2 : 2;
+                    QudsTypeRef *nr = QUDS_ARENA_NEW_ARRAY(p->arena, QudsTypeRef, nc);
+                    if (rc > 0) memcpy(nr, refs, sizeof(QudsTypeRef) * rc);
+                    refs = nr; rcap = nc;
+                }
+                refs[rc++] = r;
+            } while (match(p, TOK_PLUS));
+            bounds[count].refs = refs;
+            bounds[count].count = rc;
+            any_bound = true;
+        }
+        count++;
         if (!match(p, TOK_COMMA)) break;
     }
     expect(p, TOK_GT, "expected '>' after generic type parameters");
     *out_params = list;
     *out_count = count;
+    if (any_bound) *out_bounds = bounds;
 }
 
 static QudsFuncDecl *parse_func_after_name(Parser *p, QudsStrView name, QudsSpan start_span,
@@ -1711,7 +1741,7 @@ static QudsFuncDecl *parse_func_after_name(Parser *p, QudsStrView name, QudsSpan
     fn->span = start_span;
     fn->resolved_return_type = quds_type_primitive(TY_UNKNOWN);
 
-    if (!signature_only) parse_type_param_list(p, &fn->type_params, &fn->type_param_count);
+    if (!signature_only) parse_type_param_list(p, &fn->type_params, &fn->type_param_count, &fn->type_param_bounds);
 
     expect(p, TOK_LPAREN, "expected '(' after function name");
     QudsParam *params = NULL;
@@ -1732,6 +1762,27 @@ static QudsFuncDecl *parse_func_after_name(Parser *p, QudsStrView name, QudsSpan
             expect(p, TOK_COLON, "expected ':' after parameter name");
             param.type_ref = parse_type_ref(p);
             param.span = quds_span_merge(pstart, param.type_ref.span);
+            if (check(p, TOK_ELLIPSIS)) {
+                /* Variadic: `xs: T...` is received as a zero-copy Slice<T>. */
+                const QudsToken *et = advance(p);
+                QudsTypeRef *elem = QUDS_ARENA_NEW(p->arena, QudsTypeRef);
+                *elem = param.type_ref;
+                QudsTypeRef sl;
+                memset(&sl, 0, sizeof(sl));
+                sl.name = quds_sv_from_cstr("Slice");
+                sl.type_args = elem;
+                sl.type_arg_count = 1;
+                sl.span = quds_span_merge(param.type_ref.span, et->span);
+                param.type_ref = sl;
+                param.is_variadic = true;
+                param.span = quds_span_merge(pstart, et->span);
+                if (param.is_mut || param.is_take) {
+                    quds_diag_errorf(p->diags, param.span, "E107", "variadic parameter cannot be 'mut' or 'take'");
+                }
+                if (!check(p, TOK_RPAREN)) {
+                    quds_diag_errorf(p->diags, cur(p)->span, "E107", "variadic parameter must be the last parameter");
+                }
+            }
             if (match(p, TOK_ASSIGN)) {
                 param.default_expr = parse_expr(p);
                 if (param.default_expr) {
@@ -2031,7 +2082,7 @@ static QudsValueClassDecl *parse_value_class(Parser *p, bool is_union) {
     vc->is_union = is_union;
     vc->span = quds_span_merge(start, ntok->span);
 
-    parse_type_param_list(p, &vc->type_params, &vc->type_param_count);
+    parse_type_param_list(p, &vc->type_params, &vc->type_param_count, &vc->type_param_bounds);
 
     expect(p, TOK_COLON, "expected ':' after value class name");
     skip_newlines(p);
@@ -2578,7 +2629,28 @@ static QudsSealedDecl *parse_sealed(Parser *p) {
     return sd;
 }
 
-static QudsSealedDecl *parse_enum(Parser *p) {
+static void parse_extend_body(Parser *p, QudsExtendDecl *ex);
+
+/* True when the current token starts an enum/extension member (method, property,
+ * operator, cast or annotation) rather than an enum variant name. */
+static bool enum_member_starts(Parser *p) {
+    if (check(p, TOK_AT)) return true;
+    if (check(p, TOK_IDENT)) {
+        QudsStrView lx = cur(p)->lexeme;
+        if ((quds_sv_eq_cstr(lx, "public") || quds_sv_eq_cstr(lx, "private")) &&
+            (peek(p, 1)->kind == TOK_IDENT || peek(p, 1)->kind == TOK_AT)) return true;
+        if (quds_sv_eq_cstr(lx, "property") && is_member_name_tok(peek(p, 1)->kind) &&
+            peek(p, 2)->kind == TOK_COLON) return true;
+        if (quds_sv_eq_cstr(lx, "operator") && is_overloadable_op_tok(peek(p, 1)->kind)) return true;
+        if ((quds_sv_eq_cstr(lx, "implicit") || quds_sv_eq_cstr(lx, "explicit")) &&
+            peek(p, 1)->kind == TOK_IDENT && quds_sv_eq_cstr(peek(p, 1)->lexeme, "cast")) return true;
+    }
+    return is_member_name_tok(cur(p)->kind) &&
+           (peek(p, 1)->kind == TOK_LPAREN || peek(p, 1)->kind == TOK_LT);
+}
+
+static QudsSealedDecl *parse_enum(Parser *p, QudsExtendDecl **out_ext) {
+    *out_ext = NULL;
     QudsSpan start = cur(p)->span;
     advance(p); /* 'enum' */
     if (!check(p, TOK_IDENT)) {
@@ -2623,9 +2695,23 @@ static QudsSealedDecl *parse_enum(Parser *p) {
     } else {
         skip_newlines(p);
         if (!expect(p, TOK_INDENT, "expected indented variant list for enum")) return sd;
+        bool body_consumed = false;
         while (!check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
             skip_newlines(p);
             if (check(p, TOK_EOF) || check(p, TOK_DEDENT)) break;
+            if (vcount > 0 && enum_member_starts(p)) {
+                /* Enum members: lowered to `extend <Enum>:` so they reuse the
+                 * extension-method machinery (self = the enum value). */
+                QudsExtendDecl *ex = QUDS_ARENA_NEW(p->arena, QudsExtendDecl);
+                memset(&ex->target_type, 0, sizeof(ex->target_type));
+                ex->target_type.name = sd->name;
+                ex->target_type.span = sd->span;
+                ex->span = sd->span;
+                parse_extend_body(p, ex);
+                *out_ext = ex;
+                body_consumed = true;
+                break;
+            }
             if (!is_member_name_tok(cur(p)->kind)) {
                 quds_diag_errorf(p->diags, cur(p)->span, "E110", "expected enum variant name");
                 sync_to_newline(p);
@@ -2646,7 +2732,7 @@ static QudsSealedDecl *parse_enum(Parser *p) {
             match(p, TOK_COMMA);
             if (check(p, TOK_NEWLINE)) advance(p);
         }
-        expect(p, TOK_DEDENT, "expected dedent after enum variants");
+        if (!body_consumed) expect(p, TOK_DEDENT, "expected dedent after enum variants");
     }
 
     sd->variants = vars;
@@ -2834,7 +2920,14 @@ static QudsExtendDecl *parse_extend_decl(Parser *p, bool is_augment) {
     expect(p, TOK_COLON, "expected ':' after extend/augment target type");
     skip_newlines(p);
     if (!expect(p, TOK_INDENT, "expected indented body for extend/augment block")) return ex;
+    parse_extend_body(p, ex);
+    return ex;
+}
 
+/* Parses extension members (methods, properties, operators, casts) until the
+ * closing DEDENT of the current block, consuming it. Shared by `extend`/`augment`
+ * blocks and by enum bodies (whose members are lowered to an extension). */
+static void parse_extend_body(Parser *p, QudsExtendDecl *ex) {
     QudsFuncDecl **methods = NULL; size_t mcount = 0, mcap = 0;
     QudsFuncDecl **casts = NULL; size_t ccount = 0, ccap = 0;
 
@@ -2920,7 +3013,6 @@ static QudsExtendDecl *parse_extend_decl(Parser *p, bool is_augment) {
     expect(p, TOK_DEDENT, "expected dedent after extend/augment body");
     ex->methods = methods; ex->method_count = mcount;
     ex->casts = casts; ex->cast_count = ccount;
-    return ex;
 }
 
 static QudsExternBlock *parse_extern_block(Parser *p) {
@@ -3052,8 +3144,16 @@ static bool is_top_func_start(const Parser *p) {
     if (!check(p, TOK_IDENT)) return false;
     if (peek(p, 1)->kind == TOK_LPAREN) return true;
     if (peek(p, 1)->kind == TOK_LT) {
+        /* `name<T, U: Iface + Other, V: Box<int>>(` */
         size_t i = p->pos + 2;
-        while (i < p->count && (p->tokens[i].kind == TOK_IDENT || p->tokens[i].kind == TOK_COMMA)) i++;
+        int depth = 1;
+        while (i < p->count) {
+            QudsTokenKind k = p->tokens[i].kind;
+            if (k == TOK_LT) depth++;
+            else if (k == TOK_GT) { if (--depth == 0) break; }
+            else if (k != TOK_IDENT && k != TOK_COMMA && k != TOK_COLON && k != TOK_PLUS && k != TOK_DOT) return false;
+            i++;
+        }
         return i + 1 < p->count && p->tokens[i].kind == TOK_GT && p->tokens[i + 1].kind == TOK_LPAREN;
     }
     return false;
@@ -3363,7 +3463,19 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
             }
         } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "enum") &&
                    peek(p, 1)->kind == TOK_IDENT && peek(p, 2)->kind == TOK_COLON) {
-            QudsSealedDecl *sd = parse_enum(p);
+            QudsExtendDecl *enum_ext = NULL;
+            QudsSealedDecl *sd = parse_enum(p, &enum_ext);
+            if (enum_ext) {
+                enum_ext->is_pub = is_pub;
+                enum_ext->is_private = is_private;
+                if (excount >= excap) {
+                    size_t nc = excap ? excap * 2 : 4;
+                    QudsExtendDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsExtendDecl *, nc);
+                    if (excount > 0) memcpy(next, extends, sizeof(QudsExtendDecl *) * excount);
+                    extends = next; excap = nc;
+                }
+                extends[excount++] = enum_ext;
+            }
             if (sd) {
                 sd->is_pub = is_pub;
                 sd->is_private = is_private;

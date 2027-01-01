@@ -484,6 +484,12 @@ bool quds_lex(const QudsSource *src, QudsArena *arena, QudsDiagList *diags, Quds
                                      quds_span_make((uint32_t)start, 3, line, col)));
             continue;
         }
+        if (c == '.' && c1 == '.' && c2 == '.') {
+            advance(&lx); advance(&lx); advance(&lx);
+            push_token(&lx, make_tok(TOK_ELLIPSIS, src->text + start, 3,
+                                     quds_span_make((uint32_t)start, 3, line, col)));
+            continue;
+        }
         if (c == '.' && c1 == '.') {
             advance(&lx); advance(&lx);
             push_token(&lx, make_tok(TOK_DOT_DOT, src->text + start, 2,
@@ -716,6 +722,7 @@ const char *quds_token_kind_name(QudsTokenKind kind) {
         case TOK_DOT: return ".";
         case TOK_DOT_DOT: return "..";
         case TOK_DOT_DOT_LT: return "..<";
+        case TOK_ELLIPSIS: return "...";
         case TOK_ARROW: return "->";
         case TOK_FAT_ARROW: return "=>";
         case TOK_ASSIGN: return "=";

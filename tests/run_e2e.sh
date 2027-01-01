@@ -100,6 +100,8 @@ run_conformance "tests/conformance/36_widget_oop_closures.quds" "widget_oop_ok:t
 run_conformance "tests/conformance/37_implicit_explicit_casts.quds" "$(printf '1024\n255\n-128\n127\n16\n2.5\n255\n-128\n1025\n555\n260106\n4278233855\n287454020\n16711935\nColor(4660)\n42\nquds_heap_cast_string_0123456789\n77\n36\n99')"
 run_conformance "tests/conformance/38_package1_enums_types_static_props_ops.quds" "$(printf 'true\ntrue\n2\n1\nG\n3\n0\n25\n2\n2000\n0\n[quds_newtype_heap_0123456789]\n4\n20\n15\n20\n10\nworld_heap_prop_0123456789_ext\n7\n11\n-7\ntrue\nfalse\ntrue\nalpha_heap_op_0123456789+beta_heap_op_0123456789')"
 run_conformance "tests/conformance/39_package1_extend_listcomp_when.quds" "$(printf 'true\nfalse\n81\nquds_ext_heap_0123456789!\ntrue\nfalse\n15\n3\n6\n5\n40\n3\n12\n2\nitem:alpha_heap_lc_0123456789\nitem:beta_heap_lc_0123456789\n30\ninvalid\nsmall\nlarge\nsquare\nrect\nlinux-ok\nfast-hosted')"
+run_conformance "tests/conformance/40_package2_enum_members.quds" "$(printf 'east\neast\n1\nwest\nfalse\ntrue\nnorth\n4\nnorth->south\neast->west\nsouth->north\nwest->east\n2\nmedium\ntrue\nmedium\nfalse\n3\n11')"
+run_conformance "tests/conformance/41_package2_constraints_variadics.quds" "$(printf '9\npear\n150\n6.5\n42\nsquare=9\ncircle=3\nint=7\ntrue\nfalse\n42\n0\n5\n10\n60\n24\na, bb, c\n\nx/y/z\n3\nn:2')"
 
 echo "--- Examples ---"
 run_conformance "examples/hello.quds" "$(printf 'Hello from Native Quds!\nمرحبا من لغة القدس!\n49')"
@@ -167,6 +169,8 @@ run_negative "tests/negative/34_single_hop_implicit_cast.quds" "E221"
 run_negative "tests/negative/35_lossy_narrowing_rejected.quds" "E221"
 run_negative "tests/negative/36_newtype_mismatch.quds" "E221"
 run_negative "tests/negative/37_match_guard_non_exhaustive.quds" "E260"
+run_negative "tests/negative/38_generic_constraint_unsatisfied.quds" "E275"
+run_negative "tests/negative/39_variadic_spread_misuse.quds" "E217"
 
 echo "--- Phase 3 Tooling: bindgen, --profile, --cycle-check=off, incremental cache, --target ---"
 cat > build/sample_clib.h << 'EOF'

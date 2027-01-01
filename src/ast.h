@@ -132,6 +132,7 @@ typedef struct QudsParam {
     QudsExpr *default_expr; /* optional */
     bool is_mut;
     bool is_take;
+    bool is_variadic; /* `xs: T...` — received as Slice<T> */
     QudsMemTier mem_tier;
     QudsSpan span;
 } QudsParam;
@@ -149,6 +150,7 @@ typedef struct QudsFieldDecl {
 typedef struct QudsArg {
     QudsStrView name; /* empty for positional */
     bool is_named;
+    bool is_spread; /* `...xs` passed to a variadic parameter */
     QudsExpr *value;
     QudsSpan span;
 } QudsArg;
@@ -390,7 +392,9 @@ typedef enum QudsBuiltinMethod {
     BM_STR_AS_CSTR,
     BM_STR_TO_UTF16,
     BM_CSTR_TO_STRING,
-    BM_UTF16_TO_STRING
+    BM_UTF16_TO_STRING,
+    BM_ENUM_FROM_INDEX,
+    BM_ENUM_FROM_NAME
 } QudsBuiltinMethod;
 
 typedef enum QudsBuiltinProp {
@@ -410,7 +414,11 @@ typedef enum QudsBuiltinProp {
     BP_RES_IS_ERR,
     BP_OPT_IS_PRESENT,
     BP_OPT_IS_MISSING,
-    BP_ARENA_USED
+    BP_ARENA_USED,
+    BP_ENUM_NAME,
+    BP_ENUM_INDEX,
+    BP_ENUM_COUNT,
+    BP_ENUM_VALUES
 } QudsBuiltinProp;
 
 struct QudsExpr {
@@ -500,6 +508,7 @@ struct QudsExpr {
             QudsType resolved_sizeof_type;
             int *arg_order;
             size_t param_count;
+            bool variadic_lowered;
         } call;
         struct {
             QudsExpr *object;
@@ -738,11 +747,19 @@ struct QudsStmt {
     } as;
 };
 
+/* Constraints on one generic type parameter: `<T: A + B>` (interfaces or built-ins
+ * Numeric/Integer/Float/Equatable/Ordered). Checked at each instantiation. */
+typedef struct QudsTypeParamBounds {
+    QudsTypeRef *refs;
+    size_t count;
+} QudsTypeParamBounds;
+
 struct QudsFuncDecl {
     QudsStrView name;
     QudsStrView mangled_name;
     QudsStrView *type_params;
     size_t type_param_count;
+    QudsTypeParamBounds *type_param_bounds; /* NULL or [type_param_count] */
     QudsParam *params;
     size_t param_count;
     bool has_return_type;
@@ -796,6 +813,7 @@ struct QudsValueClassDecl {
     QudsStrView mangled_name;
     QudsStrView *type_params;
     size_t type_param_count;
+    QudsTypeParamBounds *type_param_bounds; /* NULL or [type_param_count] */
     QudsFieldDecl *fields;
     size_t field_count;
     QudsFuncDecl **methods;

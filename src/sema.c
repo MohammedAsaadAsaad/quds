@@ -1177,6 +1177,105 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr);
 static void check_func_body(Sema *s, QudsFuncDecl *fn);
 static void check_func_param_defaults(Sema *s, QudsFuncDecl *fn);
 
+/* ---------------------------------------------------------------------------
+ * Generic constraints: `<T: Numeric>`, `<T: Shape + Equatable>`
+ * Built-ins: Numeric, Integer, Float, Equatable, Ordered (a user interface with
+ * the same name shadows the built-in). Interfaces are satisfied nominally by
+ * classes that implement them, or structurally by any type (value class, enum,
+ * primitive, class) that provides every interface method, including through
+ * `extend` blocks. Checked at every instantiation, so zero runtime cost.
+ * ------------------------------------------------------------------------- */
+static bool is_builtin_constraint_name(QudsStrView n) {
+    return quds_sv_eq_cstr(n, "Numeric") || quds_sv_eq_cstr(n, "Integer") || quds_sv_eq_cstr(n, "Float") ||
+           quds_sv_eq_cstr(n, "Equatable") || quds_sv_eq_cstr(n, "Ordered");
+}
+
+static bool type_satisfies_builtin_constraint(const Sema *s, QudsType t, QudsStrView n) {
+    if (quds_sv_eq_cstr(n, "Numeric")) return quds_type_is_numeric(t);
+    if (quds_sv_eq_cstr(n, "Integer")) return quds_type_is_int(t);
+    if (quds_sv_eq_cstr(n, "Float")) return quds_type_is_float(t);
+    if (quds_sv_eq_cstr(n, "Ordered")) {
+        return quds_type_is_numeric(t) || t.kind == TY_STRING || find_binary_op_exact(s, t, BINOP_LT) != NULL;
+    }
+    if (quds_sv_eq_cstr(n, "Equatable")) {
+        switch (t.kind) {
+            case TY_BOOL: case TY_STRING: case TY_VALUE_CLASS: case TY_SEALED: case TY_OPTIONAL:
+            case TY_LIST: case TY_ARRAY: case TY_CLASS: case TY_INTERFACE:
+                return true;
+            default:
+                return quds_type_is_numeric(t) || find_binary_op_exact(s, t, BINOP_EQ) != NULL;
+        }
+    }
+    return false;
+}
+
+static QudsFuncDecl *find_any_method(const Sema *s, QudsType t, QudsStrView name) {
+    QudsFuncDecl *m = NULL;
+    if (t.kind == TY_VALUE_CLASS && t.vclass) m = find_vclass_method(t.vclass, name);
+    else if (t.kind == TY_CLASS && t.cls) m = find_class_method(t.cls, name);
+    if (!m) m = find_ext_method(s, t, name);
+    return m;
+}
+
+/* Returns NULL if satisfied, or the name of the first missing interface method. */
+static const QudsFuncDecl *type_missing_iface_method(const Sema *s, QudsType t, const QudsInterfaceDecl *ifc) {
+    if (t.kind == TY_INTERFACE && t.iface == ifc) return NULL;
+    if (t.kind == TY_CLASS && t.cls && class_implements(t.cls, ifc)) return NULL;
+    for (size_t i = 0; i < ifc->method_count; i++) {
+        const QudsFuncDecl *im = ifc->methods[i];
+        const QudsFuncDecl *m = find_any_method(s, t, im->name);
+        if (!m || m->param_count != im->param_count) return im;
+        if (m->resolved_return_type.kind != TY_UNKNOWN && im->resolved_return_type.kind != TY_UNKNOWN &&
+            !quds_type_eq(m->resolved_return_type, im->resolved_return_type)) return im;
+    }
+    return NULL;
+}
+
+static bool check_generic_bounds(Sema *s, QudsStrView owner, const QudsStrView *params,
+                                 QudsTypeParamBounds *bounds, const QudsType *args, size_t n, QudsSpan span) {
+    if (!bounds) return true;
+    bool ok = true;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t b = 0; b < bounds[i].count; b++) {
+            QudsTypeRef *br = &bounds[i].refs[b];
+            QudsType at = args[i];
+            if (at.kind == TY_ERROR || at.kind == TY_UNKNOWN) continue;
+            if (br->module_alias.len == 0 && br->type_arg_count == 0 &&
+                is_builtin_constraint_name(br->name) && !find_interface(s->prog, br->name)) {
+                if (!type_satisfies_builtin_constraint(s, at, br->name)) {
+                    quds_diag_errorf(s->diags, span, "E275",
+                                     "type '%s' does not satisfy constraint '%.*s' of type parameter '%.*s' in '%.*s'",
+                                     quds_type_name(at), (int)br->name.len, br->name.data,
+                                     (int)params[i].len, params[i].data, (int)owner.len, owner.data);
+                    ok = false;
+                }
+                continue;
+            }
+            QudsType bt = br->resolved.kind == TY_INTERFACE ? br->resolved : resolve_type_ref(s, br);
+            if (bt.kind == TY_ERROR) { ok = false; continue; }
+            if (bt.kind != TY_INTERFACE) {
+                quds_diag_errorf(s->diags, br->span, "E275",
+                                 "constraint '%.*s' on type parameter '%.*s' must be an interface or one of "
+                                 "Numeric, Integer, Float, Equatable, Ordered",
+                                 (int)br->name.len, br->name.data, (int)params[i].len, params[i].data);
+                ok = false;
+                continue;
+            }
+            const QudsFuncDecl *miss = type_missing_iface_method(s, at, bt.iface);
+            if (miss) {
+                quds_diag_errorf(s->diags, span, "E275",
+                                 "type '%s' does not satisfy constraint '%.*s' of type parameter '%.*s' in '%.*s' "
+                                 "(missing method '%.*s' with %zu parameter(s))",
+                                 quds_type_name(at), (int)bt.iface->name.len, bt.iface->name.data,
+                                 (int)params[i].len, params[i].data, (int)owner.len, owner.data,
+                                 (int)miss->name.len, miss->name.data, miss->param_count);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
 static void resolve_and_validate_casts(Sema *s, QudsType owner_t, const char *prefix,
                                        QudsStrView owner_name, uint32_t owner_mod,
                                        QudsFuncDecl **casts, size_t cast_count) {
@@ -1240,6 +1339,8 @@ static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
                          (int)tmpl->name.len, tmpl->name.data, tmpl->type_param_count, arg_count);
         return NULL;
     }
+    if (!check_generic_bounds(s, tmpl->name, tmpl->type_params, tmpl->type_param_bounds, args, arg_count, span))
+        return NULL;
     QudsBuf mname;
     quds_buf_init(&mname);
     quds_buf_append_n(&mname, tmpl->name.data, tmpl->name.len);
@@ -1326,6 +1427,8 @@ static QudsFuncDecl *instantiate_func(Sema *s, QudsFuncDecl *tmpl,
                          (int)tmpl->name.len, tmpl->name.data, tmpl->type_param_count, arg_count);
         return NULL;
     }
+    if (!check_generic_bounds(s, tmpl->name, tmpl->type_params, tmpl->type_param_bounds, args, arg_count, span))
+        return NULL;
     QudsBuf mname;
     quds_buf_init(&mname);
     quds_buf_append_n(&mname, tmpl->name.data, tmpl->name.len);
@@ -1666,6 +1769,20 @@ static bool eval_const_int_sema(Sema *s, const QudsExpr *e, int64_t *out, int de
                 }
                 if (cd && !cd->is_static_var) {
                     return eval_const_int_sema(s, cd->init, out, depth + 1);
+                }
+                /* `Enum.count` */
+                if (e->as.field.builtin_prop == BP_ENUM_COUNT) { *out = e->as.field.resolved_enum_idx; return true; }
+                if (!cd && e->as.field.object && e->as.field.object->kind == EXPR_IDENT &&
+                    quds_sv_eq_cstr(e->as.field.field_name, "count")) {
+                    QudsSealedDecl *esd = find_sealed_in_mod(s->prog, sema_cur_mod(s), e->as.field.object->as.ident.name);
+                    if (!esd) esd = find_sealed(s->prog, e->as.field.object->as.ident.name);
+                    if (esd && esd->is_enum) {
+                        for (size_t v = 0; v < esd->variant_count; v++) {
+                            if (quds_sv_eq_cstr(esd->variants[v].name, "count")) return false;
+                        }
+                        *out = (int64_t)esd->variant_count;
+                        return true;
+                    }
                 }
             }
             return false;
@@ -2206,12 +2323,120 @@ static bool is_mutable_lvalue(Sema *s, const QudsExpr *e, bool *out_is_immutable
 static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint);
 static bool check_block(Sema *s, QudsBlock *block);
 
+/* Lowers the trailing positional arguments bound to a variadic parameter `xs: T...`
+ * into a single argument:
+ *   f(a, b, c)   -> f([a, b, c])  as a stack [T; 3] viewed as Slice<T> (no heap)
+ *   f()          -> f(<empty Slice<T>>)
+ *   f(...xs)     -> f(xs) for Slice<T> / [T; N], f(xs.asSlice()) for List<T>
+ * Returns the index of the (already type-checked) synthesized argument, or -1. */
+static int lower_variadic_call_args(Sema *s, QudsExpr *call, const char *callee_label,
+                                    const QudsParam *params, size_t param_count) {
+    size_t v = param_count - 1;
+    QudsType slice_t = params[v].type_ref.resolved;
+    if (slice_t.kind != TY_SLICE || !slice_t.elem) return -1;
+    QudsType elem_t = *slice_t.elem;
+    if (call->as.call.variadic_lowered) return (int)v;
+    call->as.call.variadic_lowered = true;
+
+    size_t n = call->as.call.arg_count;
+    size_t pos_end = 0;
+    while (pos_end < n && !call->as.call.args[pos_end].is_named) pos_end++;
+    for (size_t i = 0; i < n; i++) {
+        if (call->as.call.args[i].is_spread && (i < v || i >= pos_end)) {
+            quds_diag_errorf(s->diags, call->as.call.args[i].span, "E217",
+                             "spread '...' is only allowed for the variadic parameter '%.*s' of '%s'",
+                             (int)params[v].name.len, params[v].name.data, callee_label);
+        }
+    }
+    for (size_t i = pos_end; i < n; i++) {
+        if (quds_sv_eq(call->as.call.args[i].name, params[v].name)) {
+            quds_diag_errorf(s->diags, call->as.call.args[i].span, "E217",
+                             "variadic parameter '%.*s' cannot be passed by name",
+                             (int)params[v].name.len, params[v].name.data);
+            return -1;
+        }
+    }
+    if (pos_end < v) return -1; /* missing required args: reported by the caller */
+
+    size_t var_count = pos_end - v;
+    QudsArg packed;
+    memset(&packed, 0, sizeof(packed));
+    packed.span = var_count > 0 ? call->as.call.args[v].span : call->span;
+
+    if (var_count == 1 && call->as.call.args[v].is_spread) {
+        QudsExpr *src = call->as.call.args[v].value;
+        QudsType st = check_expr(s, src, slice_t);
+        if (st.kind == TY_LIST && st.elem && quds_type_eq(*st.elem, elem_t)) {
+            /* xs.asSlice(): zero-copy view over the list storage */
+            QudsExpr *field = QUDS_ARENA_NEW(s->arena, QudsExpr);
+            memset(field, 0, sizeof(*field));
+            field->kind = EXPR_FIELD;
+            field->span = src->span;
+            field->as.field.object = src;
+            field->as.field.field_name = quds_sv_from_cstr("asSlice");
+            QudsExpr *mc = QUDS_ARENA_NEW(s->arena, QudsExpr);
+            memset(mc, 0, sizeof(*mc));
+            mc->kind = EXPR_CALL;
+            mc->span = src->span;
+            mc->as.call.callee = field;
+            src->type = quds_type_primitive(TY_UNKNOWN);
+            packed.value = mc;
+            check_expr(s, mc, slice_t);
+        } else if (st.kind == TY_ERROR || st.kind == TY_SLICE || st.kind == TY_ARRAY) {
+            packed.value = src;
+        } else {
+            quds_diag_errorf(s->diags, src->span, "E217",
+                             "spread argument must be Slice<%s>, [%s; N] or List<%s>, got '%s'",
+                             quds_type_name(elem_t), quds_type_name(elem_t), quds_type_name(elem_t),
+                             quds_type_name(st));
+            src->type = quds_type_primitive(TY_ERROR); /* suppress follow-up E214 */
+            packed.value = src;
+        }
+    } else {
+        QudsExpr *lit = QUDS_ARENA_NEW(s->arena, QudsExpr);
+        memset(lit, 0, sizeof(*lit));
+        lit->kind = EXPR_LIST_LIT;
+        lit->span = packed.span;
+        if (var_count > 0) {
+            lit->as.list_lit.items = QUDS_ARENA_NEW_ARRAY(s->arena, QudsExpr *, var_count);
+            lit->as.list_lit.count = var_count;
+            for (size_t i = 0; i < var_count; i++) {
+                lit->as.list_lit.items[i] = call->as.call.args[v + i].value;
+                if (call->as.call.args[v + i].is_spread) {
+                    quds_diag_errorf(s->diags, call->as.call.args[v + i].span, "E217",
+                                     "spread '...' must be the only argument for variadic parameter '%.*s'",
+                                     (int)params[v].name.len, params[v].name.data);
+                }
+            }
+            QudsType at = quds_type_array(s->arena, elem_t, (int64_t)var_count);
+            check_expr(s, lit, at);
+        } else {
+            lit->type = slice_t; /* empty view: emitted as { NULL, 0 } */
+        }
+        packed.value = lit;
+    }
+
+    /* Rebuild: fixed args, packed variadic arg, then named args. */
+    size_t new_n = v + 1 + (n - pos_end);
+    QudsArg *na = QUDS_ARENA_NEW_ARRAY(s->arena, QudsArg, new_n);
+    for (size_t i = 0; i < v; i++) na[i] = call->as.call.args[i];
+    na[v] = packed;
+    for (size_t i = pos_end; i < n; i++) na[v + 1 + (i - pos_end)] = call->as.call.args[i];
+    call->as.call.args = na;
+    call->as.call.arg_count = new_n;
+    return (int)v;
+}
+
 static void check_call_args_against_params(Sema *s, QudsExpr *call,
                                            const char *callee_label,
                                            const QudsParam *params, size_t param_count,
                                            const QudsFieldDecl *fields, size_t field_count) {
     bool is_ctor = (fields != NULL);
     size_t target_count = is_ctor ? field_count : param_count;
+    int prechecked_arg = -1;
+    if (!is_ctor && param_count > 0 && params[param_count - 1].is_variadic) {
+        prechecked_arg = lower_variadic_call_args(s, call, callee_label, params, param_count);
+    }
     int *order = QUDS_ARENA_NEW_ARRAY(s->arena, int, target_count ? target_count : 1);
     for (size_t i = 0; i < target_count; i++) order[i] = -1;
 
@@ -2259,7 +2484,7 @@ static void check_call_args_against_params(Sema *s, QudsExpr *call,
         }
 
         QudsType expected = is_ctor ? fields[idx].type_ref.resolved : params[idx].type_ref.resolved;
-        check_expr(s, arg->value, expected);
+        if ((int)i != prechecked_arg) check_expr(s, arg->value, expected);
         if (!check_assignable(s, arg->value, expected)) {
             quds_diag_errorf(s->diags, arg->span, "E214",
                              "argument type mismatch in call to '%s': expected '%s', got '%s'",
@@ -3311,6 +3536,19 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             return e->type;
                         }
                     }
+                    if (sd->is_enum && quds_sv_eq_cstr(vn, "count")) {
+                        e->as.field.builtin_prop = BP_ENUM_COUNT;
+                        e->as.field.resolved_enum_idx = (int)sd->variant_count;
+                        e->type = quds_type_primitive(TY_I64);
+                        return e->type;
+                    }
+                    if (sd->is_enum && quds_sv_eq_cstr(vn, "values") && sd->variant_count > 0) {
+                        QudsType at = quds_type_array(s->arena, quds_type_sealed(sd), (int64_t)sd->variant_count);
+                        register_mono_array(s, at);
+                        e->as.field.builtin_prop = BP_ENUM_VALUES;
+                        e->type = at;
+                        return e->type;
+                    }
                     quds_diag_errorf(s->diags, e->span, "E208",
                                      "enum/sealed type '%.*s' has no variant '%.*s'",
                                      (int)sd->name.len, sd->name.data, (int)vn.len, vn.data);
@@ -3345,6 +3583,9 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 if (quds_sv_eq_cstr(fn, "isMissing")) { e->as.field.builtin_prop = BP_OPT_IS_MISSING; e->type = quds_type_primitive(TY_BOOL); return e->type; }
             } else if (obj_t.kind == TY_ARENA) {
                 if (quds_sv_eq_cstr(fn, "usedBytes")) { e->as.field.builtin_prop = BP_ARENA_USED; e->type = quds_type_primitive(TY_I64); return e->type; }
+            } else if (obj_t.kind == TY_SEALED && obj_t.sealed && obj_t.sealed->is_enum) {
+                if (quds_sv_eq_cstr(fn, "name")) { e->as.field.builtin_prop = BP_ENUM_NAME; e->type = quds_type_primitive(TY_STRING); return e->type; }
+                if (quds_sv_eq_cstr(fn, "index")) { e->as.field.builtin_prop = BP_ENUM_INDEX; e->type = quds_type_primitive(TY_I64); return e->type; }
             } else if (obj_t.kind == TY_VALUE_CLASS) {
                 int idx = find_vclass_field_index(obj_t.vclass, fn);
                 if (idx >= 0) {
@@ -3590,6 +3831,23 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                 e->type = quds_type_sealed(sd);
                                 return e->type;
                             }
+                        }
+                        if (sd->is_enum && e->as.call.arg_count == 1 &&
+                            (quds_sv_eq_cstr(mname, "from_index") || quds_sv_eq_cstr(mname, "from_name"))) {
+                            bool by_name = quds_sv_eq_cstr(mname, "from_name");
+                            QudsType at = check_expr(s, e->as.call.args[0].value,
+                                                     by_name ? quds_type_primitive(TY_STRING) : quds_type_primitive(TY_I64));
+                            if (at.kind != TY_ERROR && (by_name ? at.kind != TY_STRING : !quds_type_is_int(at))) {
+                                quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                                 "'%.*s.%.*s' expects %s argument, got '%s'",
+                                                 (int)sd->name.len, sd->name.data, (int)mname.len, mname.data,
+                                                 by_name ? "a String" : "an integer", quds_type_name(at));
+                            }
+                            QudsType ot = quds_type_optional(s->arena, quds_type_sealed(sd));
+                            register_mono_opt(s, ot);
+                            e->as.call.builtin_method = by_name ? BM_ENUM_FROM_NAME : BM_ENUM_FROM_INDEX;
+                            e->type = ot;
+                            return e->type;
                         }
                     }
                 }
