@@ -212,6 +212,23 @@ static QudsExpr *clone_expr(QudsArena *arena, const QudsExpr *e) {
                 }
             }
             break;
+        case EXPR_LAMBDA:
+            // Each specialization assigns its own capture and parameter symbols.
+            if (e->as.lambda.capture_count) {
+                c->as.lambda.captures = QUDS_ARENA_NEW_ARRAY(arena, QudsCapture, e->as.lambda.capture_count);
+                memcpy(c->as.lambda.captures, e->as.lambda.captures, sizeof(QudsCapture) * e->as.lambda.capture_count);
+            }
+            if (e->as.lambda.param_count) {
+                c->as.lambda.params = QUDS_ARENA_NEW_ARRAY(arena, QudsParam, e->as.lambda.param_count);
+                for (size_t i = 0; i < e->as.lambda.param_count; i++) {
+                    c->as.lambda.params[i] = e->as.lambda.params[i];
+                    c->as.lambda.params[i].type_ref = clone_type_ref(arena, e->as.lambda.params[i].type_ref);
+                }
+            }
+            c->as.lambda.param_sym_ids = NULL;
+            c->as.lambda.return_type_ref = clone_type_ref(arena, e->as.lambda.return_type_ref);
+            c->as.lambda.body_expr = clone_expr(arena, e->as.lambda.body_expr);
+            break;
         case EXPR_ARRAY_REPEAT:
             c->as.array_repeat.value = clone_expr(arena, e->as.array_repeat.value);
             c->as.array_repeat.count_expr = clone_expr(arena, e->as.array_repeat.count_expr);

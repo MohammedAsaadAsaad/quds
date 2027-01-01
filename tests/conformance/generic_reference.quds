@@ -4,11 +4,15 @@ class Box<T>:
     item = next
   get() -> T = item
 
+apply<T>(box: Box<T>, next: T) -> void:
+  write = capture(box) (n: T) -> void => box.set(n)
+  write(next)
+
 main():
   b = Box<int>(1)
   alias: Box<int> = b
-  b.set(5)
+  apply<int>(b, 5)
   print alias.get()
   s = Box<String>("hey")
-  s.set("ok")
+  apply<String>(s, "ok")
   print s.get()
