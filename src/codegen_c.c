@@ -1241,6 +1241,21 @@ static void emit_c_str_data(Emitter *em, const char *data, size_t len) {
     quds_buf_append(em->out, "0x00U\n}");
 }
 
+static void emit_expr(Emitter *em, const QudsExpr *e);
+
+/* `static_assert` whose condition needs the C layout (size_of/align_of). */
+static void emit_static_assert_c(Emitter *em, const QudsExpr *e) {
+    quds_buf_append(em->out, "_Static_assert(");
+    emit_expr(em, e->as.call.args[0].value);
+    quds_buf_append(em->out, ", ");
+    if (e->as.call.arg_count == 2) {
+        emit_escaped_c_str(em->out, e->as.call.args[1].value->as.str_val.data, e->as.call.args[1].value->as.str_val.len);
+    } else {
+        quds_buf_append(em->out, "\"static assertion failed\"");
+    }
+    quds_buf_push_char(em->out, ')');
+}
+
 static void emit_static_init_expr(Emitter *em, const QudsExpr *e) {
     if (!e) {
         quds_buf_append(em->out, "0");
@@ -2171,6 +2186,14 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_append(em->out, "), (int64_t)(");
                 emit_expr(em, e->as.call.args[1].value);
                 quds_buf_append(em->out, "))");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_STATIC_ASSERT) {
+                quds_buf_append(em->out, "((void)0)");
+                break;
+            }
+            if (e->as.call.builtin_method == BM_STATIC_ASSERT_C) {
+                emit_static_assert_c(em, e);
                 break;
             }
             if (e->as.call.builtin_method == BM_SIZE_OF) {
@@ -5330,6 +5353,13 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     /* 7. Top-level constants and static mutable storage */
     for (size_t i = 0; i < prog->const_count; i++) {
         const QudsConstDecl *cd = prog->consts[i];
+        if (cd->is_static_assert) {
+            if (cd->init && cd->init->kind == EXPR_CALL && cd->init->as.call.builtin_method == BM_STATIC_ASSERT_C) {
+                emit_static_assert_c(&em, cd->init);
+                quds_buf_append(out_c, ";\n");
+            }
+            continue;
+        }
         if (!cd->is_export) quds_buf_append(out_c, "static QUDS_UNUSED ");
         if (cd->is_used) quds_buf_append(out_c, "QUDS_USED ");
         if (cd->section_name.len > 0) {

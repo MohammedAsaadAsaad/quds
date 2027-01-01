@@ -1,0 +1,10 @@
+const loop_forever() -> int:
+  var i = 0
+  while true:
+    i += 1
+  return i
+
+const X = loop_forever()
+
+main():
+  print(X)

@@ -394,7 +394,9 @@ typedef enum QudsBuiltinMethod {
     BM_CSTR_TO_STRING,
     BM_UTF16_TO_STRING,
     BM_ENUM_FROM_INDEX,
-    BM_ENUM_FROM_NAME
+    BM_ENUM_FROM_NAME,
+    BM_STATIC_ASSERT,   /* verified by the compiler; emits nothing */
+    BM_STATIC_ASSERT_C  /* depends on C layout (size_of/align_of): emitted as _Static_assert */
 } QudsBuiltinMethod;
 
 typedef enum QudsBuiltinProp {
@@ -521,6 +523,7 @@ struct QudsExpr {
             int resolved_enum_idx;
             QudsFuncDecl *resolved_prop_getter;
             QudsFuncDecl *resolved_prop_setter;
+            QudsStrView reflect_var; /* `obj.(f)` with `f` bound by `for f in fields_of<T>()` */
         } field;
         struct {
             QudsExpr *object;
@@ -767,6 +770,7 @@ struct QudsFuncDecl {
     QudsType resolved_return_type;
     bool is_expr_body;
     bool is_noalloc;
+    bool is_const_fn; /* `const name(...)`: callable from compile-time evaluation */
     bool is_async;
     bool is_extern;
     bool is_headerless_extern;
@@ -1032,6 +1036,8 @@ struct QudsConstDecl {
     QudsExpr *init;
     uint32_t sym_id;
     bool is_static_var; /* true for `static var` mutable module storage */
+    bool is_static_assert; /* top-level `static_assert(cond, "msg")` (no storage emitted) */
+    bool ctfe_deferred;    /* initializer needs compile-time function evaluation */
     size_t align_bytes; /* optional @align(N) */
     QudsStrView section_name; /* optional @section("...") */
     bool is_used;       /* optional @used */

@@ -37,6 +37,15 @@ typedef struct TypeEnv {
     size_t count;
 } TypeEnv;
 
+/* `for f in fields_of<T>()`: compile-time field descriptor bound while checking one unrolled copy */
+typedef struct ReflectBinding {
+    QudsStrView var;
+    const QudsFieldDecl *field;
+    int index;
+} ReflectBinding;
+
+#define SEMA_MAX_REFLECT 16
+
 typedef struct Sema {
     QudsProgram *prog;
     QudsArena *arena;
@@ -51,6 +60,10 @@ typedef struct Sema {
     int alias_depth;
     uint32_t next_sym_id;
     uint32_t next_lambda_id;
+    ReflectBinding reflect[SEMA_MAX_REFLECT];
+    int reflect_count;
+    void *ctfe_cache; /* CtfeCacheEntry[]: evaluated top-level constants */
+    size_t ctfe_cache_count, ctfe_cache_cap;
 } Sema;
 
 typedef struct SemaTarget {
@@ -1006,9 +1019,12 @@ static bool eval_when_string(const QudsExpr *e, const char **out_str) {
     return false;
 }
 
+static bool ctfe_eval_bool(Sema *s, const QudsExpr *e, bool *out);
+
 static bool eval_when_cond(Sema *s, const QudsExpr *e, bool *out) {
     ensure_sema_target_defaults();
     if (!e) return false;
+    if (e->kind == EXPR_FIELD || e->kind == EXPR_CALL) return ctfe_eval_bool(s, e, out);
     if (e->kind == EXPR_BOOL) { *out = e->as.bool_val; return true; }
     if (e->kind == EXPR_IDENT) {
         if (quds_sv_eq_cstr(e->as.ident.name, "freestanding")) { *out = g_sema_target.freestanding; return true; }
@@ -1048,7 +1064,7 @@ static bool eval_when_cond(Sema *s, const QudsExpr *e, bool *out) {
             }
         }
     }
-    return false;
+    return ctfe_eval_bool(s, e, out);
 }
 
 static void merge_prog_decls_sema(QudsProgram *dst, const QudsProgram *src, QudsArena *arena) {
@@ -1745,9 +1761,15 @@ wrap_optional:
     return out;
 }
 
+static bool ctfe_eval_int(Sema *s, const QudsExpr *e, int64_t *out);
+
 static bool eval_const_int_sema(Sema *s, const QudsExpr *e, int64_t *out, int depth) {
     if (!e || depth > 16) return false;
     switch (e->kind) {
+        case EXPR_CALL:
+        case EXPR_INDEX:
+        case EXPR_IF:
+            return s != NULL && ctfe_eval_int(s, e, out);
         case EXPR_INT: *out = e->as.int_val; return true;
         case EXPR_IDENT:
             if (s) {
@@ -1880,6 +1902,8 @@ static bool is_static_init_expr(const QudsExpr *e) {
             return false;
     }
 }
+
+#include "sema_ctfe.h"
 
 static bool is_numeric_literal_expr(const QudsExpr *e) {
     if (!e) return false;
@@ -3466,6 +3490,40 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             return e->type;
         }
         case EXPR_FIELD: {
+            /* Compile-time reflection inside an unrolled `for f in fields_of<T>()` body */
+            if (e->as.field.reflect_var.len > 0) {
+                const ReflectBinding *rb = ctfe_find_reflect(s, e->as.field.reflect_var);
+                if (!rb) {
+                    quds_diag_errorf(s->diags, e->span, "E282",
+                                     "'.(%.*s)' requires '%.*s' to be a compile-time field from 'for %.*s in fields_of<T>()'",
+                                     (int)e->as.field.reflect_var.len, e->as.field.reflect_var.data,
+                                     (int)e->as.field.reflect_var.len, e->as.field.reflect_var.data,
+                                     (int)e->as.field.reflect_var.len, e->as.field.reflect_var.data);
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
+                e->as.field.field_name = rb->field->name;
+                e->as.field.reflect_var = quds_sv_from_parts("", 0);
+            } else if (e->as.field.object->kind == EXPR_IDENT &&
+                       !scope_find_any(s->scope, e->as.field.object->as.ident.name) &&
+                       ctfe_find_reflect(s, e->as.field.object->as.ident.name)) {
+                const ReflectBinding *rb = ctfe_find_reflect(s, e->as.field.object->as.ident.name);
+                Ctfe cx;
+                CtfeVal cv;
+                ctfe_init(&cx, s, e->span);
+                bool ok = reflect_prop_value(&cx, rb, e->as.field.field_name, e->span, &cv);
+                ctfe_free(&cx);
+                if (!ok) {
+                    quds_diag_errorf(s->diags, cx.err_span, "E282", "%s", cx.err);
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
+                QudsType lt = quds_type_primitive(cv.k == CV_STR ? TY_STRING : (cv.k == CV_BOOL ? TY_BOOL : TY_I64));
+                char merr[128];
+                QudsExpr *lit = ctfe_materialize(s, &cv, lt, e->span, merr, sizeof(merr));
+                if (lit) *e = *lit;
+                return e->type;
+            }
             /* Module-qualified enum variant: `mod.EnumName.variant` */
             if (e->as.field.object->kind == EXPR_FIELD &&
                 e->as.field.object->as.field.object->kind == EXPR_IDENT &&
@@ -4700,6 +4758,62 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     e->type = quds_type_primitive(TY_STRING);
                     return e->type;
                 }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "static_assert") && !find_top_func_scoped(s, callee->as.ident.name)) {
+                    e->type = quds_type_primitive(TY_VOID);
+                    e->as.call.builtin_method = BM_STATIC_ASSERT;
+                    if (e->as.call.arg_count < 1 || e->as.call.arg_count > 2 ||
+                        (e->as.call.arg_count == 2 && e->as.call.args[1].value->kind != EXPR_STRING)) {
+                        quds_diag_errorf(s->diags, e->span, "E283", "static_assert expects (condition) or (condition, \"message\")");
+                        return e->type;
+                    }
+                    QudsExpr *cond = e->as.call.args[0].value;
+                    QudsStrView msg = quds_sv_from_cstr("static assertion failed");
+                    if (e->as.call.arg_count == 2) msg = quds_sv_from_parts(e->as.call.args[1].value->as.str_val.data, e->as.call.args[1].value->as.str_val.len);
+                    Ctfe cx;
+                    CtfeVal cv;
+                    if (ctfe_eval_root(s, cond, &cx, &cv)) {
+                        if (cv.k != CV_BOOL) {
+                            quds_diag_errorf(s->diags, cond->span, "E283", "static_assert condition must be bool");
+                        } else if (!cv.b) {
+                            quds_diag_errorf(s->diags, cond->span, "E283", "static_assert failed: %.*s", (int)msg.len, msg.data);
+                        }
+                        e->as.call.arg_count = 0; /* fully verified: nothing left for codegen */
+                        return e->type;
+                    }
+                    if (cx.needs_c) {
+                        QudsType ct = check_expr(s, cond, quds_type_primitive(TY_BOOL));
+                        if (ct.kind != TY_BOOL && ct.kind != TY_ERROR) {
+                            quds_diag_errorf(s->diags, cond->span, "E283", "static_assert condition must be bool");
+                        }
+                        ctfe_fold_for_c(s, cond);
+                        e->as.call.builtin_method = BM_STATIC_ASSERT_C;
+                        return e->type;
+                    }
+                    quds_diag_errorf(s->diags, cx.err_span, cx.limit_hit ? "E281" : "E280",
+                                     "static_assert condition is not a compile-time constant: %s", cx.err);
+                    return e->type;
+                }
+                if ((quds_sv_eq_cstr(callee->as.ident.name, "type_name") ||
+                     quds_sv_eq_cstr(callee->as.ident.name, "field_count")) &&
+                    !find_top_func_scoped(s, callee->as.ident.name)) {
+                    Ctfe cx;
+                    CtfeVal cv;
+                    if (!ctfe_eval_root(s, e, &cx, &cv)) {
+                        quds_diag_errorf(s->diags, cx.err_span, "E282", "%s", cx.err);
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    QudsType lt = quds_type_primitive(cv.k == CV_STR ? TY_STRING : TY_I64);
+                    char merr[128];
+                    QudsExpr *lit = ctfe_materialize(s, &cv, lt, e->span, merr, sizeof(merr));
+                    if (lit) *e = *lit;
+                    return e->type;
+                }
+                if (quds_sv_eq_cstr(callee->as.ident.name, "fields_of") && !find_top_func_scoped(s, callee->as.ident.name)) {
+                    quds_diag_errorf(s->diags, e->span, "E282", "fields_of<T>() can only be used as 'for f in fields_of<T>():'");
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
                 if ((quds_sv_eq_cstr(callee->as.ident.name, "size_of") ||
                      quds_sv_eq_cstr(callee->as.ident.name, "sizeof")) &&
                     e->as.call.arg_count == 0 && e->as.call.type_arg_count == 1) {
@@ -5119,6 +5233,79 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
     return quds_type_primitive(TY_ERROR);
 }
 
+/* `for f in fields_of<T>():` is unrolled at compile time: one scoped copy of the body
+ * per field of T, each checked with `f` bound to that field's descriptor. The loop
+ * becomes `when true:` holding `if true:` blocks, so codegen emits straight-line code. */
+static bool check_fields_of_unroll(Sema *s, QudsStmt *st) {
+    QudsExpr *itx = st->as.for_in.iterable;
+    Ctfe cx;
+    ctfe_init(&cx, s, itx->span);
+    QudsType t;
+    bool ok = ctfe_resolve_type_arg(&cx, itx, &t);
+    ctfe_free(&cx);
+    if (!ok) {
+        quds_diag_errorf(s->diags, itx->span, "E282", "fields_of expects a type: fields_of<T>()");
+        return false;
+    }
+    const QudsFieldDecl *fields = NULL;
+    size_t n = reflect_field_count(t, &fields);
+    if (n == (size_t)-1) {
+        quds_diag_errorf(s->diags, itx->span, "E282", "fields_of<T>() requires a class or value class, got '%s'", quds_type_name(t));
+        return false;
+    }
+    if (s->reflect_count >= SEMA_MAX_REFLECT) {
+        quds_diag_errorf(s->diags, itx->span, "E282", "fields_of loops nested too deeply");
+        return false;
+    }
+    QudsBlock body = st->as.for_in.body;
+    QudsStmt **copies = QUDS_ARENA_NEW_ARRAY(s->arena, QudsStmt *, n ? n : 1);
+    int saved_loop_depth = s->loop_depth;
+    s->loop_depth = 0; /* break/continue cannot target the unrolled loop */
+    for (size_t i = 0; i < n; i++) {
+        QudsStmt *blk = QUDS_ARENA_NEW(s->arena, QudsStmt);
+        memset(blk, 0, sizeof(*blk));
+        blk->kind = STMT_IF;
+        blk->span = st->span;
+        QudsIfBranch *br = QUDS_ARENA_NEW(s->arena, QudsIfBranch);
+        memset(br, 0, sizeof(*br));
+        QudsExpr *tru = QUDS_ARENA_NEW(s->arena, QudsExpr);
+        memset(tru, 0, sizeof(*tru));
+        tru->kind = EXPR_BOOL;
+        tru->as.bool_val = true;
+        tru->type = quds_type_primitive(TY_BOOL);
+        tru->span = st->span;
+        br->cond = tru;
+        br->body = clone_block(s->arena, body);
+        br->span = st->span;
+        blk->as.if_stmt.branches = br;
+        blk->as.if_stmt.branch_count = 1;
+        s->reflect[s->reflect_count].var = st->as.for_in.var_name;
+        s->reflect[s->reflect_count].field = &fields[i];
+        s->reflect[s->reflect_count].index = (int)i;
+        s->reflect_count++;
+        push_scope(s);
+        check_block(s, &br->body);
+        pop_scope(s);
+        s->reflect_count--;
+        copies[i] = blk;
+    }
+    s->loop_depth = saved_loop_depth;
+    QudsExpr *tru = QUDS_ARENA_NEW(s->arena, QudsExpr);
+    memset(tru, 0, sizeof(*tru));
+    tru->kind = EXPR_BOOL;
+    tru->as.bool_val = true;
+    tru->type = quds_type_primitive(TY_BOOL);
+    tru->span = st->span;
+    st->kind = STMT_WHEN;
+    memset(&st->as.when_stmt, 0, sizeof(st->as.when_stmt));
+    st->as.when_stmt.cond = tru;
+    st->as.when_stmt.then_body.stmts = copies;
+    st->as.when_stmt.then_body.count = n;
+    st->as.when_stmt.then_body.span = body.span;
+    st->as.when_stmt.resolved_branch = 1;
+    return false;
+}
+
 static bool check_stmt(Sema *s, QudsStmt *st) {
     switch (st->kind) {
         case STMT_BINDING: {
@@ -5146,8 +5333,24 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             else if (existing_static != NULL) hint = existing_static->resolved_type;
 
             QudsType init_t = check_expr(s, st->as.binding.init, hint);
-            if (st->as.binding.is_const && !is_const_expr(st->as.binding.init)) {
-                quds_diag_errorf(s->diags, st->as.binding.init->span, "E220", "'const' requires a constant initializer");
+            if (st->as.binding.is_const && !is_const_expr(st->as.binding.init) && init_t.kind != TY_ERROR) {
+                Ctfe cx;
+                CtfeVal cv;
+                QudsExpr *lit = NULL;
+                char merr[512];
+                merr[0] = '\0';
+                QudsType lt = st->as.binding.has_type ? hint : init_t;
+                if (ctfe_eval_root(s, st->as.binding.init, &cx, &cv)) {
+                    lit = ctfe_materialize(s, &cv, lt, st->as.binding.init->span, merr, sizeof(merr));
+                } else {
+                    snprintf(merr, sizeof(merr), "%s", cx.err);
+                }
+                if (lit) {
+                    st->as.binding.init = lit;
+                } else {
+                    quds_diag_errorf(s->diags, st->as.binding.init->span, cx.limit_hit ? "E281" : "E220",
+                                     "'const' requires a compile-time constant initializer: %s", merr);
+                }
             }
             if (st->as.binding.has_type) {
                 if (!check_assignable(s, st->as.binding.init, hint)) {
@@ -5377,6 +5580,12 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             return false;
         }
         case STMT_FOR_IN: {
+            QudsExpr *itx = st->as.for_in.iterable;
+            if (itx->kind == EXPR_CALL && itx->as.call.callee->kind == EXPR_IDENT &&
+                quds_sv_eq_cstr(itx->as.call.callee->as.ident.name, "fields_of") &&
+                !find_top_func_scoped(s, itx->as.call.callee->as.ident.name)) {
+                return check_fields_of_unroll(s, st);
+            }
             QudsType it = check_expr(s, st->as.for_in.iterable, quds_type_primitive(TY_UNKNOWN));
             QudsType elem = quds_type_primitive(TY_ERROR);
             if ((it.kind == TY_LIST || it.kind == TY_ARRAY || it.kind == TY_SLICE) && it.elem) elem = *it.elem;
@@ -5915,13 +6124,20 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         QudsConstDecl *cd = prog->consts[i];
         s.cur_mod_id = cd->mod_id;
         for (size_t j = 0; j < i; j++) {
-            if (prog->consts[j]->mod_id == cd->mod_id && quds_sv_eq(prog->consts[j]->name, cd->name)) {
+            if (!cd->is_static_assert && prog->consts[j]->mod_id == cd->mod_id && quds_sv_eq(prog->consts[j]->name, cd->name)) {
                 quds_diag_errorf(diags, cd->span, "E242",
                                  cd->is_static_var ? "duplicate static var '%.*s'" : "duplicate constant '%.*s'",
                                  (int)cd->name.len, cd->name.data);
             }
         }
         QudsType hint = cd->has_type ? resolve_type_ref(&s, &cd->type_ref) : quds_type_primitive(TY_UNKNOWN);
+        if (cd->is_static_assert || expr_has_call(prog, cd->mod_id, cd->init, 0)) {
+            /* Needs function signatures (and possibly CTFE): checked after them, below. */
+            cd->ctfe_deferred = true;
+            cd->resolved_type = cd->is_static_assert ? quds_type_primitive(TY_VOID) : hint;
+            cd->sym_id = ++s.next_sym_id;
+            continue;
+        }
         QudsType init_t = check_expr(&s, cd->init, hint);
         if (cd->has_type) {
             if (!check_assignable(&s, cd->init, hint)) {
@@ -5963,6 +6179,45 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(&s, &fn->params[p].type_ref);
         if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(&s, &fn->return_type_ref);
         else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
+    }
+    s.cur_mod_id = 0;
+
+    /* Deferred top-level consts: type-check, evaluate at compile time (CTFE), and
+     * replace the initializer with literal data. Also runs top-level static_assert. */
+    for (size_t i = 0; i < prog->const_count; i++) {
+        QudsConstDecl *cd = prog->consts[i];
+        if (!cd->ctfe_deferred) continue;
+        s.cur_mod_id = cd->mod_id;
+        if (cd->is_static_assert) {
+            check_expr(&s, cd->init, quds_type_primitive(TY_VOID));
+            continue;
+        }
+        QudsType hint = cd->has_type ? cd->type_ref.resolved : quds_type_primitive(TY_UNKNOWN);
+        QudsType init_t = check_expr(&s, cd->init, hint);
+        if (cd->has_type) {
+            if (!check_assignable(&s, cd->init, hint)) {
+                quds_diag_errorf(diags, cd->span, "E221", cd->is_static_var ? "static var type mismatch" : "const type mismatch");
+            }
+            init_t = hint;
+        }
+        cd->resolved_type = init_t;
+        if (init_t.kind == TY_ERROR) continue;
+        Ctfe cx;
+        CtfeVal cv;
+        if (!ctfe_eval_root(&s, cd->init, &cx, &cv)) {
+            quds_diag_errorf(diags, cx.err_span, cx.limit_hit ? "E281" : "E280",
+                             "cannot evaluate %s '%.*s' at compile time: %s",
+                             cd->is_static_var ? "static var" : "const", (int)cd->name.len, cd->name.data, cx.err);
+            continue;
+        }
+        char merr[256];
+        QudsExpr *lit = ctfe_materialize(&s, &cv, init_t, cd->init->span, merr, sizeof(merr));
+        if (!lit) {
+            quds_diag_errorf(diags, cd->init->span, "E280", "cannot store compile-time value of '%.*s': %s",
+                             (int)cd->name.len, cd->name.data, merr);
+            continue;
+        }
+        cd->init = lit;
     }
     s.cur_mod_id = 0;
 

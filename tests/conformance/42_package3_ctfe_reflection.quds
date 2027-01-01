@@ -1,0 +1,88 @@
+# Conformance 42: Package 3 — const functions (CTFE), static_assert, compile-time reflection
+
+# --- const functions evaluated at compile time ---
+const crc_table() -> [u32; 256]:
+  var t = [0 to u32; 256]
+  for i in 0..<256:
+    var c = i to u32
+    for k in 0..<8:
+      if (c & 1) != 0:
+        c = 0xEDB88320 ^ (c >> 1)
+      else:
+        c = c >> 1
+    t[i] = c
+  return t
+
+const sq(x: int) -> int = x * x
+
+const fact(n: int) -> int:
+  if n <= 1:
+    return 1
+  return n * fact(n - 1)
+
+const banner(name: String, ver: int) -> String:
+  return "{name} v{ver}"
+
+const KB = 1024
+const CRC = crc_table()
+const F10 = fact(10)
+const TITLE = banner("quds", sq(3))
+
+static_assert(sq(3) == 9, "sq must square")
+static_assert(F10 == 3628800, "factorial table")
+
+@packed
+value class Header:
+  tag: u8
+  len: u32
+
+static_assert(size_of<Header>() == 5, "Header must be packed to 5 bytes")
+
+value class Point:
+  x: int
+  y: int
+  label: String
+
+class User:
+  name: String
+  age: int
+  admin: bool
+  score: f64
+
+# --- compile-time reflection ---
+to_json<T>(v: T) -> String:
+  var out = "\{"
+  for f in fields_of<T>():
+    if f.index > 0:
+      out += ","
+    out += "\"{f.name}\":"
+    when f.is_string:
+      out += "\"{v.(f)}\""
+    else:
+      out += "{v.(f)}"
+  out += "}"
+  return out
+
+describe<T>() -> String:
+  var out = type_name<T>() + "(" + (field_count<T>() to String) + ")"
+  for f in fields_of<T>():
+    out += " {f.name}:{f.type_name}"
+  return out
+
+main():
+  print(CRC[1])
+  print(CRC[255])
+  buf: [u8; sq(4)] = [0; sq(4)]
+  print(buf.length)
+  big: [u8; KB * 2] = [0; KB * 2]
+  print(big.length)
+  print(F10)
+  print(TITLE)
+  const z = sq(7)
+  print(z)
+  static_assert(fact(5) == 120, "fact(5)")
+  print(type_name<User>())
+  print(field_count<User>())
+  print(to_json(Point(1, 2, "p")))
+  print(to_json(User("Sara", 30, true, 9.5)))
+  print(describe<Point>())

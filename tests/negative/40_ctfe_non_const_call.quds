@@ -1,0 +1,8 @@
+now() -> int = 5
+
+const twice(x: int) -> int = x * 2
+
+const BAD = twice(now())
+
+main():
+  print(BAD)

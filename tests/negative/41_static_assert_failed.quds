@@ -1,0 +1,6 @@
+const sq(x: int) -> int = x * x
+
+static_assert(sq(3) == 10, "sq(3) must be 10")
+
+main():
+  print(1)

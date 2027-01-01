@@ -910,6 +910,18 @@ static QudsExpr *parse_postfix(Parser *p) {
         } else if (check(p, TOK_LPAREN)) {
             expr = parse_call_args(p, expr, NULL, 0);
         } else if (match(p, TOK_DOT)) {
+            if (check(p, TOK_LPAREN) && peek(p, 1)->kind == TOK_IDENT && peek(p, 2)->kind == TOK_RPAREN) {
+                advance(p);
+                const QudsToken *vtok = advance(p);
+                const QudsToken *rp = advance(p);
+                QudsExpr *f = make_expr(p, EXPR_FIELD, quds_span_merge(expr->span, rp->span));
+                f->as.field.object = expr;
+                f->as.field.reflect_var = quds_sv_from_cstr(quds_arena_strdup(p->arena, vtok->lexeme.data, vtok->lexeme.len));
+                f->as.field.field_name = f->as.field.reflect_var;
+                f->as.field.field_index = -1;
+                expr = f;
+                continue;
+            }
             if (!is_member_name_tok(cur(p)->kind)) {
                 quds_diag_errorf(p->diags, cur(p)->span, "E103", "expected field or method name after '.'");
                 break;
@@ -3545,6 +3557,42 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
                 }
                 externs[ecount++] = eb;
             }
+        } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "static_assert") &&
+                   peek(p, 1)->kind == TOK_LPAREN) {
+            QudsSpan sa_start = cur(p)->span;
+            QudsConstDecl *cd = QUDS_ARENA_NEW(arena, QudsConstDecl);
+            cd->name = quds_sv_from_cstr("__static_assert");
+            cd->is_static_assert = true;
+            cd->resolved_type = quds_type_primitive(TY_VOID);
+            cd->init = parse_expr(p);
+            cd->span = quds_span_merge(sa_start, cd->init->span);
+            if (check(p, TOK_NEWLINE)) advance(p);
+            if (ccount >= ccap) {
+                size_t nc = ccap ? ccap * 2 : 4;
+                QudsConstDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsConstDecl *, nc);
+                if (ccount > 0) memcpy(next, consts, sizeof(QudsConstDecl *) * ccount);
+                consts = next; ccap = nc;
+            }
+            consts[ccount++] = cd;
+        } else if (check(p, TOK_KW_CONST) && peek(p, 1)->kind == TOK_IDENT &&
+                   (peek(p, 2)->kind == TOK_LPAREN || peek(p, 2)->kind == TOK_LT)) {
+            advance(p); /* 'const' */
+            if (!is_top_func_start(p)) {
+                quds_diag_errorf(diags, cur(p)->span, "E111", "expected function declaration after 'const'");
+                sync_to_newline(p);
+                continue;
+            }
+            QudsFuncDecl *fn = parse_func_decl(p, NULL, NULL, is_noalloc, false, false);
+            fn->is_const_fn = true;
+            fn->is_pub = is_pub;
+            fn->is_private = is_private;
+            if (fcount >= fcap) {
+                size_t nc = fcap ? fcap * 2 : 8;
+                QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsFuncDecl *, nc);
+                if (fcount > 0) memcpy(next, funcs, sizeof(QudsFuncDecl *) * fcount);
+                funcs = next; fcap = nc;
+            }
+            funcs[fcount++] = fn;
         } else if (check(p, TOK_KW_CONST) ||
                    (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "static") &&
                     peek(p, 1)->kind == TOK_KW_VAR)) {

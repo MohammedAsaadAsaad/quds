@@ -1,0 +1,9 @@
+value class P:
+  x: int
+
+show<T>(v: T) -> String:
+  f = 3
+  return "{v.(f)}"
+
+main():
+  print(show(P(1)))
