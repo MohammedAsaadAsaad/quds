@@ -175,7 +175,13 @@ static bool prog_has_pub_decls(const QudsProgram *p) {
     for (size_t i = 0; i < p->class_count; i++) if (p->classes[i]->is_pub) return true;
     for (size_t i = 0; i < p->iface_count; i++) if (p->interfaces[i]->is_pub) return true;
     for (size_t i = 0; i < p->sealed_count; i++) if (p->sealeds[i]->is_pub) return true;
+    for (size_t i = 0; i < p->type_alias_count; i++) if (p->type_aliases[i]->is_pub) return true;
     for (size_t i = 0; i < p->const_count; i++) if (p->consts[i]->is_pub) return true;
+    for (size_t i = 0; i < p->top_when_count; i++) {
+        if (p->top_whens[i]->then_prog && prog_has_pub_decls(p->top_whens[i]->then_prog)) return true;
+        if (p->top_whens[i]->has_else && p->top_whens[i]->else_prog &&
+            prog_has_pub_decls(p->top_whens[i]->else_prog)) return true;
+    }
     return false;
 }
 
@@ -216,6 +222,9 @@ static void tag_module_decls(QudsProgram *mprog, uint32_t mod_id, QudsArena *are
         for (size_t m = 0; m < mprog->vclasses[i]->method_count; m++) {
             mprog->vclasses[i]->methods[m]->mod_id = mod_id;
         }
+        for (size_t s = 0; s < mprog->vclasses[i]->static_method_count; s++) {
+            mprog->vclasses[i]->static_methods[s]->mod_id = mod_id;
+        }
         for (size_t c = 0; c < mprog->vclasses[i]->cast_count; c++) {
             mprog->vclasses[i]->casts[c]->mod_id = mod_id;
         }
@@ -226,11 +235,33 @@ static void tag_module_decls(QudsProgram *mprog, uint32_t mod_id, QudsArena *are
         for (size_t m = 0; m < mprog->classes[i]->method_count; m++) {
             mprog->classes[i]->methods[m]->mod_id = mod_id;
         }
+        for (size_t s = 0; s < mprog->classes[i]->static_method_count; s++) {
+            mprog->classes[i]->static_methods[s]->mod_id = mod_id;
+        }
         for (size_t c = 0; c < mprog->classes[i]->cast_count; c++) {
             mprog->classes[i]->casts[c]->mod_id = mod_id;
         }
     }
     for (size_t i = 0; i < mprog->sealed_count; i++) mprog->sealeds[i]->mod_id = mod_id;
+    for (size_t i = 0; i < mprog->type_alias_count; i++) mprog->type_aliases[i]->mod_id = mod_id;
+    for (size_t i = 0; i < mprog->extend_count; i++) {
+        mprog->extends[i]->mod_id = mod_id;
+        for (size_t m = 0; m < mprog->extends[i]->method_count; m++) {
+            mprog->extends[i]->methods[m]->mod_id = mod_id;
+        }
+        for (size_t c = 0; c < mprog->extends[i]->cast_count; c++) {
+            mprog->extends[i]->casts[c]->mod_id = mod_id;
+        }
+    }
+    for (size_t i = 0; i < mprog->top_when_count; i++) {
+        mprog->top_whens[i]->mod_id = mod_id;
+        if (mprog->top_whens[i]->then_prog) {
+            tag_module_decls(mprog->top_whens[i]->then_prog, mod_id, arena);
+        }
+        if (mprog->top_whens[i]->has_else && mprog->top_whens[i]->else_prog) {
+            tag_module_decls(mprog->top_whens[i]->else_prog, mod_id, arena);
+        }
+    }
     for (size_t i = 0; i < mprog->extern_count; i++) {
         mprog->externs[i]->mod_id = mod_id;
         for (size_t f = 0; f < mprog->externs[i]->func_count; f++) {
@@ -329,6 +360,30 @@ static void merge_program(QudsProgram *dst, const QudsProgram *src, QudsArena *a
         memcpy(arr + dst->sealed_count, src->sealeds, sizeof(QudsSealedDecl *) * src->sealed_count);
         dst->sealeds = arr;
         dst->sealed_count = total;
+    }
+    if (src->type_alias_count > 0) {
+        size_t total = dst->type_alias_count + src->type_alias_count;
+        QudsTypeAliasDecl **arr = QUDS_ARENA_NEW_ARRAY(arena, QudsTypeAliasDecl *, total);
+        if (dst->type_alias_count > 0) memcpy(arr, dst->type_aliases, sizeof(QudsTypeAliasDecl *) * dst->type_alias_count);
+        memcpy(arr + dst->type_alias_count, src->type_aliases, sizeof(QudsTypeAliasDecl *) * src->type_alias_count);
+        dst->type_aliases = arr;
+        dst->type_alias_count = total;
+    }
+    if (src->extend_count > 0) {
+        size_t total = dst->extend_count + src->extend_count;
+        QudsExtendDecl **arr = QUDS_ARENA_NEW_ARRAY(arena, QudsExtendDecl *, total);
+        if (dst->extend_count > 0) memcpy(arr, dst->extends, sizeof(QudsExtendDecl *) * dst->extend_count);
+        memcpy(arr + dst->extend_count, src->extends, sizeof(QudsExtendDecl *) * src->extend_count);
+        dst->extends = arr;
+        dst->extend_count = total;
+    }
+    if (src->top_when_count > 0) {
+        size_t total = dst->top_when_count + src->top_when_count;
+        QudsTopWhenDecl **arr = QUDS_ARENA_NEW_ARRAY(arena, QudsTopWhenDecl *, total);
+        if (dst->top_when_count > 0) memcpy(arr, dst->top_whens, sizeof(QudsTopWhenDecl *) * dst->top_when_count);
+        memcpy(arr + dst->top_when_count, src->top_whens, sizeof(QudsTopWhenDecl *) * src->top_when_count);
+        dst->top_whens = arr;
+        dst->top_when_count = total;
     }
     if (src->extern_count > 0) {
         size_t total = dst->extern_count + src->extern_count;

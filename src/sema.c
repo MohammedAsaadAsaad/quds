@@ -48,9 +48,76 @@ typedef struct Sema {
     QudsType *try_catch_err_slot;
     int loop_depth;
     int unsafe_depth;
+    int alias_depth;
     uint32_t next_sym_id;
     uint32_t next_lambda_id;
 } Sema;
+
+typedef struct SemaTarget {
+    char os[32];
+    char arch[32];
+    bool freestanding;
+    bool debug;
+    bool release;
+    bool initialized;
+} SemaTarget;
+
+static SemaTarget g_sema_target = { "linux", "x86_64", false, false, false, false };
+
+static void ensure_sema_target_defaults(void) {
+    if (g_sema_target.initialized) return;
+#if defined(_WIN32)
+    snprintf(g_sema_target.os, sizeof(g_sema_target.os), "windows");
+#elif defined(__APPLE__)
+    snprintf(g_sema_target.os, sizeof(g_sema_target.os), "macos");
+#else
+    snprintf(g_sema_target.os, sizeof(g_sema_target.os), "linux");
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+    snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "arm64");
+#elif defined(__riscv)
+    snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "riscv64");
+#else
+    snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "x86_64");
+#endif
+    g_sema_target.initialized = true;
+}
+
+void quds_sema_set_target(const char *target_triple, bool freestanding, bool debug, bool release) {
+    g_sema_target.initialized = false;
+    ensure_sema_target_defaults();
+    g_sema_target.freestanding = freestanding;
+    g_sema_target.debug = debug;
+    g_sema_target.release = release;
+    if (target_triple && target_triple[0]) {
+        if (strstr(target_triple, "windows") || strstr(target_triple, "mingw") || strstr(target_triple, "win32")) {
+            snprintf(g_sema_target.os, sizeof(g_sema_target.os), "windows");
+        } else if (strstr(target_triple, "android")) {
+            snprintf(g_sema_target.os, sizeof(g_sema_target.os), "android");
+        } else if (strstr(target_triple, "wasm")) {
+            snprintf(g_sema_target.os, sizeof(g_sema_target.os), "wasm");
+        } else if (strstr(target_triple, "darwin") || strstr(target_triple, "macos") || strstr(target_triple, "apple")) {
+            snprintf(g_sema_target.os, sizeof(g_sema_target.os), "macos");
+        } else if (strstr(target_triple, "linux")) {
+            snprintf(g_sema_target.os, sizeof(g_sema_target.os), "linux");
+        } else if (strstr(target_triple, "none") || strstr(target_triple, "elf")) {
+            snprintf(g_sema_target.os, sizeof(g_sema_target.os), "none");
+        }
+        if (strstr(target_triple, "aarch64") || strstr(target_triple, "arm64")) {
+            snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "arm64");
+        } else if (strstr(target_triple, "wasm32")) {
+            snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "wasm32");
+        } else if (strstr(target_triple, "wasm64")) {
+            snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "wasm64");
+        } else if (strstr(target_triple, "riscv64")) {
+            snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "riscv64");
+        } else if (strstr(target_triple, "x86_64") || strstr(target_triple, "amd64")) {
+            snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "x86_64");
+        } else if (strstr(target_triple, "i686") || strstr(target_triple, "i386")) {
+            snprintf(g_sema_target.arch, sizeof(g_sema_target.arch), "x86");
+        }
+    }
+}
 
 /* =========================================================================
  * AST Deep Cloning (for Monomorphization)
@@ -58,6 +125,22 @@ typedef struct Sema {
 static QudsExpr *clone_expr(QudsArena *arena, const QudsExpr *e);
 static QudsStmt *clone_stmt(QudsArena *arena, const QudsStmt *st);
 static QudsBlock clone_block(QudsArena *arena, QudsBlock b);
+
+static QudsListElem *clone_list_elem(QudsArena *arena, const QudsListElem *le) {
+    if (!le) return NULL;
+    QudsListElem *c = QUDS_ARENA_NEW(arena, QudsListElem);
+    *c = *le;
+    c->expr = clone_expr(arena, le->expr);
+    c->cond = clone_expr(arena, le->cond);
+    c->then_elem = clone_list_elem(arena, le->then_elem);
+    c->else_elem = clone_list_elem(arena, le->else_elem);
+    c->start_expr = clone_expr(arena, le->start_expr);
+    c->end_expr = clone_expr(arena, le->end_expr);
+    c->step_expr = clone_expr(arena, le->step_expr);
+    c->iterable = clone_expr(arena, le->iterable);
+    c->body_elem = clone_list_elem(arena, le->body_elem);
+    return c;
+}
 
 static QudsTypeRef clone_type_ref(QudsArena *arena, QudsTypeRef tr) {
     QudsTypeRef out = tr;
@@ -100,6 +183,12 @@ static QudsExpr *clone_expr(QudsArena *arena, const QudsExpr *e) {
         case EXPR_LIST_LIT:
             c->as.list_lit.items = QUDS_ARENA_NEW_ARRAY(arena, QudsExpr *, e->as.list_lit.count ? e->as.list_lit.count : 1);
             for (size_t i = 0; i < e->as.list_lit.count; i++) c->as.list_lit.items[i] = clone_expr(arena, e->as.list_lit.items[i]);
+            if (e->as.list_lit.elem_count > 0) {
+                c->as.list_lit.elems = QUDS_ARENA_NEW_ARRAY(arena, QudsListElem *, e->as.list_lit.elem_count);
+                for (size_t i = 0; i < e->as.list_lit.elem_count; i++) {
+                    c->as.list_lit.elems[i] = clone_list_elem(arena, e->as.list_lit.elems[i]);
+                }
+            }
             break;
         case EXPR_ARRAY_REPEAT:
             c->as.array_repeat.value = clone_expr(arena, e->as.array_repeat.value);
@@ -113,14 +202,19 @@ static QudsExpr *clone_expr(QudsArena *arena, const QudsExpr *e) {
                 c->as.map_lit.entries[i].span = e->as.map_lit.entries[i].span;
             }
             break;
-        case EXPR_UNARY: c->as.unary.operand = clone_expr(arena, e->as.unary.operand); break;
+        case EXPR_UNARY:
+            c->as.unary.operand = clone_expr(arena, e->as.unary.operand);
+            c->as.unary.resolved_op_fn = NULL;
+            break;
         case EXPR_BINARY:
             c->as.binary.left = clone_expr(arena, e->as.binary.left);
             c->as.binary.right = clone_expr(arena, e->as.binary.right);
+            c->as.binary.resolved_op_fn = NULL;
             break;
         case EXPR_CAST:
             c->as.cast.expr = clone_expr(arena, e->as.cast.expr);
             c->as.cast.target = clone_type_ref(arena, e->as.cast.target);
+            c->as.cast.resolved_cast_fn = NULL;
             break;
         case EXPR_CALL:
             c->as.call.callee = clone_expr(arena, e->as.call.callee);
@@ -152,10 +246,16 @@ static QudsExpr *clone_expr(QudsArena *arena, const QudsExpr *e) {
             c->as.field.object = clone_expr(arena, e->as.field.object);
             c->as.field.field_index = -1;
             c->as.field.builtin_prop = BP_NONE;
+            c->as.field.resolved_const = NULL;
+            c->as.field.resolved_enum = NULL;
+            c->as.field.resolved_enum_idx = -1;
+            c->as.field.resolved_prop_getter = NULL;
+            c->as.field.resolved_prop_setter = NULL;
             break;
         case EXPR_INDEX:
             c->as.index_expr.object = clone_expr(arena, e->as.index_expr.object);
             c->as.index_expr.index = clone_expr(arena, e->as.index_expr.index);
+            c->as.index_expr.resolved_op_fn = NULL;
             break;
         case EXPR_IF:
             c->as.if_expr.cond = clone_expr(arena, e->as.if_expr.cond);
@@ -207,6 +307,12 @@ static QudsStmt *clone_stmt(QudsArena *arena, const QudsStmt *st) {
             c->as.if_let.opt_expr = clone_expr(arena, st->as.if_let.opt_expr);
             c->as.if_let.then_body = clone_block(arena, st->as.if_let.then_body);
             if (st->as.if_let.has_else) c->as.if_let.else_body = clone_block(arena, st->as.if_let.else_body);
+            break;
+        case STMT_WHEN:
+            c->as.when_stmt.cond = clone_expr(arena, st->as.when_stmt.cond);
+            c->as.when_stmt.then_body = clone_block(arena, st->as.when_stmt.then_body);
+            if (st->as.when_stmt.has_else) c->as.when_stmt.else_body = clone_block(arena, st->as.when_stmt.else_body);
+            c->as.when_stmt.resolved_branch = 0;
             break;
         case STMT_WHILE:
             c->as.while_stmt.cond = clone_expr(arena, st->as.while_stmt.cond);
@@ -643,10 +749,45 @@ static QudsClassDecl *find_class_in_mod(const QudsProgram *prog, uint32_t target
     return NULL;
 }
 
+static QudsSealedDecl *find_sealed_in_mod(const QudsProgram *prog, uint32_t target_mod, QudsStrView name) {
+    for (size_t i = 0; i < prog->sealed_count; i++) {
+        if (prog->sealeds[i]->mod_id == target_mod && quds_sv_eq(prog->sealeds[i]->name, name)) return prog->sealeds[i];
+    }
+    for (size_t i = 0; i < prog->sealed_count; i++) {
+        if (mod_bare_reaches(prog, target_mod, prog->sealeds[i]->mod_id) && quds_sv_eq(prog->sealeds[i]->name, name)) {
+            return prog->sealeds[i];
+        }
+    }
+    return NULL;
+}
+
+static QudsTypeAliasDecl *find_type_alias(const QudsProgram *prog, QudsStrView name) {
+    for (size_t i = 0; i < prog->type_alias_count; i++) {
+        if (quds_sv_eq(prog->type_aliases[i]->name, name)) return prog->type_aliases[i];
+    }
+    return NULL;
+}
+
+static QudsTypeAliasDecl *find_type_alias_in_mod(const QudsProgram *prog, uint32_t target_mod, QudsStrView name) {
+    for (size_t i = 0; i < prog->type_alias_count; i++) {
+        if (prog->type_aliases[i]->mod_id == target_mod && quds_sv_eq(prog->type_aliases[i]->name, name)) {
+            return prog->type_aliases[i];
+        }
+    }
+    for (size_t i = 0; i < prog->type_alias_count; i++) {
+        if (mod_bare_reaches(prog, target_mod, prog->type_aliases[i]->mod_id) &&
+            quds_sv_eq(prog->type_aliases[i]->name, name)) {
+            return prog->type_aliases[i];
+        }
+    }
+    return NULL;
+}
+
 static QudsSealedDecl *find_sealed_variant_in_mod(const QudsProgram *prog, uint32_t target_mod,
                                                   QudsStrView vname, int *out_idx) {
     for (size_t i = 0; i < prog->sealed_count; i++) {
         QudsSealedDecl *sd = prog->sealeds[i];
+        if (sd->is_enum) continue;
         if (!mod_bare_reaches(prog, target_mod, sd->mod_id)) continue;
         for (size_t v = 0; v < sd->variant_count; v++) {
             if (quds_sv_eq(sd->variants[v].name, vname)) {
@@ -676,7 +817,9 @@ static QudsFuncDecl *find_top_func_scoped(Sema *s, QudsStrView name) {
 
 static QudsFuncDecl *find_vclass_method(const QudsValueClassDecl *vc, QudsStrView name) {
     for (size_t i = 0; i < vc->method_count; i++) {
-        if (quds_sv_eq(vc->methods[i]->name, name)) return vc->methods[i];
+        QudsFuncDecl *m = vc->methods[i];
+        if (m->is_prop_getter || m->is_prop_setter || m->is_operator) continue;
+        if (quds_sv_eq(m->name, name)) return m;
     }
     return NULL;
 }
@@ -684,10 +827,319 @@ static QudsFuncDecl *find_vclass_method(const QudsValueClassDecl *vc, QudsStrVie
 static QudsFuncDecl *find_class_method(const QudsClassDecl *cls, QudsStrView name) {
     for (const QudsClassDecl *c = cls; c != NULL; c = c->base_class) {
         for (size_t i = 0; i < c->method_count; i++) {
-            if (quds_sv_eq(c->methods[i]->name, name)) return c->methods[i];
+            QudsFuncDecl *m = c->methods[i];
+            if (m->is_prop_getter || m->is_prop_setter || m->is_operator) continue;
+            if (quds_sv_eq(m->name, name)) return m;
         }
     }
     return NULL;
+}
+
+static QudsFuncDecl *find_vclass_static(const QudsValueClassDecl *vc, QudsStrView name) {
+    for (size_t i = 0; i < vc->static_method_count; i++) {
+        if (quds_sv_eq(vc->static_methods[i]->name, name)) return vc->static_methods[i];
+    }
+    return NULL;
+}
+
+static QudsFuncDecl *find_class_static(const QudsClassDecl *cls, QudsStrView name) {
+    for (const QudsClassDecl *c = cls; c != NULL; c = c->base_class) {
+        for (size_t i = 0; i < c->static_method_count; i++) {
+            if (quds_sv_eq(c->static_methods[i]->name, name)) return c->static_methods[i];
+        }
+    }
+    return NULL;
+}
+
+static bool ext_method_visible(const Sema *s, const QudsExtendDecl *ex, const QudsFuncDecl *m) {
+    uint32_t cur_mod = sema_cur_mod(s);
+    if (ex->mod_id == cur_mod) return true;
+    if (!mod_bare_reaches(s->prog, cur_mod, ex->mod_id)) return false;
+    if (m->is_private || ex->is_private) return false;
+    return true;
+}
+
+static QudsFuncDecl *find_prop_getter(const Sema *s, QudsType obj_t, QudsStrView pname) {
+    if (obj_t.kind == TY_VALUE_CLASS && obj_t.vclass) {
+        for (size_t i = 0; i < obj_t.vclass->method_count; i++) {
+            QudsFuncDecl *m = obj_t.vclass->methods[i];
+            if (m->is_prop_getter && quds_sv_eq(m->prop_name, pname)) return m;
+        }
+    } else if (obj_t.kind == TY_CLASS && obj_t.cls) {
+        for (const QudsClassDecl *c = obj_t.cls; c != NULL; c = c->base_class) {
+            for (size_t i = 0; i < c->method_count; i++) {
+                QudsFuncDecl *m = c->methods[i];
+                if (m->is_prop_getter && quds_sv_eq(m->prop_name, pname)) return m;
+            }
+        }
+    }
+    for (size_t i = 0; i < s->prog->extend_count; i++) {
+        const QudsExtendDecl *ex = s->prog->extends[i];
+        if (!quds_type_eq(ex->target_type.resolved, obj_t)) continue;
+        for (size_t m = 0; m < ex->method_count; m++) {
+            QudsFuncDecl *fn = ex->methods[m];
+            if (fn->is_prop_getter && quds_sv_eq(fn->prop_name, pname) && ext_method_visible(s, ex, fn)) return fn;
+        }
+    }
+    return NULL;
+}
+
+static QudsFuncDecl *find_prop_setter(const Sema *s, QudsType obj_t, QudsStrView pname) {
+    (void)s;
+    if (obj_t.kind == TY_VALUE_CLASS && obj_t.vclass) {
+        for (size_t i = 0; i < obj_t.vclass->method_count; i++) {
+            QudsFuncDecl *m = obj_t.vclass->methods[i];
+            if (m->is_prop_setter && quds_sv_eq(m->prop_name, pname)) return m;
+        }
+    } else if (obj_t.kind == TY_CLASS && obj_t.cls) {
+        for (const QudsClassDecl *c = obj_t.cls; c != NULL; c = c->base_class) {
+            for (size_t i = 0; i < c->method_count; i++) {
+                QudsFuncDecl *m = c->methods[i];
+                if (m->is_prop_setter && quds_sv_eq(m->prop_name, pname)) return m;
+            }
+        }
+    }
+    return NULL;
+}
+
+static QudsFuncDecl *find_ext_method(const Sema *s, QudsType recv_t, QudsStrView mname) {
+    for (size_t i = 0; i < s->prog->extend_count; i++) {
+        const QudsExtendDecl *ex = s->prog->extends[i];
+        if (!quds_type_eq(ex->target_type.resolved, recv_t)) continue;
+        for (size_t m = 0; m < ex->method_count; m++) {
+            QudsFuncDecl *fn = ex->methods[m];
+            if (fn->is_prop_getter || fn->is_prop_setter || fn->is_operator) continue;
+            if (quds_sv_eq(fn->name, mname) && ext_method_visible(s, ex, fn)) return fn;
+        }
+    }
+    return NULL;
+}
+
+static QudsFuncDecl *find_binary_op_exact(const Sema *s, QudsType lt, QudsBinOp op) {
+    if (lt.kind == TY_VALUE_CLASS && lt.vclass) {
+        for (size_t i = 0; i < lt.vclass->method_count; i++) {
+            QudsFuncDecl *m = lt.vclass->methods[i];
+            if (m->is_operator && !m->is_op_unary && !m->is_op_index && m->op_bin == op && m->param_count == 1) return m;
+        }
+    } else if (lt.kind == TY_CLASS && lt.cls) {
+        for (const QudsClassDecl *c = lt.cls; c != NULL; c = c->base_class) {
+            for (size_t i = 0; i < c->method_count; i++) {
+                QudsFuncDecl *m = c->methods[i];
+                if (m->is_operator && !m->is_op_unary && !m->is_op_index && m->op_bin == op && m->param_count == 1) return m;
+            }
+        }
+    }
+    for (size_t i = 0; i < s->prog->extend_count; i++) {
+        const QudsExtendDecl *ex = s->prog->extends[i];
+        if (!quds_type_eq(ex->target_type.resolved, lt)) continue;
+        for (size_t m = 0; m < ex->method_count; m++) {
+            QudsFuncDecl *fn = ex->methods[m];
+            if (fn->is_operator && !fn->is_op_unary && !fn->is_op_index && fn->op_bin == op &&
+                fn->param_count == 1 && ext_method_visible(s, ex, fn)) return fn;
+        }
+    }
+    return NULL;
+}
+
+static QudsFuncDecl *find_unary_op(const Sema *s, QudsType ot, QudsUnaryOp op) {
+    if (ot.kind == TY_VALUE_CLASS && ot.vclass) {
+        for (size_t i = 0; i < ot.vclass->method_count; i++) {
+            QudsFuncDecl *m = ot.vclass->methods[i];
+            if (m->is_operator && m->is_op_unary && m->op_un == op && m->param_count == 0) return m;
+        }
+    } else if (ot.kind == TY_CLASS && ot.cls) {
+        for (const QudsClassDecl *c = ot.cls; c != NULL; c = c->base_class) {
+            for (size_t i = 0; i < c->method_count; i++) {
+                QudsFuncDecl *m = c->methods[i];
+                if (m->is_operator && m->is_op_unary && m->op_un == op && m->param_count == 0) return m;
+            }
+        }
+    }
+    for (size_t i = 0; i < s->prog->extend_count; i++) {
+        const QudsExtendDecl *ex = s->prog->extends[i];
+        if (!quds_type_eq(ex->target_type.resolved, ot)) continue;
+        for (size_t m = 0; m < ex->method_count; m++) {
+            QudsFuncDecl *fn = ex->methods[m];
+            if (fn->is_operator && fn->is_op_unary && fn->op_un == op &&
+                fn->param_count == 0 && ext_method_visible(s, ex, fn)) return fn;
+        }
+    }
+    return NULL;
+}
+
+static QudsFuncDecl *find_index_op(const Sema *s, QudsType obj_t) {
+    if (obj_t.kind == TY_VALUE_CLASS && obj_t.vclass) {
+        for (size_t i = 0; i < obj_t.vclass->method_count; i++) {
+            QudsFuncDecl *m = obj_t.vclass->methods[i];
+            if (m->is_operator && m->is_op_index && m->param_count == 1) return m;
+        }
+    } else if (obj_t.kind == TY_CLASS && obj_t.cls) {
+        for (const QudsClassDecl *c = obj_t.cls; c != NULL; c = c->base_class) {
+            for (size_t i = 0; i < c->method_count; i++) {
+                QudsFuncDecl *m = c->methods[i];
+                if (m->is_operator && m->is_op_index && m->param_count == 1) return m;
+            }
+        }
+    }
+    for (size_t i = 0; i < s->prog->extend_count; i++) {
+        const QudsExtendDecl *ex = s->prog->extends[i];
+        if (!quds_type_eq(ex->target_type.resolved, obj_t)) continue;
+        for (size_t m = 0; m < ex->method_count; m++) {
+            QudsFuncDecl *fn = ex->methods[m];
+            if (fn->is_operator && fn->is_op_index && fn->param_count == 1 && ext_method_visible(s, ex, fn)) return fn;
+        }
+    }
+    return NULL;
+}
+
+static bool eval_when_string(const QudsExpr *e, const char **out_str) {
+    ensure_sema_target_defaults();
+    if (!e) return false;
+    if (e->kind == EXPR_STRING) {
+        *out_str = e->as.str_val.data;
+        return true;
+    }
+    if (e->kind == EXPR_IDENT) {
+        if (quds_sv_eq_cstr(e->as.ident.name, "os")) { *out_str = g_sema_target.os; return true; }
+        if (quds_sv_eq_cstr(e->as.ident.name, "arch")) { *out_str = g_sema_target.arch; return true; }
+    }
+    return false;
+}
+
+static bool eval_when_cond(Sema *s, const QudsExpr *e, bool *out) {
+    ensure_sema_target_defaults();
+    if (!e) return false;
+    if (e->kind == EXPR_BOOL) { *out = e->as.bool_val; return true; }
+    if (e->kind == EXPR_IDENT) {
+        if (quds_sv_eq_cstr(e->as.ident.name, "freestanding")) { *out = g_sema_target.freestanding; return true; }
+        if (quds_sv_eq_cstr(e->as.ident.name, "debug")) { *out = g_sema_target.debug; return true; }
+        if (quds_sv_eq_cstr(e->as.ident.name, "release")) { *out = g_sema_target.release; return true; }
+        QudsConstDecl *cd = find_const_in_mod(s->prog, sema_cur_mod(s), e->as.ident.name);
+        if (cd && !cd->is_static_var && cd->init) {
+            return eval_when_cond(s, cd->init, out);
+        }
+        return false;
+    }
+    if (e->kind == EXPR_UNARY && e->as.unary.op == UNOP_NOT) {
+        bool v = false;
+        if (!eval_when_cond(s, e->as.unary.operand, &v)) return false;
+        *out = !v;
+        return true;
+    }
+    if (e->kind == EXPR_BINARY) {
+        QudsBinOp op = e->as.binary.op;
+        if (op == BINOP_AND || op == BINOP_OR) {
+            bool l = false, r = false;
+            if (!eval_when_cond(s, e->as.binary.left, &l) || !eval_when_cond(s, e->as.binary.right, &r)) return false;
+            *out = (op == BINOP_AND) ? (l && r) : (l || r);
+            return true;
+        }
+        if (op == BINOP_EQ || op == BINOP_NEQ) {
+            const char *ls = NULL, *rs = NULL;
+            if (eval_when_string(e->as.binary.left, &ls) && eval_when_string(e->as.binary.right, &rs)) {
+                bool eq = (strcmp(ls, rs) == 0);
+                *out = (op == BINOP_EQ) ? eq : !eq;
+                return true;
+            }
+            bool lb = false, rb = false;
+            if (eval_when_cond(s, e->as.binary.left, &lb) && eval_when_cond(s, e->as.binary.right, &rb)) {
+                *out = (op == BINOP_EQ) ? (lb == rb) : (lb != rb);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void merge_prog_decls_sema(QudsProgram *dst, const QudsProgram *src, QudsArena *arena) {
+    if (!src) return;
+    if (src->vclass_count > 0) {
+        size_t t = dst->vclass_count + src->vclass_count;
+        QudsValueClassDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsValueClassDecl *, t);
+        if (dst->vclass_count > 0) memcpy(a, dst->vclasses, sizeof(QudsValueClassDecl *) * dst->vclass_count);
+        memcpy(a + dst->vclass_count, src->vclasses, sizeof(QudsValueClassDecl *) * src->vclass_count);
+        dst->vclasses = a; dst->vclass_count = t;
+    }
+    if (src->iface_count > 0) {
+        size_t t = dst->iface_count + src->iface_count;
+        QudsInterfaceDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsInterfaceDecl *, t);
+        if (dst->iface_count > 0) memcpy(a, dst->interfaces, sizeof(QudsInterfaceDecl *) * dst->iface_count);
+        memcpy(a + dst->iface_count, src->interfaces, sizeof(QudsInterfaceDecl *) * src->iface_count);
+        dst->interfaces = a; dst->iface_count = t;
+    }
+    if (src->class_count > 0) {
+        size_t t = dst->class_count + src->class_count;
+        QudsClassDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsClassDecl *, t);
+        if (dst->class_count > 0) memcpy(a, dst->classes, sizeof(QudsClassDecl *) * dst->class_count);
+        memcpy(a + dst->class_count, src->classes, sizeof(QudsClassDecl *) * src->class_count);
+        dst->classes = a; dst->class_count = t;
+    }
+    if (src->sealed_count > 0) {
+        size_t t = dst->sealed_count + src->sealed_count;
+        QudsSealedDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsSealedDecl *, t);
+        if (dst->sealed_count > 0) memcpy(a, dst->sealeds, sizeof(QudsSealedDecl *) * dst->sealed_count);
+        memcpy(a + dst->sealed_count, src->sealeds, sizeof(QudsSealedDecl *) * src->sealed_count);
+        dst->sealeds = a; dst->sealed_count = t;
+    }
+    if (src->type_alias_count > 0) {
+        size_t t = dst->type_alias_count + src->type_alias_count;
+        QudsTypeAliasDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsTypeAliasDecl *, t);
+        if (dst->type_alias_count > 0) memcpy(a, dst->type_aliases, sizeof(QudsTypeAliasDecl *) * dst->type_alias_count);
+        memcpy(a + dst->type_alias_count, src->type_aliases, sizeof(QudsTypeAliasDecl *) * src->type_alias_count);
+        dst->type_aliases = a; dst->type_alias_count = t;
+    }
+    if (src->extend_count > 0) {
+        size_t t = dst->extend_count + src->extend_count;
+        QudsExtendDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsExtendDecl *, t);
+        if (dst->extend_count > 0) memcpy(a, dst->extends, sizeof(QudsExtendDecl *) * dst->extend_count);
+        memcpy(a + dst->extend_count, src->extends, sizeof(QudsExtendDecl *) * src->extend_count);
+        dst->extends = a; dst->extend_count = t;
+    }
+    if (src->extern_count > 0) {
+        size_t t = dst->extern_count + src->extern_count;
+        QudsExternBlock **a = QUDS_ARENA_NEW_ARRAY(arena, QudsExternBlock *, t);
+        if (dst->extern_count > 0) memcpy(a, dst->externs, sizeof(QudsExternBlock *) * dst->extern_count);
+        memcpy(a + dst->extern_count, src->externs, sizeof(QudsExternBlock *) * src->extern_count);
+        dst->externs = a; dst->extern_count = t;
+    }
+    if (src->const_count > 0) {
+        size_t t = dst->const_count + src->const_count;
+        QudsConstDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsConstDecl *, t);
+        if (dst->const_count > 0) memcpy(a, dst->consts, sizeof(QudsConstDecl *) * dst->const_count);
+        memcpy(a + dst->const_count, src->consts, sizeof(QudsConstDecl *) * src->const_count);
+        dst->consts = a; dst->const_count = t;
+    }
+    if (src->func_count > 0) {
+        size_t t = dst->func_count + src->func_count;
+        QudsFuncDecl **a = QUDS_ARENA_NEW_ARRAY(arena, QudsFuncDecl *, t);
+        if (dst->func_count > 0) memcpy(a, dst->funcs, sizeof(QudsFuncDecl *) * dst->func_count);
+        memcpy(a + dst->func_count, src->funcs, sizeof(QudsFuncDecl *) * src->func_count);
+        dst->funcs = a; dst->func_count = t;
+    }
+}
+
+static void flatten_top_whens(Sema *s, QudsProgram *prog) {
+    if (!prog || prog->top_when_count == 0) return;
+    QudsTopWhenDecl **list = prog->top_whens;
+    size_t count = prog->top_when_count;
+    prog->top_whens = NULL;
+    prog->top_when_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        QudsTopWhenDecl *tw = list[i];
+        s->cur_mod_id = tw->mod_id;
+        bool taken = false;
+        if (!eval_when_cond(s, tw->cond, &taken)) {
+            quds_diag_errorf(s->diags, tw->cond ? tw->cond->span : tw->span, "E220",
+                             "compile-time 'when' condition must use os, arch, freestanding, debug, release, or bool constants");
+            continue;
+        }
+        QudsProgram *branch = taken ? tw->then_prog : (tw->has_else ? tw->else_prog : NULL);
+        if (branch) {
+            flatten_top_whens(s, branch);
+            merge_prog_decls_sema(prog, branch, s->arena);
+        }
+    }
+    s->cur_mod_id = 0;
 }
 
 static int find_vclass_field_index(const QudsValueClassDecl *vc, QudsStrView name) {
@@ -977,6 +1429,7 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
         QudsClassDecl *cls = vc ? NULL : find_class_in_mod(s->prog, target_mod, n);
         QudsInterfaceDecl *ifc = NULL;
         QudsSealedDecl *sd = NULL;
+        QudsTypeAliasDecl *ta = NULL;
         if (!vc && !cls) {
             for (size_t i = 0; i < s->prog->iface_count; i++) {
                 if (s->prog->interfaces[i]->mod_id == target_mod && quds_sv_eq(s->prog->interfaces[i]->name, n)) {
@@ -992,6 +1445,9 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
                     break;
                 }
             }
+        }
+        if (!vc && !cls && !ifc && !sd) {
+            ta = find_type_alias_in_mod(s->prog, target_mod, n);
         }
         if (vc) {
             check_decl_visibility(s, vc->mod_id, vc->is_pub, vc->is_private, vc->name, tr->span);
@@ -1012,6 +1468,18 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
         } else if (sd) {
             check_decl_visibility(s, sd->mod_id, sd->is_pub, sd->is_private, sd->name, tr->span);
             out = quds_type_sealed(sd);
+        } else if (ta) {
+            check_decl_visibility(s, ta->mod_id, ta->is_pub, ta->is_private, ta->name, tr->span);
+            if (s->alias_depth >= 16) {
+                quds_diag_errorf(s->diags, tr->span, "E200", "cyclic type alias '%.*s'", (int)ta->name.len, ta->name.data);
+            } else {
+                uint32_t saved_mod = s->cur_mod_id;
+                s->cur_mod_id = ta->mod_id;
+                s->alias_depth++;
+                out = resolve_type_ref(s, &ta->target);
+                s->alias_depth--;
+                s->cur_mod_id = saved_mod;
+            }
         } else {
             quds_diag_errorf(s->diags, tr->span, "E200", "unknown type '%.*s.%.*s'",
                              (int)tr->module_alias.len, tr->module_alias.data, (int)n.len, n.data);
@@ -1133,6 +1601,7 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
         QudsClassDecl *cls = vc ? NULL : find_class(s->prog, n);
         QudsInterfaceDecl *ifc = (vc || cls) ? NULL : find_interface(s->prog, n);
         QudsSealedDecl *sd = (vc || cls || ifc) ? NULL : find_sealed(s->prog, n);
+        QudsTypeAliasDecl *ta = (vc || cls || ifc || sd) ? NULL : find_type_alias(s->prog, n);
         if (vc) {
             if (vc->type_param_count > 0) {
                 QudsType *targs = QUDS_ARENA_NEW_ARRAY(s->arena, QudsType, tr->type_arg_count ? tr->type_arg_count : 1);
@@ -1148,6 +1617,17 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr) {
             out = quds_type_interface(ifc);
         } else if (sd) {
             out = quds_type_sealed(sd);
+        } else if (ta) {
+            if (s->alias_depth >= 16) {
+                quds_diag_errorf(s->diags, tr->span, "E200", "cyclic type alias '%.*s'", (int)ta->name.len, ta->name.data);
+            } else {
+                uint32_t saved_mod = s->cur_mod_id;
+                s->cur_mod_id = ta->mod_id;
+                s->alias_depth++;
+                out = resolve_type_ref(s, &ta->target);
+                s->alias_depth--;
+                s->cur_mod_id = saved_mod;
+            }
         } else {
             quds_diag_errorf(s->diags, tr->span, "E200", "unknown type '%.*s'", (int)n.len, n.data);
         }
@@ -1234,12 +1714,13 @@ static bool is_const_expr(const QudsExpr *e) {
             return e->as.ident.is_top_const &&
                    !(e->as.ident.resolved_const && e->as.ident.resolved_const->is_static_var);
         case EXPR_FIELD:
+            if (e->as.field.resolved_enum != NULL) return true;
             return e->as.field.resolved_const != NULL && !e->as.field.resolved_const->is_static_var;
-        case EXPR_UNARY: return is_const_expr(e->as.unary.operand);
-        case EXPR_BINARY: return is_const_expr(e->as.binary.left) && is_const_expr(e->as.binary.right);
+        case EXPR_UNARY: return !e->as.unary.resolved_op_fn && is_const_expr(e->as.unary.operand);
+        case EXPR_BINARY: return !e->as.binary.resolved_op_fn && is_const_expr(e->as.binary.left) && is_const_expr(e->as.binary.right);
         case EXPR_CAST: return !e->as.cast.resolved_cast_fn && is_const_expr(e->as.cast.expr);
         case EXPR_LIST_LIT:
-            if (e->type.kind != TY_ARRAY) return false;
+            if (e->type.kind != TY_ARRAY || e->as.list_lit.has_control_elems) return false;
             for (size_t i = 0; i < e->as.list_lit.count; i++) {
                 if (!is_const_expr(e->as.list_lit.items[i])) return false;
             }
@@ -1257,14 +1738,15 @@ static bool is_static_init_expr(const QudsExpr *e) {
             return e->as.ident.is_top_const &&
                    !(e->as.ident.resolved_const && e->as.ident.resolved_const->is_static_var);
         case EXPR_FIELD:
+            if (e->as.field.resolved_enum != NULL) return true;
             return e->as.field.resolved_const != NULL && !e->as.field.resolved_const->is_static_var;
-        case EXPR_UNARY: return is_static_init_expr(e->as.unary.operand);
-        case EXPR_BINARY: return is_static_init_expr(e->as.binary.left) && is_static_init_expr(e->as.binary.right);
+        case EXPR_UNARY: return !e->as.unary.resolved_op_fn && is_static_init_expr(e->as.unary.operand);
+        case EXPR_BINARY: return !e->as.binary.resolved_op_fn && is_static_init_expr(e->as.binary.left) && is_static_init_expr(e->as.binary.right);
         case EXPR_CAST: return !e->as.cast.resolved_cast_fn && is_static_init_expr(e->as.cast.expr);
         case EXPR_ARRAY_REPEAT:
             return is_static_init_expr(e->as.array_repeat.value);
         case EXPR_LIST_LIT:
-            if (e->type.kind != TY_ARRAY) return false;
+            if (e->type.kind != TY_ARRAY || e->as.list_lit.has_control_elems) return false;
             for (size_t i = 0; i < e->as.list_lit.count; i++) {
                 if (!is_static_init_expr(e->as.list_lit.items[i])) return false;
             }
@@ -1469,6 +1951,24 @@ static void collect_user_casts_on_type(Sema *s, QudsType owner_t, const QudsExpr
             }
         }
     }
+    for (size_t e = 0; e < s->prog->extend_count; e++) {
+        const QudsExtendDecl *ex = s->prog->extends[e];
+        if (!quds_type_eq(ex->target_type.resolved, owner_t)) continue;
+        for (size_t i = 0; i < ex->cast_count; i++) {
+            QudsFuncDecl *cf = ex->casts[i];
+            if (!cf || cf->param_count != 1) continue;
+            if (!allow_explicit && !cf->is_implicit_cast) continue;
+            if (!cast_is_accessible(s, cf) || !ext_method_visible(s, ex, cf)) continue;
+            if (!quds_type_eq(cf->resolved_return_type, dst_t)) continue;
+            bool used_lit = false;
+            if (!cast_matches_src(expr, src_t, cf->params[0].type_ref.resolved, &used_lit)) continue;
+            if (!used_lit) {
+                if (*exact_match != cf) { *exact_match = cf; (*exact_count)++; }
+            } else {
+                if (*lit_match != cf) { *lit_match = cf; (*lit_count)++; }
+            }
+        }
+    }
 }
 
 static QudsFuncDecl *find_user_cast(Sema *s, QudsExpr *expr, QudsType src_t, QudsType dst_t,
@@ -1666,6 +2166,18 @@ static bool is_mutable_lvalue(Sema *s, const QudsExpr *e, bool *out_is_immutable
                 if (out_is_immutable) *out_is_immutable = true;
                 return false;
             }
+            if (e->as.field.resolved_enum != NULL) {
+                if (out_is_immutable) *out_is_immutable = true;
+                return false;
+            }
+            if (e->as.field.resolved_prop_setter != NULL) {
+                if (e->as.field.object->type.kind == TY_CLASS) return true;
+                return is_mutable_lvalue(s, e->as.field.object, out_is_immutable);
+            }
+            if (e->as.field.resolved_prop_getter != NULL) {
+                if (out_is_immutable) *out_is_immutable = true;
+                return false;
+            }
             if (e->as.field.builtin_prop != BP_NONE) return false;
             if (e->as.field.is_class_field) {
                 QudsClassDecl *cls = e->as.field.object->type.cls;
@@ -1832,7 +2344,7 @@ static QudsType check_match_arms(Sema *s, QudsExpr *subject, QudsMatchArm *arms,
         QudsMatchArm *arm = &arms[i];
         push_scope(s);
         if (arm->is_wildcard) {
-            has_wildcard = true;
+            if (!arm->guard_expr) has_wildcard = true;
         } else if (arm->is_variant) {
             if (st.kind != TY_SEALED || !st.sealed) {
                 quds_diag_errorf(s->diags, arm->span, "E260",
@@ -1850,7 +2362,7 @@ static QudsType check_match_arms(Sema *s, QudsExpr *subject, QudsMatchArm *arms,
                                      (int)arm->variant_name.len, arm->variant_name.data);
                 } else {
                     arm->variant_index = vidx;
-                    covered[vidx] = true;
+                    if (!arm->guard_expr) covered[vidx] = true;
                     const QudsVariantDecl *vd = &st.sealed->variants[vidx];
                     if (arm->binding_count != vd->field_count) {
                         quds_diag_errorf(s->diags, arm->span, "E260",
@@ -1875,6 +2387,14 @@ static QudsType check_match_arms(Sema *s, QudsExpr *subject, QudsMatchArm *arms,
                 quds_diag_errorf(s->diags, arm->lit_expr->span, "E260",
                                  "match pattern type '%s' does not match subject type '%s'",
                                  quds_type_name(lt), quds_type_name(st));
+            }
+        }
+
+        if (arm->guard_expr) {
+            QudsType gt = check_expr(s, arm->guard_expr, quds_type_primitive(TY_BOOL));
+            if (gt.kind != TY_BOOL && gt.kind != TY_ERROR) {
+                quds_diag_errorf(s->diags, arm->guard_expr->span, "E217",
+                                 "match guard 'when' condition must be 'bool', got '%s'", quds_type_name(gt));
             }
         }
 
@@ -2018,6 +2538,72 @@ static bool sema_load_embed_asset(Sema *s, QudsSpan span, const char *fn_name,
     return true;
 }
 
+static void check_list_elem(Sema *s, QudsListElem *le, QudsType *elem_t) {
+    if (!le) return;
+    switch (le->kind) {
+        case LELEM_EXPR: {
+            QudsType it = check_expr(s, le->expr, *elem_t);
+            if (elem_t->kind == TY_UNKNOWN) *elem_t = it;
+            else if (!check_assignable(s, le->expr, *elem_t)) {
+                quds_diag_errorf(s->diags, le->expr->span, "E221",
+                                 "list element type mismatch: expected '%s', got '%s'",
+                                 quds_type_name(*elem_t), quds_type_name(it));
+            }
+            break;
+        }
+        case LELEM_IF: {
+            QudsType ct = check_expr(s, le->cond, quds_type_primitive(TY_BOOL));
+            if (ct.kind != TY_BOOL && ct.kind != TY_ERROR) {
+                quds_diag_errorf(s->diags, le->cond->span, "E217", "collection 'if' condition must be 'bool'");
+            }
+            check_list_elem(s, le->then_elem, elem_t);
+            if (le->else_elem) check_list_elem(s, le->else_elem, elem_t);
+            break;
+        }
+        case LELEM_FOR_RANGE: {
+            QudsType st_t = check_expr(s, le->start_expr, quds_type_primitive(TY_I64));
+            QudsType en_t = check_expr(s, le->end_expr, quds_type_primitive(TY_I64));
+            if (st_t.kind != TY_ERROR && !quds_type_is_int(st_t)) {
+                quds_diag_errorf(s->diags, le->start_expr->span, "E230", "range start must be integer");
+            }
+            if (en_t.kind != TY_ERROR && !quds_type_is_int(en_t)) {
+                quds_diag_errorf(s->diags, le->end_expr->span, "E230", "range end must be integer");
+            }
+            if (le->step_expr) {
+                QudsType step_t = check_expr(s, le->step_expr, quds_type_primitive(TY_I64));
+                if (step_t.kind != TY_ERROR && !quds_type_is_int(step_t)) {
+                    quds_diag_errorf(s->diags, le->step_expr->span, "E230", "range step must be integer");
+                }
+            }
+            push_scope(s);
+            Symbol *iv = scope_add(s, le->iter_var, quds_type_primitive(TY_I64),
+                                   false, false, false, false, false, MEM_STACK, le->span);
+            le->iter_sym_id = iv->sym_id;
+            le->iter_type = quds_type_primitive(TY_I64);
+            check_list_elem(s, le->body_elem, elem_t);
+            pop_scope(s);
+            break;
+        }
+        case LELEM_FOR_IN: {
+            QudsType it = check_expr(s, le->iterable, quds_type_primitive(TY_UNKNOWN));
+            QudsType elem = quds_type_primitive(TY_ERROR);
+            if ((it.kind == TY_LIST || it.kind == TY_ARRAY || it.kind == TY_SLICE) && it.elem) elem = *it.elem;
+            else if (it.kind != TY_ERROR) {
+                quds_diag_errorf(s->diags, le->iterable->span, "E230",
+                                 "collection 'for ... in' expects List<T>, [T; N], or Slice<T>");
+            }
+            push_scope(s);
+            Symbol *iv = scope_add(s, le->iter_var, elem, false, false, false, false, false,
+                                   quds_type_needs_drop(elem) ? MEM_BORROWED : MEM_STACK, le->span);
+            le->iter_sym_id = iv->sym_id;
+            le->iter_type = elem;
+            check_list_elem(s, le->body_elem, elem_t);
+            pop_scope(s);
+            break;
+        }
+    }
+}
+
 static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
     if (!e) return quds_type_primitive(TY_ERROR);
 
@@ -2137,6 +2723,23 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             e->type = quds_type_primitive(TY_STRING);
             return e->type;
         case EXPR_LIST_LIT: {
+            if (e->as.list_lit.has_control_elems) {
+                check_noalloc_violation(s, e->span, "List literal allocation");
+                QudsType elem_t = quds_type_primitive(TY_UNKNOWN);
+                if (expected_hint.kind == TY_LIST && expected_hint.elem) elem_t = *expected_hint.elem;
+                for (size_t i = 0; i < e->as.list_lit.elem_count; i++) {
+                    check_list_elem(s, e->as.list_lit.elems[i], &elem_t);
+                }
+                if (elem_t.kind == TY_UNKNOWN) {
+                    quds_diag_errorf(s->diags, e->span, "E219",
+                                     "collection literal requires an explicit List<T> type annotation");
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
+                e->type = quds_type_list(s->arena, elem_t);
+                register_mono_list(s, e->type);
+                return e->type;
+            }
             if (expected_hint.kind == TY_ARRAY && expected_hint.elem) {
                 if ((int64_t)e->as.list_lit.count != expected_hint.array_len) {
                     quds_diag_errorf(s->diags, e->span, "E221",
@@ -2359,6 +2962,13 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             }
             QudsType ot = check_expr(s, e->as.unary.operand, expected_hint);
             if (ot.kind == TY_ERROR) { e->type = ot; return ot; }
+            QudsFuncDecl *uop = find_unary_op(s, ot, e->as.unary.op);
+            if (uop) {
+                if (!uop->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc unary operator");
+                e->as.unary.resolved_op_fn = uop;
+                e->type = uop->resolved_return_type;
+                return e->type;
+            }
             switch (e->as.unary.op) {
                 case UNOP_NEG:
                     if (!quds_type_is_signed_int(ot) && !quds_type_is_float(ot)) {
@@ -2390,8 +3000,28 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                      ? expected_hint
                                      : quds_type_primitive(TY_UNKNOWN);
             QudsType lt = check_expr(s, e->as.binary.left, left_hint);
-            QudsType rt = check_expr(s, e->as.binary.right, lt);
+            QudsFuncDecl *opfn = (lt.kind != TY_ERROR) ? find_binary_op_exact(s, lt, op) : NULL;
+            if (!opfn && lt.kind != TY_ERROR && op == BINOP_NEQ) {
+                opfn = find_binary_op_exact(s, lt, BINOP_EQ);
+            }
+            QudsType right_hint = opfn ? opfn->params[0].type_ref.resolved : lt;
+            QudsType rt = check_expr(s, e->as.binary.right, right_hint);
             if (lt.kind == TY_ERROR || rt.kind == TY_ERROR) { e->type = quds_type_primitive(TY_ERROR); return e->type; }
+            if (opfn) {
+                if (!check_assignable(s, e->as.binary.right, opfn->params[0].type_ref.resolved)) {
+                    quds_diag_errorf(s->diags, e->as.binary.right->span, "E206",
+                                     "operator right-hand operand mismatch: expected '%s', got '%s'",
+                                     quds_type_name(opfn->params[0].type_ref.resolved), quds_type_name(rt));
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
+                if (!opfn->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc operator");
+                e->as.binary.resolved_op_fn = opfn;
+                e->type = (op == BINOP_NEQ && opfn->op_bin == BINOP_EQ)
+                              ? quds_type_primitive(TY_BOOL)
+                              : opfn->resolved_return_type;
+                return e->type;
+            }
             if (!quds_type_eq(lt, rt)) {
                 bool l_lit = is_numeric_literal_expr(e->as.binary.left);
                 bool r_lit = is_numeric_literal_expr(e->as.binary.right);
@@ -2493,7 +3123,9 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 e->type = dst_t;
                 return e->type;
             }
+            bool is_enum_to_int = (src_t.kind == TY_SEALED && src_t.sealed && src_t.sealed->is_enum && quds_type_is_int(dst_t));
             bool ok = quds_type_eq(src_t, dst_t) ||
+                      is_enum_to_int ||
                       (quds_type_is_numeric(src_t) && quds_type_is_numeric(dst_t)) ||
                       (src_t.kind == TY_BOOL && quds_type_is_int(dst_t)) ||
                       (dst_t.kind == TY_STRING && (quds_type_is_numeric(src_t) || src_t.kind == TY_BOOL));
@@ -2528,6 +3160,22 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 e->type = quds_type_optional(s->arena, *obj_t.val);
                 register_mono_opt(s, e->type);
                 return e->type;
+            }
+            if (obj_t.kind != TY_ERROR) {
+                QudsFuncDecl *idx_op = find_index_op(s, obj_t);
+                if (idx_op) {
+                    QudsType pt = idx_op->params[0].type_ref.resolved;
+                    QudsType it = check_expr(s, e->as.index_expr.index, pt);
+                    if (!check_assignable(s, e->as.index_expr.index, pt)) {
+                        quds_diag_errorf(s->diags, e->as.index_expr.index->span, "E221",
+                                         "operator [] index type mismatch: expected '%s', got '%s'",
+                                         quds_type_name(pt), quds_type_name(it));
+                    }
+                    if (!idx_op->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc operator []");
+                    e->as.index_expr.resolved_op_fn = idx_op;
+                    e->type = idx_op->resolved_return_type;
+                    return e->type;
+                }
             }
             quds_diag_errorf(s->diags, e->span, "E208", "type '%s' does not support indexing", quds_type_name(obj_t));
             e->type = quds_type_primitive(TY_ERROR);
@@ -2593,6 +3241,39 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             return e->type;
         }
         case EXPR_FIELD: {
+            /* Module-qualified enum variant: `mod.EnumName.variant` */
+            if (e->as.field.object->kind == EXPR_FIELD &&
+                e->as.field.object->as.field.object->kind == EXPR_IDENT &&
+                !scope_find_any(s->scope, e->as.field.object->as.field.object->as.ident.name)) {
+                uint32_t target_mod = 0;
+                if (find_mod_alias(s->prog, sema_cur_mod(s),
+                                   e->as.field.object->as.field.object->as.ident.name, &target_mod)) {
+                    QudsSealedDecl *sd = find_sealed_in_mod(s->prog, target_mod,
+                                                            e->as.field.object->as.field.field_name);
+                    if (sd) {
+                        check_decl_visibility(s, sd->mod_id, sd->is_pub, sd->is_private, sd->name, e->span);
+                        QudsStrView vn = e->as.field.field_name;
+                        for (size_t v = 0; v < sd->variant_count; v++) {
+                            if (quds_sv_eq(sd->variants[v].name, vn)) {
+                                if (sd->variants[v].field_count != 0) {
+                                    quds_diag_errorf(s->diags, e->span, "E208",
+                                                     "variant '%.*s.%.*s' requires payload arguments",
+                                                     (int)sd->name.len, sd->name.data, (int)vn.len, vn.data);
+                                }
+                                e->as.field.resolved_enum = sd;
+                                e->as.field.resolved_enum_idx = (int)v;
+                                e->type = quds_type_sealed(sd);
+                                return e->type;
+                            }
+                        }
+                        quds_diag_errorf(s->diags, e->span, "E208",
+                                         "enum/sealed type '%.*s' has no variant '%.*s'",
+                                         (int)sd->name.len, sd->name.data, (int)vn.len, vn.data);
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                }
+            }
             if (e->as.field.object->kind == EXPR_IDENT && !scope_find_any(s->scope, e->as.field.object->as.ident.name)) {
                 uint32_t target_mod = 0;
                 if (find_mod_alias(s->prog, sema_cur_mod(s), e->as.field.object->as.ident.name, &target_mod)) {
@@ -2608,6 +3289,31 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                      "module '%.*s' has no constant or static var '%.*s'",
                                      (int)e->as.field.object->as.ident.name.len, e->as.field.object->as.ident.name.data,
                                      (int)fn.len, fn.data);
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
+                /* Qualified enum / sealed unit variant: `Direction.north` */
+                QudsSealedDecl *sd = find_sealed_in_mod(s->prog, sema_cur_mod(s), e->as.field.object->as.ident.name);
+                if (!sd) sd = find_sealed(s->prog, e->as.field.object->as.ident.name);
+                if (sd) {
+                    check_decl_visibility(s, sd->mod_id, sd->is_pub, sd->is_private, sd->name, e->span);
+                    QudsStrView vn = e->as.field.field_name;
+                    for (size_t v = 0; v < sd->variant_count; v++) {
+                        if (quds_sv_eq(sd->variants[v].name, vn)) {
+                            if (sd->variants[v].field_count != 0) {
+                                quds_diag_errorf(s->diags, e->span, "E208",
+                                                 "variant '%.*s.%.*s' requires payload arguments",
+                                                 (int)sd->name.len, sd->name.data, (int)vn.len, vn.data);
+                            }
+                            e->as.field.resolved_enum = sd;
+                            e->as.field.resolved_enum_idx = (int)v;
+                            e->type = quds_type_sealed(sd);
+                            return e->type;
+                        }
+                    }
+                    quds_diag_errorf(s->diags, e->span, "E208",
+                                     "enum/sealed type '%.*s' has no variant '%.*s'",
+                                     (int)sd->name.len, sd->name.data, (int)vn.len, vn.data);
                     e->type = quds_type_primitive(TY_ERROR);
                     return e->type;
                 }
@@ -2661,6 +3367,16 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     return e->type;
                 }
             }
+            /* User-defined property getter/setter on value class, class, or extend */
+            QudsFuncDecl *pg = find_prop_getter(s, obj_t, fn);
+            QudsFuncDecl *ps = find_prop_setter(s, obj_t, fn);
+            if (pg || ps) {
+                if (pg && !pg->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc property getter");
+                e->as.field.resolved_prop_getter = pg;
+                e->as.field.resolved_prop_setter = ps;
+                e->type = pg ? pg->resolved_return_type : ps->params[0].type_ref.resolved;
+                return e->type;
+            }
             quds_diag_errorf(s->diags, e->span, "E208",
                              "type '%s' has no field '%.*s'", quds_type_name(obj_t), (int)fn.len, fn.data);
             e->type = quds_type_primitive(TY_ERROR);
@@ -2671,7 +3387,47 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             if (callee->kind == EXPR_FIELD) {
                 QudsExpr *recv = callee->as.field.object;
                 QudsStrView mname = callee->as.field.field_name;
-                /* Qualified module call: `alias.func(...)` / `alias.Type(...)` */
+                /* Module-qualified static method / factory init: `mod.Type.method(...)` */
+                if (recv->kind == EXPR_FIELD &&
+                    recv->as.field.object->kind == EXPR_IDENT &&
+                    !scope_find_any(s->scope, recv->as.field.object->as.ident.name)) {
+                    uint32_t target_mod = 0;
+                    if (find_mod_alias(s->prog, sema_cur_mod(s), recv->as.field.object->as.ident.name, &target_mod)) {
+                        QudsStrView tname = recv->as.field.field_name;
+                        QudsValueClassDecl *vc = find_vclass_in_mod(s->prog, target_mod, tname);
+                        QudsClassDecl *cls = vc ? NULL : find_class_in_mod(s->prog, target_mod, tname);
+                        if (!vc && !cls) {
+                            QudsTypeAliasDecl *ta = find_type_alias_in_mod(s->prog, target_mod, tname);
+                            if (ta) {
+                                QudsType tt = resolve_type_ref(s, &ta->target);
+                                if (tt.kind == TY_VALUE_CLASS) vc = tt.vclass;
+                                else if (tt.kind == TY_CLASS) cls = tt.cls;
+                            }
+                        }
+                        if (vc) {
+                            check_decl_visibility(s, vc->mod_id, vc->is_pub, vc->is_private, vc->name, e->span);
+                            QudsFuncDecl *sm = find_vclass_static(vc, mname);
+                            if (sm) {
+                                if (!sm->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc static method");
+                                e->as.call.resolved_func = sm;
+                                check_call_args_against_params(s, e, sm->name.data, sm->params, sm->param_count, NULL, 0);
+                                e->type = sm->resolved_return_type;
+                                return e->type;
+                            }
+                        } else if (cls) {
+                            check_decl_visibility(s, cls->mod_id, cls->is_pub, cls->is_private, cls->name, e->span);
+                            QudsFuncDecl *sm = find_class_static(cls, mname);
+                            if (sm) {
+                                if (!sm->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc static method");
+                                e->as.call.resolved_func = sm;
+                                check_call_args_against_params(s, e, sm->name.data, sm->params, sm->param_count, NULL, 0);
+                                e->type = sm->resolved_return_type;
+                                return e->type;
+                            }
+                        }
+                    }
+                }
+                /* Qualified module call: `alias.func(...)` / `alias.Type(...)` OR static call `Type.method(...)` */
                 if (recv->kind == EXPR_IDENT && !scope_find_any(s->scope, recv->as.ident.name)) {
                     uint32_t target_mod = 0;
                     if (find_mod_alias(s->prog, sema_cur_mod(s), recv->as.ident.name, &target_mod)) {
@@ -2774,6 +3530,67 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                          (int)mname.len, mname.data);
                         e->type = quds_type_primitive(TY_ERROR);
                         return e->type;
+                    }
+                    /* Unqualified static method / factory init: `TypeName.method(...)` */
+                    QudsValueClassDecl *vc = find_vclass_in_mod(s->prog, sema_cur_mod(s), recv->as.ident.name);
+                    if (!vc) vc = find_vclass(s->prog, recv->as.ident.name);
+                    QudsClassDecl *cls = vc ? NULL : find_class_in_mod(s->prog, sema_cur_mod(s), recv->as.ident.name);
+                    if (!vc && !cls) cls = find_class(s->prog, recv->as.ident.name);
+                    if (!vc && !cls) {
+                        QudsTypeAliasDecl *ta = find_type_alias(s->prog, recv->as.ident.name);
+                        if (ta) {
+                            QudsType tt = resolve_type_ref(s, &ta->target);
+                            if (tt.kind == TY_VALUE_CLASS) vc = tt.vclass;
+                            else if (tt.kind == TY_CLASS) cls = tt.cls;
+                        }
+                    }
+                    if (vc) {
+                        check_decl_visibility(s, vc->mod_id, vc->is_pub, vc->is_private, vc->name, e->span);
+                        QudsFuncDecl *sm = find_vclass_static(vc, mname);
+                        if (sm) {
+                            if (!sm->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc static method");
+                            e->as.call.resolved_func = sm;
+                            check_call_args_against_params(s, e, sm->name.data, sm->params, sm->param_count, NULL, 0);
+                            e->type = sm->resolved_return_type;
+                            return e->type;
+                        }
+                        quds_diag_errorf(s->diags, e->span, "E209",
+                                         "type '%.*s' has no static method '%.*s'",
+                                         (int)vc->name.len, vc->name.data, (int)mname.len, mname.data);
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    if (cls) {
+                        check_decl_visibility(s, cls->mod_id, cls->is_pub, cls->is_private, cls->name, e->span);
+                        QudsFuncDecl *sm = find_class_static(cls, mname);
+                        if (sm) {
+                            if (!sm->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc static method");
+                            e->as.call.resolved_func = sm;
+                            check_call_args_against_params(s, e, sm->name.data, sm->params, sm->param_count, NULL, 0);
+                            e->type = sm->resolved_return_type;
+                            return e->type;
+                        }
+                        quds_diag_errorf(s->diags, e->span, "E209",
+                                         "class '%.*s' has no static method '%.*s'",
+                                         (int)cls->name.len, cls->name.data, (int)mname.len, mname.data);
+                        e->type = quds_type_primitive(TY_ERROR);
+                        return e->type;
+                    }
+                    /* Sealed variant with payload qualified as `Shape.Circle(r)` */
+                    QudsSealedDecl *sd = find_sealed_in_mod(s->prog, sema_cur_mod(s), recv->as.ident.name);
+                    if (!sd) sd = find_sealed(s->prog, recv->as.ident.name);
+                    if (sd) {
+                        check_decl_visibility(s, sd->mod_id, sd->is_pub, sd->is_private, sd->name, e->span);
+                        for (size_t v = 0; v < sd->variant_count; v++) {
+                            if (quds_sv_eq(sd->variants[v].name, mname)) {
+                                e->as.call.resolved_sealed = sd;
+                                e->as.call.resolved_variant_idx = (int)v;
+                                check_call_args_against_params(s, e, sd->variants[v].name.data, NULL, 0,
+                                                               sd->variants[v].fields, sd->variants[v].field_count);
+                                e->type = quds_type_sealed(sd);
+                                return e->type;
+                            }
+                        }
                     }
                 }
                 QudsType recv_t = check_expr(s, recv, quds_type_primitive(TY_UNKNOWN));
@@ -3482,6 +4299,18 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     }
                 }
 
+                /* Extension methods declared via `extend Type:` / `augment Type:` */
+                QudsFuncDecl *ext_m = find_ext_method(s, recv_t, mname);
+                if (ext_m) {
+                    if (!ext_m->is_noalloc) check_noalloc_violation(s, e->span, "calling non-@noalloc extension method");
+                    e->as.call.resolved_func = ext_m;
+                    e->as.call.is_method_call = true;
+                    e->as.call.method_receiver = recv;
+                    check_call_args_against_params(s, e, ext_m->name.data, ext_m->params, ext_m->param_count, NULL, 0);
+                    e->type = ext_m->resolved_return_type;
+                    return e->type;
+                }
+
                 quds_diag_errorf(s->diags, callee->span, "E209",
                                  "type '%s' has no matching method '%.*s'",
                                  quds_type_name(recv_t), (int)mname.len, mname.data);
@@ -3896,6 +4725,15 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     return e->type;
                 }
                 QudsValueClassDecl *vc = find_vclass_in_mod(s->prog, sema_cur_mod(s), callee->as.ident.name);
+                QudsClassDecl *cls_alias = NULL;
+                if (!vc) {
+                    QudsTypeAliasDecl *ta = find_type_alias(s->prog, callee->as.ident.name);
+                    if (ta) {
+                        QudsType tt = resolve_type_ref(s, &ta->target);
+                        if (tt.kind == TY_VALUE_CLASS) vc = tt.vclass;
+                        else if (tt.kind == TY_CLASS) cls_alias = tt.cls;
+                    }
+                }
                 if (vc) {
                     check_decl_visibility(s, vc->mod_id, vc->is_pub, vc->is_private, vc->name, e->span);
                     if (vc->type_param_count > 0) {
@@ -3925,7 +4763,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     e->type = quds_type_vclass(vc);
                     return e->type;
                 }
-                QudsClassDecl *cls = find_class_in_mod(s->prog, sema_cur_mod(s), callee->as.ident.name);
+                QudsClassDecl *cls = cls_alias ? cls_alias : find_class_in_mod(s->prog, sema_cur_mod(s), callee->as.ident.name);
                 if (cls) {
                     check_decl_visibility(s, cls->mod_id, cls->is_pub, cls->is_private, cls->name, e->span);
                     check_noalloc_violation(s, e->span, "heap class allocation");
@@ -4032,17 +4870,21 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             Symbol *existing_any = scope_find_any(s->scope, st->as.binding.name);
             QudsConstDecl *existing_static = NULL;
             int existing_cls_field = -1;
+            int existing_vc_field = -1;
             if (st->as.binding.is_bare && existing_any == NULL) {
                 if (s->cur_func && s->cur_func->owner_class) {
                     existing_cls_field = find_class_field_index(s->cur_func->owner_class, st->as.binding.name);
+                } else if (s->cur_func && s->cur_func->owner_vclass && s->cur_func->is_prop_setter) {
+                    existing_vc_field = find_vclass_field_index(s->cur_func->owner_vclass, st->as.binding.name);
                 }
-                if (existing_cls_field < 0) {
+                if (existing_cls_field < 0 && existing_vc_field < 0) {
                     QudsConstDecl *cd = find_const_in_mod(s->prog, sema_cur_mod(s), st->as.binding.name);
                     if (cd && cd->is_static_var) existing_static = cd;
                 }
             }
             if (st->as.binding.is_bare && existing_any != NULL && existing_any->is_mutable) hint = existing_any->type;
             else if (existing_cls_field >= 0) hint = s->cur_func->owner_class->fields[existing_cls_field].type_ref.resolved;
+            else if (existing_vc_field >= 0) hint = s->cur_func->owner_vclass->fields[existing_vc_field].type_ref.resolved;
             else if (existing_static != NULL) hint = existing_static->resolved_type;
 
             QudsType init_t = check_expr(s, st->as.binding.init, hint);
@@ -4059,9 +4901,11 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                 init_t = hint;
             }
 
-            if (st->as.binding.is_bare && existing_cls_field >= 0) {
-                QudsFieldDecl *fd = &s->cur_func->owner_class->fields[existing_cls_field];
-                if (!fd->is_var) {
+            if (st->as.binding.is_bare && (existing_cls_field >= 0 || existing_vc_field >= 0)) {
+                QudsFieldDecl *fd = (existing_cls_field >= 0)
+                    ? &s->cur_func->owner_class->fields[existing_cls_field]
+                    : &s->cur_func->owner_vclass->fields[existing_vc_field];
+                if (existing_cls_field >= 0 && !fd->is_var) {
                     quds_diag_errorf(s->diags, st->span, "E223",
                                      "cannot reassign immutable field '%.*s' (declare with 'var' to mutate)",
                                      (int)st->as.binding.name.len, st->as.binding.name.data);
@@ -4154,6 +4998,13 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                 } else {
                     quds_diag_errorf(s->diags, target->span, "E227", "invalid assignment target");
                 }
+            } else if (target->kind == EXPR_FIELD && target->as.field.resolved_prop_setter) {
+                QudsFuncDecl *ps = target->as.field.resolved_prop_setter;
+                if (!ps->is_noalloc) check_noalloc_violation(s, st->span, "calling non-@noalloc property setter");
+                if (st->as.assign.op != ASSIGN_EQ && !target->as.field.resolved_prop_getter) {
+                    quds_diag_errorf(s->diags, st->span, "E228", "compound assignment on property requires a 'get' accessor");
+                }
+                tt = ps->params[0].type_ref.resolved;
             } else if (target->kind == EXPR_IDENT && !target->as.ident.is_class_field_of_self && !target->as.ident.resolved_const) {
                 Symbol *sym = scope_find_any(s->scope, target->as.ident.name);
                 if (sym && st->as.assign.op == ASSIGN_ADD && tt.kind == TY_STRING && vt.kind == TY_STRING) {
@@ -4163,7 +5014,11 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                 }
             }
             if (st->as.assign.op != ASSIGN_EQ && !st->as.assign.is_perceus_string_reuse) {
-                if (tt.kind != TY_ERROR && !quds_type_is_numeric(tt)) {
+                bool is_prop_str_add = (target->kind == EXPR_FIELD && target->as.field.resolved_prop_setter &&
+                                        st->as.assign.op == ASSIGN_ADD && tt.kind == TY_STRING && vt.kind == TY_STRING);
+                if (is_prop_str_add) {
+                    check_noalloc_violation(s, st->span, "String += concatenation");
+                } else if (tt.kind != TY_ERROR && !quds_type_is_numeric(tt)) {
                     quds_diag_errorf(s->diags, st->span, "E228", "compound assignment requires numeric type");
                 }
                 if (st->as.assign.op == ASSIGN_MOD && tt.kind != TY_ERROR && !quds_type_is_int(tt)) {
@@ -4174,6 +5029,24 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                 quds_diag_errorf(s->diags, st->span, "E222", "cannot assign '%s' to '%s'",
                                  quds_type_name(vt), quds_type_name(tt));
             }
+            return false;
+        }
+        case STMT_WHEN: {
+            bool taken = false;
+            if (!eval_when_cond(s, st->as.when_stmt.cond, &taken)) {
+                quds_diag_errorf(s->diags, st->as.when_stmt.cond ? st->as.when_stmt.cond->span : st->span, "E220",
+                                 "compile-time 'when' condition must use os, arch, freestanding, debug, release, or bool constants");
+                st->as.when_stmt.resolved_branch = 0;
+                return false;
+            }
+            if (taken) {
+                st->as.when_stmt.resolved_branch = 1;
+                return check_block(s, &st->as.when_stmt.then_body);
+            } else if (st->as.when_stmt.has_else) {
+                st->as.when_stmt.resolved_branch = 2;
+                return check_block(s, &st->as.when_stmt.else_body);
+            }
+            st->as.when_stmt.resolved_branch = 0;
             return false;
         }
         case STMT_IF: {
@@ -4443,6 +5316,12 @@ static void check_func_body(Sema *s, QudsFuncDecl *fn) {
         fn->self_sym_id = self_sym->sym_id;
     } else if (fn->owner_vclass) {
         QudsType st = quds_type_vclass(fn->owner_vclass);
+        bool mut_self = fn->is_prop_setter;
+        Symbol *self_sym = scope_add(s, quds_sv_from_cstr("self"), st, mut_self, mut_self, false, false, false,
+                                     (mut_self || quds_type_needs_drop(st)) ? MEM_BORROWED : MEM_STACK, fn->span);
+        fn->self_sym_id = self_sym->sym_id;
+    } else if (fn->is_extension) {
+        QudsType st = fn->ext_receiver_type;
         Symbol *self_sym = scope_add(s, quds_sv_from_cstr("self"), st, false, false, false, false, false,
                                      quds_type_needs_drop(st) ? MEM_BORROWED : MEM_STACK, fn->span);
         fn->self_sym_id = self_sym->sym_id;
@@ -4492,6 +5371,21 @@ static void check_func_body(Sema *s, QudsFuncDecl *fn) {
     s->cur_func = NULL;
 }
 
+static void validate_operator_arity(Sema *s, QudsFuncDecl *fn) {
+    if (!fn->is_operator) return;
+    if (fn->is_op_unary) {
+        if (fn->param_count != 0) {
+            quds_diag_errorf(s->diags, fn->span, "E206", "unary operator takes 0 parameters");
+        }
+    } else {
+        if (fn->param_count != 1) {
+            quds_diag_errorf(s->diags, fn->span, "E206",
+                             fn->is_op_index ? "operator [] requires exactly 1 index parameter"
+                                             : "binary operator requires exactly 1 right-hand parameter");
+        }
+    }
+}
+
 bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     Sema s;
     memset(&s, 0, sizeof(s));
@@ -4499,6 +5393,9 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     s.arena = arena;
     s.diags = diags;
     push_scope(&s);
+
+    /* Pass 0: Flatten compile-time top-level `when` blocks */
+    flatten_top_whens(&s, prog);
 
     /* Pass 1: Interfaces, Sealed types, Value classes, Heap classes (signatures & fields) */
     for (size_t i = 0; i < prog->iface_count; i++) {
@@ -4538,6 +5435,19 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(&s, &fn->params[p].type_ref);
             if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(&s, &fn->return_type_ref);
             else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
+            validate_operator_arity(&s, fn);
+        }
+        for (size_t smi = 0; smi < vc->static_method_count; smi++) {
+            QudsFuncDecl *sm = vc->static_methods[smi];
+            sm->mod_id = vc->mod_id;
+            char mbuf[256];
+            int mn = snprintf(mbuf, sizeof(mbuf), "st_vc_m%u_%.*s_%.*s", vc->mod_id,
+                              (int)vc->name.len, vc->name.data, (int)sm->name.len, sm->name.data);
+            if (mn > 0) sm->mangled_name = quds_sv_from_cstr(quds_arena_strdup(arena, mbuf, (size_t)mn));
+            for (size_t p = 0; p < sm->param_count; p++) resolve_type_ref(&s, &sm->params[p].type_ref);
+            if (sm->has_return_type) sm->resolved_return_type = resolve_type_ref(&s, &sm->return_type_ref);
+            else if (sm->is_factory_init) { sm->resolved_return_type = quds_type_vclass(vc); sm->has_return_type = true; }
+            else if (!sm->is_expr_body) sm->resolved_return_type = quds_type_primitive(TY_VOID);
         }
         resolve_and_validate_casts(&s, quds_type_vclass(vc), "cast_vc", vc->name, vc->mod_id,
                                    vc->casts, vc->cast_count);
@@ -4619,10 +5529,51 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(&s, &fn->params[p].type_ref);
             if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(&s, &fn->return_type_ref);
             else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
+            validate_operator_arity(&s, fn);
+        }
+        for (size_t smi = 0; smi < cls->static_method_count; smi++) {
+            QudsFuncDecl *sm = cls->static_methods[smi];
+            sm->mod_id = cls->mod_id;
+            char mbuf[256];
+            int mn = snprintf(mbuf, sizeof(mbuf), "st_cls_m%u_%.*s_%.*s", cls->mod_id,
+                              (int)cls->name.len, cls->name.data, (int)sm->name.len, sm->name.data);
+            if (mn > 0) sm->mangled_name = quds_sv_from_cstr(quds_arena_strdup(arena, mbuf, (size_t)mn));
+            for (size_t p = 0; p < sm->param_count; p++) resolve_type_ref(&s, &sm->params[p].type_ref);
+            if (sm->has_return_type) sm->resolved_return_type = resolve_type_ref(&s, &sm->return_type_ref);
+            else if (sm->is_factory_init) { sm->resolved_return_type = quds_type_class(cls); sm->has_return_type = true; }
+            else if (!sm->is_expr_body) sm->resolved_return_type = quds_type_primitive(TY_VOID);
         }
         resolve_and_validate_casts(&s, quds_type_class(cls), "cast_cls", cls->name, cls->mod_id,
                                    cls->casts, cls->cast_count);
     }
+
+    /* Resolve extend / augment blocks (methods, properties, operators, external casts) */
+    for (size_t i = 0; i < prog->extend_count; i++) {
+        QudsExtendDecl *ex = prog->extends[i];
+        s.cur_mod_id = ex->mod_id;
+        QudsType target_t = resolve_type_ref(&s, &ex->target_type);
+        for (size_t m = 0; m < ex->method_count; m++) {
+            QudsFuncDecl *fn = ex->methods[m];
+            fn->mod_id = ex->mod_id;
+            fn->is_extension = true;
+            fn->ext_receiver_type = target_t;
+            char mbuf[256];
+            int mn = snprintf(mbuf, sizeof(mbuf), "ext_m%u_%zu_%zu_%.*s", ex->mod_id, i, m,
+                              (int)fn->name.len, fn->name.data);
+            if (mn > 0) fn->mangled_name = quds_sv_from_cstr(quds_arena_strdup(arena, mbuf, (size_t)mn));
+            for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(&s, &fn->params[p].type_ref);
+            if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(&s, &fn->return_type_ref);
+            else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
+            validate_operator_arity(&s, fn);
+        }
+        if (ex->cast_count > 0) {
+            char eprefix[64];
+            snprintf(eprefix, sizeof(eprefix), "cast_ext_%zu", i);
+            resolve_and_validate_casts(&s, target_t, eprefix, ex->target_type.name, ex->mod_id,
+                                       ex->casts, ex->cast_count);
+        }
+    }
+    s.cur_mod_id = 0;
 
     /* Flatten inherited fields from base classes onto subclasses (order-independent) */
     if (prog->class_count > 0) {
@@ -4757,7 +5708,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     }
     s.cur_mod_id = 0;
 
-    /* Check parameter defaults on all interfaces, value classes, classes, and non-generic functions */
+    /* Check parameter defaults on all interfaces, value classes, classes, extends, and non-generic functions */
     for (size_t i = 0; i < prog->iface_count; i++) {
         QudsInterfaceDecl *ifc = prog->interfaces[i];
         for (size_t m = 0; m < ifc->method_count; m++) check_func_param_defaults(&s, ifc->methods[m]);
@@ -4766,16 +5717,22 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         QudsValueClassDecl *vc = prog->vclasses[i];
         if (vc->type_param_count > 0) continue;
         for (size_t m = 0; m < vc->method_count; m++) check_func_param_defaults(&s, vc->methods[m]);
+        for (size_t smi = 0; smi < vc->static_method_count; smi++) check_func_param_defaults(&s, vc->static_methods[smi]);
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
         for (size_t m = 0; m < cls->method_count; m++) check_func_param_defaults(&s, cls->methods[m]);
+        for (size_t smi = 0; smi < cls->static_method_count; smi++) check_func_param_defaults(&s, cls->static_methods[smi]);
+    }
+    for (size_t i = 0; i < prog->extend_count; i++) {
+        QudsExtendDecl *ex = prog->extends[i];
+        for (size_t m = 0; m < ex->method_count; m++) check_func_param_defaults(&s, ex->methods[m]);
     }
     for (size_t i = 0; i < prog->func_count; i++) {
         if (prog->funcs[i]->type_param_count == 0) check_func_param_defaults(&s, prog->funcs[i]);
     }
 
-    /* Check defaults, cast bodies & method bodies on value classes and heap classes */
+    /* Check defaults, cast bodies, static methods, and method bodies on value classes, classes, and extends */
     for (size_t i = 0; i < prog->vclass_count; i++) {
         QudsValueClassDecl *vc = prog->vclasses[i];
         if (vc->type_param_count > 0) continue;
@@ -4789,6 +5746,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         s.cur_mod_id = 0;
         for (size_t c = 0; c < vc->cast_count; c++) check_func_body(&s, vc->casts[c]);
         for (size_t m = 0; m < vc->method_count; m++) check_func_body(&s, vc->methods[m]);
+        for (size_t smi = 0; smi < vc->static_method_count; smi++) check_func_body(&s, vc->static_methods[smi]);
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         QudsClassDecl *cls = prog->classes[i];
@@ -4802,6 +5760,12 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         s.cur_mod_id = 0;
         for (size_t c = 0; c < cls->cast_count; c++) check_func_body(&s, cls->casts[c]);
         for (size_t m = 0; m < cls->method_count; m++) check_func_body(&s, cls->methods[m]);
+        for (size_t smi = 0; smi < cls->static_method_count; smi++) check_func_body(&s, cls->static_methods[smi]);
+    }
+    for (size_t i = 0; i < prog->extend_count; i++) {
+        QudsExtendDecl *ex = prog->extends[i];
+        for (size_t c = 0; c < ex->cast_count; c++) check_func_body(&s, ex->casts[c]);
+        for (size_t m = 0; m < ex->method_count; m++) check_func_body(&s, ex->methods[m]);
     }
 
     /* Check top-level functions */

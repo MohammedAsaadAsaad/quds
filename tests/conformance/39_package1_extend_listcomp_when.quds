@@ -1,0 +1,94 @@
+# Conformance 39: Package 1 — extend, augment, collection if/for, match when guards, compile-time when
+
+const FEATURE_FAST = true
+
+value class Score:
+  pts: int
+
+extend int:
+  is_even() -> bool = self % 2 == 0
+  property squared: int = self * self
+
+extend String:
+  shout() -> String = self + "!"
+
+extend Score:
+  operator <(other: Score) -> bool = self.pts < other.pts
+
+augment Score:
+  implicit cast(v: int) -> Score = Score(v)
+  explicit cast(s: Score) -> int = s.pts
+
+sealed Shape:
+  Circle(r: int)
+  Rect(w: int, h: int)
+
+classify(s: Shape) -> String:
+  return match s:
+    Circle(r) when r <= 0 => "invalid"
+    Circle(r) when r < 10 => "small"
+    Circle(r) => "large"
+    Rect(w, h) when w == h => "square"
+    Rect(w, h) => "rect"
+
+when os == "linux":
+  platform_tag() -> String = "linux-ok"
+else when os == "windows":
+  platform_tag() -> String = undefined_windows_fn()
+else:
+  platform_tag() -> String = undefined_other_fn()
+
+score_bonus(s: Score) -> int = (s to int) + 5
+
+main():
+  # 6. extend & augment (methods, properties, operators, external implicit/explicit casts)
+  print(4.is_even())
+  print(7.is_even())
+  print(9.squared)
+  print("quds_ext_heap_0123456789".shout())
+
+  s1: Score = 15
+  s2: Score = 25
+  print(s1 < s2)
+  print(s2 < s1)
+  print(score_bonus(10))
+
+  # 7. Collection if & for elements in list literals
+  a = [1, if true: 2, if false: 99, if false: 88 else: 3]
+  print(a.len)
+  print(a[0] + a[1] + a[2])
+
+  b = [for i in 0..<5: i * 10]
+  print(b.len)
+  print(b[4])
+
+  evens = [for i in 1..6: if i % 2 == 0: i]
+  print(evens.len)
+  print(evens[0] + evens[1] + evens[2])
+
+  words = ["alpha", "skip", "beta"]
+  tagged = [for w in words: if w != "skip": "item:" + w + "_heap_lc_0123456789"]
+  print(tagged.len)
+  print(tagged[0])
+  print(tagged[1])
+
+  var sum = 0
+  for x in [for i in 1..4: i * i]:
+    sum += x
+  print(sum)
+
+  # 8. Match when guards & compile-time when
+  print(classify(Circle(-2)))
+  print(classify(Circle(5)))
+  print(classify(Circle(20)))
+  print(classify(Rect(4, 4)))
+  print(classify(Rect(4, 9)))
+
+  print(platform_tag())
+
+  var mode = "none"
+  when FEATURE_FAST and not freestanding:
+    mode = "fast-hosted"
+  else:
+    mode = undefined_symbol_must_be_skipped()
+  print(mode)

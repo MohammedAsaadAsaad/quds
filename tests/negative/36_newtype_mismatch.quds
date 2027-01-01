@@ -1,0 +1,5 @@
+type Meters wraps f64
+
+main():
+  m: Meters = 5.0
+  print m

@@ -205,6 +205,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     memset(&prog, 0, sizeof(prog));
     if (ok) ok = quds_parse(&tokens, &arena, &diags, &prog);
     if (ok) ok = quds_load_modules_ex(&prog, opts->input_path, opts->deps, opts->dep_count, &arena, &diags);
+    quds_sema_set_target(opts->target_triple, opts->freestanding, opts->debug, opts->release);
     if (ok) ok = quds_sema_check(&prog, &arena, &diags);
 
     if (diags.count > 0) quds_diag_print(&diags, &src, stderr);

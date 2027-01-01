@@ -175,11 +175,38 @@ typedef struct QudsMatchArm {
     QudsType *binding_types;
     size_t binding_count;
     QudsExpr *lit_expr;
+    QudsExpr *guard_expr;
     bool is_expr_body;
     QudsExpr *body_expr;
     QudsBlock body_block;
     QudsSpan span;
 } QudsMatchArm;
+
+typedef enum QudsListElemKind {
+    LELEM_EXPR = 0,
+    LELEM_IF,
+    LELEM_FOR_RANGE,
+    LELEM_FOR_IN
+} QudsListElemKind;
+
+typedef struct QudsListElem QudsListElem;
+struct QudsListElem {
+    QudsListElemKind kind;
+    QudsSpan span;
+    QudsExpr *expr;       /* LELEM_EXPR */
+    QudsExpr *cond;       /* LELEM_IF */
+    QudsListElem *then_elem;
+    QudsListElem *else_elem;
+    QudsStrView iter_var; /* LELEM_FOR_RANGE, LELEM_FOR_IN */
+    uint32_t iter_sym_id;
+    QudsType iter_type;
+    QudsExpr *start_expr; /* LELEM_FOR_RANGE */
+    QudsExpr *end_expr;   /* LELEM_FOR_RANGE */
+    QudsExpr *step_expr;  /* LELEM_FOR_RANGE */
+    bool inclusive;       /* LELEM_FOR_RANGE */
+    QudsExpr *iterable;   /* LELEM_FOR_IN */
+    QudsListElem *body_elem;
+};
 
 typedef struct QudsCapture {
     QudsStrView name;
@@ -406,6 +433,9 @@ struct QudsExpr {
         struct {
             QudsExpr **items;
             size_t count;
+            QudsListElem **elems;
+            size_t elem_count;
+            bool has_control_elems;
         } list_lit;
         struct {
             QudsExpr *value;
@@ -435,11 +465,13 @@ struct QudsExpr {
         struct {
             QudsUnaryOp op;
             QudsExpr *operand;
+            QudsFuncDecl *resolved_op_fn;
         } unary;
         struct {
             QudsBinOp op;
             QudsExpr *left;
             QudsExpr *right;
+            QudsFuncDecl *resolved_op_fn;
         } binary;
         struct {
             QudsExpr *expr;
@@ -476,10 +508,15 @@ struct QudsExpr {
             bool is_class_field;
             QudsBuiltinProp builtin_prop;
             QudsConstDecl *resolved_const;
+            QudsSealedDecl *resolved_enum;
+            int resolved_enum_idx;
+            QudsFuncDecl *resolved_prop_getter;
+            QudsFuncDecl *resolved_prop_setter;
         } field;
         struct {
             QudsExpr *object;
             QudsExpr *index;
+            QudsFuncDecl *resolved_op_fn;
         } index_expr;
         struct {
             QudsExpr *cond;
@@ -553,7 +590,8 @@ typedef enum QudsStmtKind {
     STMT_TRY_CATCH,
     STMT_PRINT,
     STMT_PANIC,
-    STMT_EXPR
+    STMT_EXPR,
+    STMT_WHEN
 } QudsStmtKind;
 
 typedef struct QudsAsmOperand {
@@ -690,6 +728,13 @@ struct QudsStmt {
         struct {
             QudsExpr *expr;
         } expr_stmt;
+        struct {
+            QudsExpr *cond;
+            QudsBlock then_body;
+            bool has_else;
+            QudsBlock else_body;
+            int resolved_branch; /* 1 = then, 2 = else, 0 = none */
+        } when_stmt;
     } as;
 };
 
@@ -729,6 +774,18 @@ struct QudsFuncDecl {
     bool is_implicit_cast;
     QudsValueClassDecl *cast_owner_vclass;
     QudsClassDecl *cast_owner_class;
+    bool is_static;
+    bool is_factory_init;
+    bool is_prop_getter;
+    bool is_prop_setter;
+    QudsStrView prop_name;
+    bool is_operator;
+    QudsBinOp op_bin;
+    QudsUnaryOp op_un;
+    bool is_op_unary;
+    bool is_op_index;
+    bool is_extension;
+    QudsType ext_receiver_type;
     uint32_t self_sym_id;
     uint32_t *param_sym_ids;
     QudsSpan span;
@@ -743,10 +800,13 @@ struct QudsValueClassDecl {
     size_t field_count;
     QudsFuncDecl **methods;
     size_t method_count;
+    QudsFuncDecl **static_methods;
+    size_t static_method_count;
     QudsFuncDecl **casts;
     size_t cast_count;
     bool is_packed;
     bool is_union;
+    bool is_newtype;
     bool is_pub;
     bool is_private;
     uint32_t mod_id;
@@ -777,6 +837,8 @@ struct QudsClassDecl {
     size_t field_count;
     QudsFuncDecl **methods;
     size_t method_count;
+    QudsFuncDecl **static_methods;
+    size_t static_method_count;
     QudsFuncDecl **casts;
     size_t cast_count;
     bool is_cyclic; /* computed statically by Sema acyclicity pass */
@@ -797,11 +859,45 @@ struct QudsSealedDecl {
     QudsStrView name;
     QudsVariantDecl *variants;
     size_t variant_count;
+    bool is_enum;
     bool is_pub;
     bool is_private;
     uint32_t mod_id;
     QudsSpan span;
 };
+
+typedef struct QudsTypeAliasDecl {
+    QudsStrView name;
+    QudsTypeRef target;
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
+    QudsSpan span;
+} QudsTypeAliasDecl;
+
+typedef struct QudsExtendDecl {
+    QudsTypeRef target_type;
+    QudsFuncDecl **methods;
+    size_t method_count;
+    QudsFuncDecl **casts;
+    size_t cast_count;
+    bool is_augment;
+    bool is_pub;
+    bool is_private;
+    uint32_t mod_id;
+    QudsSpan span;
+} QudsExtendDecl;
+
+typedef struct QudsProgram QudsProgram;
+
+typedef struct QudsTopWhenDecl {
+    QudsExpr *cond;
+    QudsProgram *then_prog;
+    bool has_else;
+    QudsProgram *else_prog;
+    uint32_t mod_id;
+    QudsSpan span;
+} QudsTopWhenDecl;
 
 struct QudsExternBlock {
     QudsStrView header; /* e.g. "<math.h>" or "\"mylib.h\"" (empty => headerless C ABI decls) */
@@ -831,7 +927,7 @@ typedef struct QudsModuleImport {
     QudsStrView alias; /* empty for bare `use`, non-empty for `use ... as alias` */
 } QudsModuleImport;
 
-typedef struct QudsProgram {
+struct QudsProgram {
     QudsUseDecl *uses;
     size_t use_count;
     QudsModuleInfo *modules;
@@ -846,6 +942,12 @@ typedef struct QudsProgram {
     size_t class_count;
     QudsSealedDecl **sealeds;
     size_t sealed_count;
+    QudsTypeAliasDecl **type_aliases;
+    size_t type_alias_count;
+    QudsExtendDecl **extends;
+    size_t extend_count;
+    QudsTopWhenDecl **top_whens;
+    size_t top_when_count;
     QudsExternBlock **externs;
     size_t extern_count;
     QudsConstDecl **consts;
@@ -902,7 +1004,7 @@ typedef struct QudsProgram {
     QudsType *mono_channels;
     size_t mono_chan_count;
     size_t mono_chan_cap;
-} QudsProgram;
+};
 
 struct QudsConstDecl {
     QudsStrView name;

@@ -1,0 +1,9 @@
+sealed Num:
+  Val(x: int)
+
+check_num(n: Num) -> int:
+  return match n:
+    Val(x) when x > 0 => x
+
+main():
+  print check_num(Val(5))

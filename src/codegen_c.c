@@ -474,6 +474,12 @@ static bool is_owned_temp_expr(const QudsExpr *e) {
         case EXPR_COALESCE:
         case EXPR_TRY_ELSE:
             return true;
+        case EXPR_UNARY:
+            return e->as.unary.resolved_op_fn != NULL;
+        case EXPR_FIELD:
+            return e->as.field.resolved_prop_getter != NULL;
+        case EXPR_INDEX:
+            return e->as.index_expr.resolved_op_fn != NULL;
         case EXPR_CAST:
             return e->as.cast.resolved_cast_fn != NULL ||
                    (e->type.kind == TY_STRING && e->as.cast.expr && e->as.cast.expr->type.kind != TY_STRING);
@@ -498,7 +504,7 @@ static bool expr_needs_hoist(const QudsExpr *e) {
         case EXPR_CAST:
             return expr_needs_hoist(e->as.cast.expr);
         case EXPR_FIELD:
-            return !e->as.field.resolved_const && expr_needs_hoist(e->as.field.object);
+            return !e->as.field.resolved_const && !e->as.field.resolved_enum && expr_needs_hoist(e->as.field.object);
         case EXPR_INDEX:
             return expr_needs_hoist(e->as.index_expr.object) || expr_needs_hoist(e->as.index_expr.index);
         case EXPR_CALL:
@@ -521,6 +527,7 @@ static bool expr_needs_hoist(const QudsExpr *e) {
             }
             return false;
         case EXPR_LIST_LIT:
+            if (e->as.list_lit.has_control_elems) return true;
             for (size_t i = 0; i < e->as.list_lit.count; i++) {
                 if (expr_needs_hoist(e->as.list_lit.items[i])) return true;
             }
@@ -570,6 +577,8 @@ static void hoist_temp_owned(Emitter *em, const QudsExpr *e) {
     em->hoisted[em->hoisted_count - 1].is_temp_str = true;
 }
 
+static void hoist_exprs(Emitter *em, const QudsExpr *e);
+
 static void emit_match_dispatch(Emitter *em, const QudsExpr *subj, const QudsMatchArm *arms,
                                 size_t arm_count, bool is_expr, QudsType res_type, uint32_t res_tid) {
     uint32_t sid = ++em->tmp_counter;
@@ -578,6 +587,92 @@ static void emit_match_dispatch(Emitter *em, const QudsExpr *subj, const QudsMat
     quds_buf_appendf(em->out, " __q_ms_%u = ", sid);
     emit_expr(em, subj);
     quds_buf_append(em->out, ";\n");
+
+    bool has_guards = false;
+    for (size_t i = 0; i < arm_count; i++) {
+        if (arms[i].guard_expr != NULL) { has_guards = true; break; }
+    }
+
+    if (has_guards) {
+        emit_indent(em);
+        quds_buf_appendf(em->out, "bool __q_matched_%u = false;\n", sid);
+        for (size_t i = 0; i < arm_count; i++) {
+            const QudsMatchArm *arm = &arms[i];
+            emit_indent(em);
+            quds_buf_appendf(em->out, "if (!__q_matched_%u) {\n", sid);
+            em->indent++;
+            if (subj->type.kind == TY_SEALED && !arm->is_wildcard) {
+                emit_indent(em);
+                quds_buf_appendf(em->out, "if (__q_ms_%u.tag == %d) {\n", sid, arm->variant_index);
+                em->indent++;
+            } else if (subj->type.kind != TY_SEALED && !arm->is_wildcard && arm->lit_expr) {
+                emit_indent(em);
+                quds_buf_append(em->out, "if ((bool)(");
+                char sname[64];
+                snprintf(sname, sizeof(sname), "__q_ms_%u", sid);
+                QudsBuf lb; quds_buf_init(&lb);
+                QudsBuf *saved = em->out;
+                em->out = &lb; emit_expr(em, arm->lit_expr);
+                em->out = saved;
+                emit_eq_expr(em->out, subj->type, sname, lb.data);
+                quds_buf_free(&lb);
+                quds_buf_append(em->out, ")) {\n");
+                em->indent++;
+            }
+            push_emit_scope(em, false);
+            if (subj->type.kind == TY_SEALED && arm->is_variant && arm->variant_index >= 0) {
+                const QudsVariantDecl *vd = &subj->type.sealed->variants[arm->variant_index];
+                for (size_t b = 0; b < arm->binding_count; b++) {
+                    emit_indent(em);
+                    emit_c_type(em, arm->binding_types[b]);
+                    quds_buf_appendf(em->out, " quds_v_%.*s_%u = __q_ms_%u.u.v%d.qf_%.*s;\n",
+                                     (int)arm->bindings[b].len, arm->bindings[b].data,
+                                     arm->binding_sym_ids[b], sid, arm->variant_index,
+                                     (int)vd->fields[b].name.len, vd->fields[b].name.data);
+                    emit_indent(em);
+                    quds_buf_appendf(em->out, "(void)quds_v_%.*s_%u;\n",
+                                     (int)arm->bindings[b].len, arm->bindings[b].data, arm->binding_sym_ids[b]);
+                }
+            }
+            if (arm->guard_expr) {
+                hoist_exprs(em, arm->guard_expr);
+                emit_indent(em);
+                quds_buf_append(em->out, "if ((bool)(");
+                emit_expr(em, arm->guard_expr);
+                quds_buf_append(em->out, ")) {\n");
+                em->indent++;
+            }
+            emit_indent(em);
+            quds_buf_appendf(em->out, "__q_matched_%u = true;\n", sid);
+            if (is_expr) {
+                hoist_exprs(em, arm->body_expr);
+                emit_indent(em);
+                quds_buf_appendf(em->out, "__q_mres_%u = ", res_tid);
+                emit_expr_owned(em, arm->body_expr, res_type);
+                quds_buf_append(em->out, ";\n");
+            } else {
+                emit_block(em, &arm->body_block);
+            }
+            if (arm->guard_expr) {
+                em->indent--;
+                emit_indent(em);
+                quds_buf_append(em->out, "}\n");
+            }
+            pop_emit_scope(em, true);
+            if ((subj->type.kind == TY_SEALED && !arm->is_wildcard) ||
+                (subj->type.kind != TY_SEALED && !arm->is_wildcard && arm->lit_expr)) {
+                em->indent--;
+                emit_indent(em);
+                quds_buf_append(em->out, "}\n");
+            }
+            em->indent--;
+            emit_indent(em);
+            quds_buf_append(em->out, "}\n");
+        }
+        emit_indent(em);
+        quds_buf_appendf(em->out, "(void)__q_matched_%u;\n", sid);
+        return;
+    }
 
     if (subj->type.kind == TY_SEALED) {
         emit_indent(em);
@@ -653,6 +748,130 @@ static void emit_match_dispatch(Emitter *em, const QudsExpr *subj, const QudsMat
             em->indent--;
             emit_indent(em);
             quds_buf_append(em->out, "}\n");
+        }
+    }
+}
+
+static void emit_list_elem_push(Emitter *em, const QudsListElem *le,
+                                const char *list_var, const char *list_mangle, QudsType elem_t) {
+    if (!le) return;
+    switch (le->kind) {
+        case LELEM_EXPR: {
+            push_emit_scope(em, false);
+            hoist_exprs(em, le->expr);
+            emit_indent(em);
+            quds_buf_appendf(em->out, "quds_add_%s(%s, ", list_mangle, list_var);
+            emit_expr_owned(em, le->expr, elem_t);
+            quds_buf_append(em->out, ");\n");
+            pop_emit_scope(em, true);
+            break;
+        }
+        case LELEM_IF: {
+            push_emit_scope(em, false);
+            hoist_exprs(em, le->cond);
+            hoist_temp_owned(em, le->cond);
+            emit_indent(em);
+            quds_buf_append(em->out, "if ((bool)(");
+            emit_expr(em, le->cond);
+            quds_buf_append(em->out, ")) {\n");
+            em->indent++;
+            emit_list_elem_push(em, le->then_elem, list_var, list_mangle, elem_t);
+            em->indent--;
+            emit_indent(em);
+            quds_buf_append(em->out, "}\n");
+            if (le->else_elem) {
+                emit_indent(em);
+                quds_buf_append(em->out, "else {\n");
+                em->indent++;
+                emit_list_elem_push(em, le->else_elem, list_var, list_mangle, elem_t);
+                em->indent--;
+                emit_indent(em);
+                quds_buf_append(em->out, "}\n");
+            }
+            pop_emit_scope(em, true);
+            break;
+        }
+        case LELEM_FOR_RANGE: {
+            uint32_t id = ++em->tmp_counter;
+            emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
+            push_emit_scope(em, false);
+            hoist_exprs(em, le->start_expr);
+            hoist_exprs(em, le->end_expr);
+            if (le->step_expr) hoist_exprs(em, le->step_expr);
+            emit_indent(em); quds_buf_appendf(em->out, "const int64_t __qs_%u = (int64_t)(", id); emit_expr(em, le->start_expr); quds_buf_append(em->out, ");\n");
+            emit_indent(em); quds_buf_appendf(em->out, "const int64_t __qe_%u = (int64_t)(", id); emit_expr(em, le->end_expr); quds_buf_append(em->out, ");\n");
+            emit_indent(em);
+            if (le->step_expr) {
+                quds_buf_appendf(em->out, "const int64_t __qst_%u = (int64_t)(", id); emit_expr(em, le->step_expr); quds_buf_append(em->out, ");\n");
+            } else {
+                quds_buf_appendf(em->out, "const int64_t __qst_%u = (__qs_%u <= __qe_%u) ? 1 : -1;\n", id, id, id);
+            }
+            emit_indent(em);
+            if (le->inclusive) {
+                quds_buf_appendf(em->out, "for (int64_t __qi_%u = __qs_%u; (__qst_%u > 0) ? (__qi_%u <= __qe_%u) : (__qi_%u >= __qe_%u); __qi_%u += __qst_%u) {\n",
+                                 id, id, id, id, id, id, id, id, id);
+            } else {
+                quds_buf_appendf(em->out, "for (int64_t __qi_%u = __qs_%u; (__qst_%u > 0) ? (__qi_%u < __qe_%u) : (__qi_%u > __qe_%u); __qi_%u += __qst_%u) {\n",
+                                 id, id, id, id, id, id, id, id, id);
+            }
+            em->indent++;
+            emit_indent(em);
+            quds_buf_appendf(em->out, "const int64_t quds_v_%.*s_%u = __qi_%u; (void)quds_v_%.*s_%u;\n",
+                             (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id, id,
+                             (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id);
+            emit_list_elem_push(em, le->body_elem, list_var, list_mangle, elem_t);
+            em->indent--;
+            emit_indent(em); quds_buf_append(em->out, "}\n");
+            pop_emit_scope(em, true);
+            em->indent--; emit_indent(em); quds_buf_append(em->out, "}\n");
+            break;
+        }
+        case LELEM_FOR_IN: {
+            uint32_t id = ++em->tmp_counter;
+            QudsType it_t = le->iterable->type;
+            emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
+            push_emit_scope(em, false);
+            hoist_exprs(em, le->iterable);
+            hoist_temp_owned(em, le->iterable);
+            if (it_t.kind == TY_ARRAY) {
+                emit_indent(em);
+                quds_buf_appendf(em->out, "for (int64_t __q_idx_%u = 0; __q_idx_%u < INT64_C(%" PRId64 "); __q_idx_%u++) {\n",
+                                 id, id, it_t.array_len, id);
+                em->indent++;
+                emit_indent(em); emit_c_type(em, le->iter_type);
+                quds_buf_appendf(em->out, " quds_v_%.*s_%u = (", (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id);
+                emit_expr(em, le->iterable);
+                quds_buf_appendf(em->out, ").data[__q_idx_%u]; (void)quds_v_%.*s_%u;\n",
+                                 id, (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id);
+            } else if (it_t.kind == TY_SLICE) {
+                emit_indent(em); emit_c_type(em, it_t);
+                quds_buf_appendf(em->out, " __q_iter_%u = ", id); emit_expr(em, le->iterable); quds_buf_append(em->out, ";\n");
+                emit_indent(em);
+                quds_buf_appendf(em->out, "for (int64_t __q_idx_%u = 0; __q_idx_%u < __q_iter_%u.len; __q_idx_%u++) {\n",
+                                 id, id, id, id);
+                em->indent++;
+                emit_indent(em); emit_c_type(em, le->iter_type);
+                quds_buf_appendf(em->out, " quds_v_%.*s_%u = __q_iter_%u.data[__q_idx_%u]; (void)quds_v_%.*s_%u;\n",
+                                 (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id, id, id,
+                                 (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id);
+            } else {
+                emit_indent(em); emit_c_type(em, it_t);
+                quds_buf_appendf(em->out, " __q_iter_%u = ", id); emit_expr(em, le->iterable); quds_buf_append(em->out, ";\n");
+                emit_indent(em);
+                quds_buf_appendf(em->out, "for (int64_t __q_idx_%u = 0; __q_idx_%u < __q_iter_%u.ptr->len; __q_idx_%u++) {\n",
+                                 id, id, id, id);
+                em->indent++;
+                emit_indent(em); emit_c_type(em, le->iter_type);
+                quds_buf_appendf(em->out, " quds_v_%.*s_%u = __q_iter_%u.ptr->data[__q_idx_%u]; (void)quds_v_%.*s_%u;\n",
+                                 (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id, id, id,
+                                 (int)le->iter_var.len, le->iter_var.data, le->iter_sym_id);
+            }
+            emit_list_elem_push(em, le->body_elem, list_var, list_mangle, elem_t);
+            em->indent--;
+            emit_indent(em); quds_buf_append(em->out, "}\n");
+            pop_emit_scope(em, true);
+            em->indent--; emit_indent(em); quds_buf_append(em->out, "}\n");
+            break;
         }
     }
 }
@@ -768,7 +987,10 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
             record_hoisted(em, e, tid, false);
             break;
         }
-        case EXPR_UNARY: hoist_exprs(em, e->as.unary.operand); break;
+        case EXPR_UNARY:
+            hoist_exprs(em, e->as.unary.operand);
+            if (e->as.unary.resolved_op_fn) hoist_temp_owned(em, e->as.unary.operand);
+            break;
         case EXPR_BINARY:
             hoist_exprs(em, e->as.binary.left);
             if (e->as.binary.op != BINOP_AND && e->as.binary.op != BINOP_OR) {
@@ -807,7 +1029,7 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
             }
             break;
         case EXPR_FIELD:
-            if (!e->as.field.resolved_const) {
+            if (!e->as.field.resolved_const && !e->as.field.resolved_enum) {
                 hoist_exprs(em, e->as.field.object);
                 hoist_temp_owned(em, e->as.field.object);
             }
@@ -874,6 +1096,21 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
             }
             break;
         case EXPR_LIST_LIT:
+            if (e->as.list_lit.has_control_elems) {
+                uint32_t tid = ++em->tmp_counter;
+                QudsBuf m; quds_buf_init(&m); quds_type_mangle(e->type, &m);
+                char lvar[64];
+                snprintf(lvar, sizeof(lvar), "__q_lc_%u", tid);
+                emit_indent(em);
+                emit_c_type(em, e->type);
+                quds_buf_appendf(em->out, " %s = quds_new_%s(0, NULL);\n", lvar, m.data);
+                for (size_t i = 0; i < e->as.list_lit.elem_count; i++) {
+                    emit_list_elem_push(em, e->as.list_lit.elems[i], lvar, m.data, *e->type.elem);
+                }
+                quds_buf_free(&m);
+                record_hoisted(em, e, tid, false);
+                break;
+            }
             for (size_t i = 0; i < e->as.list_lit.count; i++) hoist_exprs(em, e->as.list_lit.items[i]);
             break;
         case EXPR_ARRAY_REPEAT:
@@ -1063,6 +1300,10 @@ static void emit_static_init_expr(Emitter *em, const QudsExpr *e) {
         quds_buf_appendf(em->out, "{ .tag = %d }", e->as.ident.unit_variant_idx);
         return;
     }
+    if (e->kind == EXPR_FIELD && e->as.field.resolved_enum != NULL) {
+        quds_buf_appendf(em->out, "{ .tag = %d }", e->as.field.resolved_enum_idx);
+        return;
+    }
     emit_expr(em, e);
 }
 
@@ -1137,7 +1378,10 @@ static void emit_expr_owned(Emitter *em, const QudsExpr *e, QudsType target) {
         e->kind == EXPR_ARENA_NEW || e->kind == EXPR_NULL || e->kind == EXPR_BINARY ||
         e->kind == EXPR_CAST || e->kind == EXPR_TRY_PROP || e->kind == EXPR_MATCH ||
         e->kind == EXPR_LAMBDA || e->kind == EXPR_AWAIT || e->kind == EXPR_SPAWN ||
-        e->kind == EXPR_IF || e->kind == EXPR_COALESCE || e->kind == EXPR_TRY_ELSE) {
+        e->kind == EXPR_IF || e->kind == EXPR_COALESCE || e->kind == EXPR_TRY_ELSE ||
+        (e->kind == EXPR_UNARY && e->as.unary.resolved_op_fn != NULL) ||
+        (e->kind == EXPR_FIELD && e->as.field.resolved_prop_getter != NULL) ||
+        (e->kind == EXPR_INDEX && e->as.index_expr.resolved_op_fn != NULL)) {
         emit_expr(em, e);
         return;
     }
@@ -1159,6 +1403,42 @@ static void emit_to_string_expr(Emitter *em, const QudsExpr *e) {
     else if (quds_type_is_float(t)) { quds_buf_append(em->out, "quds_f64_to_str((double)("); emit_expr(em, e); quds_buf_append(em->out, "))"); }
     else if (t.kind == TY_BOOL) { quds_buf_append(em->out, "quds_bool_to_str("); emit_expr(em, e); quds_buf_push_char(em->out, ')'); }
     else quds_buf_append(em->out, "quds_str_lit(\"<value>\", 7)");
+}
+
+static void emit_member_call_head(Emitter *em, const QudsFuncDecl *fn, const QudsExpr *recv, bool addr_of_vc) {
+    if (fn->owner_class) {
+        quds_buf_appendf(em->out, "quds_cm_%.*s_%.*s((quds_cls_%.*s *)(",
+                         (int)fn->owner_class->name.len, fn->owner_class->name.data,
+                         (int)fn->name.len, fn->name.data,
+                         (int)fn->owner_class->name.len, fn->owner_class->name.data);
+        if (recv) emit_expr(em, recv);
+        else quds_buf_append(em->out, "quds_self");
+        quds_buf_push_char(em->out, ')');
+    } else if (fn->owner_vclass) {
+        QudsStrView vn = fn->owner_vclass->mangled_name.len ? fn->owner_vclass->mangled_name : fn->owner_vclass->name;
+        bool cur_is_vc_ptr = (em->cur_func && em->cur_func->owner_vclass && em->cur_func->is_prop_setter);
+        quds_buf_appendf(em->out, "quds_m_%.*s_%.*s(", (int)vn.len, vn.data, (int)fn->name.len, fn->name.data);
+        if (addr_of_vc) {
+            if (recv) {
+                quds_buf_append(em->out, "&(");
+                emit_expr(em, recv);
+                quds_buf_push_char(em->out, ')');
+            } else if (cur_is_vc_ptr) {
+                quds_buf_append(em->out, "quds_self");
+            } else {
+                quds_buf_append(em->out, "&quds_self");
+            }
+        } else {
+            if (recv) emit_expr(em, recv);
+            else if (cur_is_vc_ptr) quds_buf_append(em->out, "(*quds_self)");
+            else quds_buf_append(em->out, "quds_self");
+        }
+    } else {
+        QudsStrView fn_name = fn->mangled_name.len ? fn->mangled_name : fn->name;
+        quds_buf_appendf(em->out, "quds_fn_%.*s(", (int)fn_name.len, fn_name.data);
+        if (recv) emit_expr_as(em, recv, fn->ext_receiver_type);
+        else quds_buf_append(em->out, "quds_self");
+    }
 }
 
 static void emit_expr(Emitter *em, const QudsExpr *e) {
@@ -1259,6 +1539,11 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             }
             break;
         case EXPR_LIST_LIT: {
+            if (e->as.list_lit.has_control_elems) {
+                uint32_t tid = find_hoisted(em, e);
+                quds_buf_appendf(em->out, "__q_lc_%u", tid);
+                break;
+            }
             if (e->type.kind == TY_ARRAY) {
                 quds_buf_append(em->out, "((");
                 emit_c_type(em, e->type);
@@ -1371,7 +1656,8 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_appendf(em->out, "quds_self->qf_%.*s",
                                  (int)e->as.ident.name.len, e->as.ident.name.data);
             } else if (e->as.ident.is_field_of_self) {
-                quds_buf_appendf(em->out, "quds_self.qf_%.*s",
+                bool cur_is_vc_ptr = (em->cur_func && em->cur_func->owner_vclass && em->cur_func->is_prop_setter);
+                quds_buf_appendf(em->out, "quds_self%sqf_%.*s", cur_is_vc_ptr ? "->" : ".",
                                  (int)e->as.ident.name.len, e->as.ident.name.data);
             } else if (e->as.ident.is_mut_param) {
                 quds_buf_appendf(em->out, "(*quds_v_%.*s_%u)",
@@ -1389,6 +1675,11 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             }
             break;
         case EXPR_UNARY:
+            if (e->as.unary.resolved_op_fn) {
+                emit_member_call_head(em, e->as.unary.resolved_op_fn, e->as.unary.operand, false);
+                quds_buf_push_char(em->out, ')');
+                break;
+            }
             if (e->as.unary.op == UNOP_NEG && e->as.unary.operand && e->as.unary.operand->kind == EXPR_INT) {
                 uint64_t uv = (uint64_t)e->as.unary.operand->as.int_val;
                 if (e->type.kind == TY_I64 || e->type.kind == TY_ISIZE) {
@@ -1416,6 +1707,23 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 break;
             }
             QudsBinOp op = e->as.binary.op;
+            if (e->as.binary.resolved_op_fn) {
+                const QudsFuncDecl *opfn = e->as.binary.resolved_op_fn;
+                bool negate_eq = (op == BINOP_NEQ && opfn->op_bin == BINOP_EQ);
+                if (negate_eq) quds_buf_append(em->out, "(!(");
+                emit_member_call_head(em, opfn, e->as.binary.left, false);
+                quds_buf_append(em->out, ", ");
+                if (opfn->param_count > 0 && opfn->params[0].is_take) {
+                    emit_expr_owned(em, e->as.binary.right, opfn->params[0].type_ref.resolved);
+                } else if (opfn->param_count > 0) {
+                    emit_expr_as(em, e->as.binary.right, opfn->params[0].type_ref.resolved);
+                } else {
+                    emit_expr(em, e->as.binary.right);
+                }
+                quds_buf_push_char(em->out, ')');
+                if (negate_eq) quds_buf_append(em->out, "))");
+                break;
+            }
             QudsType lt = e->as.binary.left->type;
             if (op == BINOP_ADD && lt.kind == TY_STRING) {
                 quds_buf_append(em->out, "quds_str_concat(");
@@ -1424,8 +1732,9 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 break;
             }
             if ((op == BINOP_EQ || op == BINOP_NEQ) &&
-                (lt.kind == TY_STRING || lt.kind == TY_VALUE_CLASS || lt.kind == TY_OPTIONAL ||
-                 lt.kind == TY_RESULT || lt.kind == TY_LIST || lt.kind == TY_ARRAY || lt.kind == TY_SLICE ||
+                (lt.kind == TY_STRING || lt.kind == TY_VALUE_CLASS || lt.kind == TY_SEALED ||
+                 lt.kind == TY_OPTIONAL || lt.kind == TY_RESULT || lt.kind == TY_LIST ||
+                 lt.kind == TY_ARRAY || lt.kind == TY_SLICE ||
                  lt.kind == TY_INTERFACE || lt.kind == TY_FUNC || lt.kind == TY_WEAK)) {
                 QudsBuf la, rb; quds_buf_init(&la); quds_buf_init(&rb);
                 QudsBuf *saved = em->out;
@@ -1489,6 +1798,10 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                     emit_expr_as(em, e->as.cast.expr, cf->params[0].type_ref.resolved);
                 }
                 quds_buf_push_char(em->out, ')');
+            } else if (e->as.cast.expr->type.kind == TY_SEALED && e->as.cast.expr->type.sealed &&
+                       e->as.cast.expr->type.sealed->is_enum && quds_type_is_int(e->type)) {
+                quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_append(em->out, ")((");
+                emit_expr(em, e->as.cast.expr); quds_buf_append(em->out, ").tag))");
             } else if (e->type.kind == TY_STRING) emit_to_string_expr(em, e->as.cast.expr);
             else if (e->type.kind == TY_CFN || e->as.cast.expr->type.kind == TY_CFN ||
                      (e->type.kind == TY_PTR && quds_type_is_int(e->as.cast.expr->type)) ||
@@ -1501,6 +1814,20 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             }
             break;
         case EXPR_INDEX: {
+            if (e->as.index_expr.resolved_op_fn) {
+                const QudsFuncDecl *opfn = e->as.index_expr.resolved_op_fn;
+                emit_member_call_head(em, opfn, e->as.index_expr.object, false);
+                quds_buf_append(em->out, ", ");
+                if (opfn->param_count > 0 && opfn->params[0].is_take) {
+                    emit_expr_owned(em, e->as.index_expr.index, opfn->params[0].type_ref.resolved);
+                } else if (opfn->param_count > 0) {
+                    emit_expr_as(em, e->as.index_expr.index, opfn->params[0].type_ref.resolved);
+                } else {
+                    emit_expr(em, e->as.index_expr.index);
+                }
+                quds_buf_push_char(em->out, ')');
+                break;
+            }
             QudsType obj_t = e->as.index_expr.object->type;
             if (obj_t.kind == TY_ARRAY) {
                 quds_buf_append(em->out, "((");
@@ -1532,6 +1859,17 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             break;
         }
         case EXPR_FIELD:
+            if (e->as.field.resolved_enum) {
+                quds_buf_appendf(em->out, "(quds_sd_%.*s){ .tag = %d }",
+                                 (int)e->as.field.resolved_enum->name.len, e->as.field.resolved_enum->name.data,
+                                 e->as.field.resolved_enum_idx);
+                break;
+            }
+            if (e->as.field.resolved_prop_getter) {
+                emit_member_call_head(em, e->as.field.resolved_prop_getter, e->as.field.object, false);
+                quds_buf_push_char(em->out, ')');
+                break;
+            }
             if (e->as.field.resolved_const) {
                 const QudsConstDecl *cd = e->as.field.resolved_const;
                 if (cd->is_export) {
@@ -2119,8 +2457,16 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                     first = false;
                 } else if (e->as.call.is_method_call && fn->owner_vclass) {
                     QudsStrView vn = fn->owner_vclass->mangled_name.len ? fn->owner_vclass->mangled_name : fn->owner_vclass->name;
+                    bool cur_is_vc_ptr = (em->cur_func && em->cur_func->owner_vclass && em->cur_func->is_prop_setter);
                     quds_buf_appendf(em->out, "quds_m_%.*s_%.*s(", (int)vn.len, vn.data, (int)fn->name.len, fn->name.data);
                     if (e->as.call.method_receiver) emit_expr(em, e->as.call.method_receiver);
+                    else if (cur_is_vc_ptr) quds_buf_append(em->out, "(*quds_self)");
+                    else quds_buf_append(em->out, "quds_self");
+                    first = false;
+                } else if (e->as.call.is_method_call && fn->is_extension) {
+                    QudsStrView fn_name = fn->mangled_name.len ? fn->mangled_name : fn->name;
+                    quds_buf_appendf(em->out, "quds_fn_%.*s(", (int)fn_name.len, fn_name.data);
+                    if (e->as.call.method_receiver) emit_expr_as(em, e->as.call.method_receiver, fn->ext_receiver_type);
                     else quds_buf_append(em->out, "quds_self");
                     first = false;
                 } else if (fn->is_extern) {
@@ -2274,6 +2620,58 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             break;
         }
         case STMT_ASSIGN: {
+            if (st->as.assign.target->kind == EXPR_FIELD &&
+                st->as.assign.target->as.field.resolved_prop_setter != NULL) {
+                const QudsFuncDecl *setter = st->as.assign.target->as.field.resolved_prop_setter;
+                const QudsFuncDecl *getter = st->as.assign.target->as.field.resolved_prop_getter;
+                const QudsExpr *obj = st->as.assign.target->as.field.object;
+                const QudsExpr *val = st->as.assign.value;
+                bool is_vc = (setter->owner_vclass != NULL);
+                bool take_val = (setter->param_count > 0 && setter->params[0].is_take);
+                QudsType ptype = (setter->param_count > 0) ? setter->params[0].type_ref.resolved : val->type;
+                hoist_exprs(em, obj);
+                if (!is_vc) hoist_temp_owned(em, obj);
+                hoist_exprs(em, val);
+                if (!take_val || st->as.assign.op != ASSIGN_EQ) hoist_temp_owned(em, val);
+                if (st->as.assign.op == ASSIGN_EQ) {
+                    emit_indent(em);
+                    emit_member_call_head(em, setter, obj, is_vc);
+                    quds_buf_append(em->out, ", ");
+                    if (take_val) emit_expr_owned(em, val, ptype);
+                    else emit_expr_as(em, val, ptype);
+                    quds_buf_append(em->out, ");\n");
+                } else if (getter != NULL) {
+                    if (st->as.assign.op == ASSIGN_ADD && getter->resolved_return_type.kind == TY_STRING) {
+                        uint32_t gtid = ++em->tmp_counter;
+                        uint32_t ctid = ++em->tmp_counter;
+                        emit_indent(em);
+                        quds_buf_appendf(em->out, "{ QudsString __q_pg_%u = ", gtid);
+                        emit_member_call_head(em, getter, obj, false);
+                        quds_buf_appendf(em->out, "); QudsString __q_pc_%u = quds_str_concat(__q_pg_%u, ", ctid, gtid);
+                        emit_expr(em, val);
+                        quds_buf_appendf(em->out, "); quds_str_release(__q_pg_%u); ", gtid);
+                        emit_member_call_head(em, setter, obj, is_vc);
+                        quds_buf_appendf(em->out, ", __q_pc_%u); ", ctid);
+                        if (!take_val) quds_buf_appendf(em->out, "quds_str_release(__q_pc_%u); ", ctid);
+                        quds_buf_append(em->out, "}\n");
+                    } else {
+                        const char *bop = "+";
+                        switch (st->as.assign.op) {
+                            case ASSIGN_ADD: bop = "+"; break; case ASSIGN_SUB: bop = "-"; break;
+                            case ASSIGN_MUL: bop = "*"; break; case ASSIGN_DIV: bop = "/"; break;
+                            case ASSIGN_MOD: bop = "%"; break; default: break;
+                        }
+                        emit_indent(em);
+                        emit_member_call_head(em, setter, obj, is_vc);
+                        quds_buf_append(em->out, ", ((");
+                        emit_member_call_head(em, getter, obj, false);
+                        quds_buf_appendf(em->out, ")) %s (", bop);
+                        emit_expr(em, val);
+                        quds_buf_append(em->out, ")));\n");
+                    }
+                }
+                break;
+            }
             hoist_exprs(em, st->as.assign.target);
             hoist_exprs(em, st->as.assign.value);
             emit_indent(em);
@@ -2369,7 +2767,8 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             uint32_t tid = ++em->tmp_counter;
             bool temp_opt_drop = quds_type_needs_drop(st->as.if_let.opt_expr->type) &&
                                  st->as.if_let.opt_expr->kind != EXPR_IDENT &&
-                                 st->as.if_let.opt_expr->kind != EXPR_FIELD;
+                                 !(st->as.if_let.opt_expr->kind == EXPR_FIELD && !st->as.if_let.opt_expr->as.field.resolved_prop_getter) &&
+                                 !(st->as.if_let.opt_expr->kind == EXPR_INDEX && !st->as.if_let.opt_expr->as.index_expr.resolved_op_fn);
             emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
             emit_indent(em); emit_c_type(em, st->as.if_let.opt_expr->type);
             quds_buf_appendf(em->out, " __q_opt_%u = ", tid);
@@ -2436,10 +2835,14 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
         case STMT_FOR_IN: {
             uint32_t id = ++em->tmp_counter;
             emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
+            push_emit_scope(em, false);
+            hoist_exprs(em, st->as.for_in.iterable);
+            hoist_temp_owned(em, st->as.for_in.iterable);
             if (st->as.for_in.iterable->type.kind == TY_ARRAY) {
                 bool is_addr = (st->as.for_in.iterable->kind == EXPR_IDENT ||
-                                st->as.for_in.iterable->kind == EXPR_FIELD ||
-                                st->as.for_in.iterable->kind == EXPR_INDEX);
+                                (st->as.for_in.iterable->kind == EXPR_FIELD && !st->as.for_in.iterable->as.field.resolved_prop_getter) ||
+                                (st->as.for_in.iterable->kind == EXPR_INDEX && !st->as.for_in.iterable->as.index_expr.resolved_op_fn)) &&
+                               find_hoisted_temp_str(em, st->as.for_in.iterable) == 0;
                 if (is_addr) {
                     emit_indent(em); quds_buf_append(em->out, "const ");
                     emit_c_type(em, st->as.for_in.iterable->type);
@@ -2495,7 +2898,16 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
                 pop_emit_scope(em, true); em->indent--;
                 emit_indent(em); quds_buf_append(em->out, "}\n");
             }
+            pop_emit_scope(em, true);
             em->indent--; emit_indent(em); quds_buf_append(em->out, "}\n");
+            break;
+        }
+        case STMT_WHEN: {
+            if (st->as.when_stmt.resolved_branch == 1) {
+                emit_block(em, &st->as.when_stmt.then_body);
+            } else if (st->as.when_stmt.resolved_branch == 2 && st->as.when_stmt.has_else) {
+                emit_block(em, &st->as.when_stmt.else_body);
+            }
             break;
         }
         case STMT_REPEAT: {
@@ -2685,7 +3097,8 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             QudsType vt = st->as.print_stmt.value->type;
             uint32_t tid = ++em->tmp_counter;
             bool temp_drop = quds_type_needs_drop(vt) && st->as.print_stmt.value->kind != EXPR_IDENT &&
-                             st->as.print_stmt.value->kind != EXPR_FIELD && st->as.print_stmt.value->kind != EXPR_INDEX;
+                             !(st->as.print_stmt.value->kind == EXPR_FIELD && !st->as.print_stmt.value->as.field.resolved_prop_getter) &&
+                             !(st->as.print_stmt.value->kind == EXPR_INDEX && !st->as.print_stmt.value->as.index_expr.resolved_op_fn);
             emit_indent(em); quds_buf_append(em->out, "{\n"); em->indent++;
             emit_indent(em); emit_c_type(em, vt); quds_buf_appendf(em->out, " __q_p_%u = ", tid);
             emit_expr(em, st->as.print_stmt.value); quds_buf_append(em->out, ";\n");
@@ -3812,7 +4225,21 @@ static void emit_func_signature(Emitter *em, const QudsFuncDecl *fn) {
         quds_buf_push_char(em->out, ')');
     } else if (fn->owner_vclass) {
         QudsStrView vn = fn->owner_vclass->mangled_name.len ? fn->owner_vclass->mangled_name : fn->owner_vclass->name;
-        quds_buf_appendf(em->out, " quds_m_%.*s_%.*s(quds_t_%.*s quds_self", (int)vn.len, vn.data, (int)fn->name.len, fn->name.data, (int)vn.len, vn.data);
+        quds_buf_appendf(em->out, " quds_m_%.*s_%.*s(quds_t_%.*s%s quds_self",
+                         (int)vn.len, vn.data, (int)fn->name.len, fn->name.data,
+                         (int)vn.len, vn.data, fn->is_prop_setter ? " *" : "");
+        for (size_t i = 0; i < fn->param_count; i++) {
+            quds_buf_append(em->out, ", ");
+            emit_c_type(em, fn->params[i].type_ref.resolved);
+            quds_buf_appendf(em->out, "%s quds_v_%.*s_%u", fn->params[i].is_mut ? " *" : "",
+                             (int)fn->params[i].name.len, fn->params[i].name.data, fn->param_sym_ids[i]);
+        }
+        quds_buf_push_char(em->out, ')');
+    } else if (fn->is_extension) {
+        QudsStrView fn_name = fn->mangled_name.len ? fn->mangled_name : fn->name;
+        quds_buf_appendf(em->out, " quds_fn_%.*s(", (int)fn_name.len, fn_name.data);
+        emit_c_type(em, fn->ext_receiver_type);
+        quds_buf_append(em->out, " quds_self");
         for (size_t i = 0; i < fn->param_count; i++) {
             quds_buf_append(em->out, ", ");
             emit_c_type(em, fn->params[i].type_ref.resolved);
@@ -4083,6 +4510,15 @@ static void emit_func_def(Emitter *em, const QudsFuncDecl *fn) {
         if (fn->self_sym_id != 0) {
             emit_indent(em);
             emit_c_type(em, quds_type_vclass(fn->owner_vclass));
+            quds_buf_appendf(em->out, "%s quds_v_self_%u = quds_self; (void)quds_v_self_%u;\n",
+                             fn->is_prop_setter ? " *" : "", fn->self_sym_id, fn->self_sym_id);
+        }
+    } else if (fn->is_extension) {
+        emit_indent(em);
+        quds_buf_append(em->out, "(void)quds_self;\n");
+        if (fn->self_sym_id != 0) {
+            emit_indent(em);
+            emit_c_type(em, fn->ext_receiver_type);
             quds_buf_appendf(em->out, " quds_v_self_%u = quds_self; (void)quds_v_self_%u;\n",
                              fn->self_sym_id, fn->self_sym_id);
         }
@@ -4191,6 +4627,30 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e);
 static void reach_walk_block(ReachSet *rs, const QudsBlock *blk);
 static void reach_mark_func(ReachSet *rs, const QudsFuncDecl *fn);
 
+static void reach_walk_list_elem(ReachSet *rs, const QudsListElem *el) {
+    if (!el) return;
+    switch (el->kind) {
+        case LELEM_EXPR:
+            reach_walk_expr(rs, el->expr);
+            break;
+        case LELEM_IF:
+            reach_walk_expr(rs, el->cond);
+            reach_walk_list_elem(rs, el->then_elem);
+            if (el->else_elem) reach_walk_list_elem(rs, el->else_elem);
+            break;
+        case LELEM_FOR_RANGE:
+            reach_walk_expr(rs, el->start_expr);
+            reach_walk_expr(rs, el->end_expr);
+            reach_walk_expr(rs, el->step_expr);
+            reach_walk_list_elem(rs, el->body_elem);
+            break;
+        case LELEM_FOR_IN:
+            reach_walk_expr(rs, el->iterable);
+            reach_walk_list_elem(rs, el->body_elem);
+            break;
+    }
+}
+
 static void reach_walk_stmt(ReachSet *rs, const QudsStmt *s) {
     if (!s) return;
     switch (s->kind) {
@@ -4198,6 +4658,13 @@ static void reach_walk_stmt(ReachSet *rs, const QudsStmt *s) {
             reach_walk_expr(rs, s->as.binding.init);
             break;
         case STMT_ASSIGN:
+            if (s->as.assign.target && s->as.assign.target->kind == EXPR_FIELD &&
+                s->as.assign.target->as.field.resolved_prop_setter) {
+                reach_mark_func(rs, s->as.assign.target->as.field.resolved_prop_setter);
+                if (s->as.assign.op != ASSIGN_EQ && s->as.assign.target->as.field.resolved_prop_getter) {
+                    reach_mark_func(rs, s->as.assign.target->as.field.resolved_prop_getter);
+                }
+            }
             reach_walk_expr(rs, s->as.assign.target);
             reach_walk_expr(rs, s->as.assign.value);
             break;
@@ -4212,11 +4679,16 @@ static void reach_walk_stmt(ReachSet *rs, const QudsStmt *s) {
             reach_walk_block(rs, &s->as.if_let.then_body);
             if (s->as.if_let.has_else) reach_walk_block(rs, &s->as.if_let.else_body);
             break;
+        case STMT_WHEN:
+            if (s->as.when_stmt.resolved_branch == 1) reach_walk_block(rs, &s->as.when_stmt.then_body);
+            else if (s->as.when_stmt.resolved_branch == 2 && s->as.when_stmt.has_else) reach_walk_block(rs, &s->as.when_stmt.else_body);
+            break;
         case STMT_MATCH:
             reach_walk_expr(rs, s->as.match_stmt.subject);
             for (size_t i = 0; i < s->as.match_stmt.arm_count; i++) {
                 const QudsMatchArm *arm = &s->as.match_stmt.arms[i];
                 reach_walk_expr(rs, arm->lit_expr);
+                reach_walk_expr(rs, arm->guard_expr);
                 if (arm->is_expr_body) reach_walk_expr(rs, arm->body_expr);
                 else reach_walk_block(rs, &arm->body_block);
             }
@@ -4295,7 +4767,11 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e) {
             for (size_t i = 0; i < e->as.interp.count; i++) reach_walk_expr(rs, e->as.interp.parts[i]);
             break;
         case EXPR_LIST_LIT:
-            for (size_t i = 0; i < e->as.list_lit.count; i++) reach_walk_expr(rs, e->as.list_lit.items[i]);
+            if (e->as.list_lit.has_control_elems) {
+                for (size_t i = 0; i < e->as.list_lit.elem_count; i++) reach_walk_list_elem(rs, e->as.list_lit.elems[i]);
+            } else {
+                for (size_t i = 0; i < e->as.list_lit.count; i++) reach_walk_expr(rs, e->as.list_lit.items[i]);
+            }
             break;
         case EXPR_ARRAY_REPEAT:
             reach_walk_expr(rs, e->as.array_repeat.value);
@@ -4308,10 +4784,12 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e) {
             break;
         case EXPR_UNARY:
             reach_walk_expr(rs, e->as.unary.operand);
+            if (e->as.unary.resolved_op_fn) reach_mark_func(rs, e->as.unary.resolved_op_fn);
             break;
         case EXPR_BINARY:
             reach_walk_expr(rs, e->as.binary.left);
             reach_walk_expr(rs, e->as.binary.right);
+            if (e->as.binary.resolved_op_fn) reach_mark_func(rs, e->as.binary.resolved_op_fn);
             break;
         case EXPR_CAST:
             reach_walk_expr(rs, e->as.cast.expr);
@@ -4351,10 +4829,12 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e) {
             break;
         case EXPR_FIELD:
             reach_walk_expr(rs, e->as.field.object);
+            if (e->as.field.resolved_prop_getter) reach_mark_func(rs, e->as.field.resolved_prop_getter);
             break;
         case EXPR_INDEX:
             reach_walk_expr(rs, e->as.index_expr.object);
             reach_walk_expr(rs, e->as.index_expr.index);
+            if (e->as.index_expr.resolved_op_fn) reach_mark_func(rs, e->as.index_expr.resolved_op_fn);
             break;
         case EXPR_IF:
             reach_walk_expr(rs, e->as.if_expr.cond);
@@ -4366,6 +4846,7 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e) {
             for (size_t i = 0; i < e->as.match_expr.arm_count; i++) {
                 const QudsMatchArm *arm = &e->as.match_expr.arms[i];
                 reach_walk_expr(rs, arm->lit_expr);
+                reach_walk_expr(rs, arm->guard_expr);
                 if (arm->is_expr_body) reach_walk_expr(rs, arm->body_expr);
                 else reach_walk_block(rs, &arm->body_block);
             }
@@ -4804,6 +5285,10 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
             if (!reach_has_func(&reach, prog->vclasses[i]->methods[m])) continue;
             emit_func_signature(&em, prog->vclasses[i]->methods[m]); quds_buf_append(out_c, ";\n");
         }
+        for (size_t s = 0; s < prog->vclasses[i]->static_method_count; s++) {
+            if (!reach_has_func(&reach, prog->vclasses[i]->static_methods[s])) continue;
+            emit_func_signature(&em, prog->vclasses[i]->static_methods[s]); quds_buf_append(out_c, ";\n");
+        }
     }
     for (size_t i = 0; i < prog->mono_vclass_count; i++) {
         for (size_t c = 0; c < prog->mono_vclasses[i]->cast_count; c++) {
@@ -4814,6 +5299,10 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
             if (!reach_has_func(&reach, prog->mono_vclasses[i]->methods[m])) continue;
             emit_func_signature(&em, prog->mono_vclasses[i]->methods[m]); quds_buf_append(out_c, ";\n");
         }
+        for (size_t s = 0; s < prog->mono_vclasses[i]->static_method_count; s++) {
+            if (!reach_has_func(&reach, prog->mono_vclasses[i]->static_methods[s])) continue;
+            emit_func_signature(&em, prog->mono_vclasses[i]->static_methods[s]); quds_buf_append(out_c, ";\n");
+        }
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         for (size_t c = 0; c < prog->classes[i]->cast_count; c++) {
@@ -4823,6 +5312,20 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
         for (size_t m = 0; m < prog->classes[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->classes[i]->methods[m])) continue;
             emit_func_signature(&em, prog->classes[i]->methods[m]); quds_buf_append(out_c, ";\n");
+        }
+        for (size_t s = 0; s < prog->classes[i]->static_method_count; s++) {
+            if (!reach_has_func(&reach, prog->classes[i]->static_methods[s])) continue;
+            emit_func_signature(&em, prog->classes[i]->static_methods[s]); quds_buf_append(out_c, ";\n");
+        }
+    }
+    for (size_t i = 0; i < prog->extend_count; i++) {
+        for (size_t c = 0; c < prog->extends[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->extends[i]->casts[c])) continue;
+            emit_func_signature(&em, prog->extends[i]->casts[c]); quds_buf_append(out_c, ";\n");
+        }
+        for (size_t m = 0; m < prog->extends[i]->method_count; m++) {
+            if (!reach_has_func(&reach, prog->extends[i]->methods[m])) continue;
+            emit_func_signature(&em, prog->extends[i]->methods[m]); quds_buf_append(out_c, ";\n");
         }
     }
     for (size_t i = 0; i < prog->func_count; i++) {
@@ -4854,6 +5357,10 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
             if (!reach_has_func(&reach, prog->vclasses[i]->methods[m])) continue;
             emit_func_def(&em, prog->vclasses[i]->methods[m]);
         }
+        for (size_t s = 0; s < prog->vclasses[i]->static_method_count; s++) {
+            if (!reach_has_func(&reach, prog->vclasses[i]->static_methods[s])) continue;
+            emit_func_def(&em, prog->vclasses[i]->static_methods[s]);
+        }
     }
     for (size_t i = 0; i < prog->mono_vclass_count; i++) {
         for (size_t c = 0; c < prog->mono_vclasses[i]->cast_count; c++) {
@@ -4864,6 +5371,10 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
             if (!reach_has_func(&reach, prog->mono_vclasses[i]->methods[m])) continue;
             emit_func_def(&em, prog->mono_vclasses[i]->methods[m]);
         }
+        for (size_t s = 0; s < prog->mono_vclasses[i]->static_method_count; s++) {
+            if (!reach_has_func(&reach, prog->mono_vclasses[i]->static_methods[s])) continue;
+            emit_func_def(&em, prog->mono_vclasses[i]->static_methods[s]);
+        }
     }
     for (size_t i = 0; i < prog->class_count; i++) {
         for (size_t c = 0; c < prog->classes[i]->cast_count; c++) {
@@ -4873,6 +5384,20 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
         for (size_t m = 0; m < prog->classes[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->classes[i]->methods[m])) continue;
             emit_func_def(&em, prog->classes[i]->methods[m]);
+        }
+        for (size_t s = 0; s < prog->classes[i]->static_method_count; s++) {
+            if (!reach_has_func(&reach, prog->classes[i]->static_methods[s])) continue;
+            emit_func_def(&em, prog->classes[i]->static_methods[s]);
+        }
+    }
+    for (size_t i = 0; i < prog->extend_count; i++) {
+        for (size_t c = 0; c < prog->extends[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->extends[i]->casts[c])) continue;
+            emit_func_def(&em, prog->extends[i]->casts[c]);
+        }
+        for (size_t m = 0; m < prog->extends[i]->method_count; m++) {
+            if (!reach_has_func(&reach, prog->extends[i]->methods[m])) continue;
+            emit_func_def(&em, prog->extends[i]->methods[m]);
         }
     }
     const QudsFuncDecl *main_fn = NULL;

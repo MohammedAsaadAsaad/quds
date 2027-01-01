@@ -1,0 +1,140 @@
+# Conformance 38: Package 1 — enum, type alias, wraps newtype, static/factory init, properties, operator overloading
+
+enum Color:
+  red
+  green
+  blue
+
+enum Status: pending, active, done
+
+const DEFAULT_COLOR: Color = Color.green
+
+value class Vec2:
+  x: f64
+  y: f64
+
+  static zero() -> Vec2 = Vec2(0.0, 0.0)
+  factory init unit(scale: f64 = 1.0) = Vec2(scale, scale)
+
+  property len2: f64 = self.x * self.x + self.y * self.y
+
+  property first: f64:
+    get:
+      return self.x
+    set(v):
+      x = v
+
+  operator +(other: Vec2) -> Vec2 = Vec2(self.x + other.x, self.y + other.y)
+  operator -(other: Vec2) -> Vec2 = Vec2(self.x - other.x, self.y - other.y)
+  operator *(s: f64) -> Vec2 = Vec2(self.x * s, self.y * s)
+  operator -() -> Vec2 = Vec2(-self.x, -self.y)
+  operator ==(other: Vec2) -> bool = self.x == other.x and self.y == other.y
+  operator [](idx: int) -> f64 = if idx == 0: self.x else: self.y
+
+type Point2D = Vec2
+type IntList = List<int>
+
+type Meters wraps f64:
+  static zero() -> Meters = Meters(0.0)
+  property km: f64 = self.value / 1000.0
+  operator +(other: Meters) -> Meters = Meters(self.value + other.value)
+  explicit cast(m: Meters) -> f64 = m.value
+
+type Tag wraps String:
+  label() -> String = "[" + self.value + "]"
+
+value class TextBox:
+  text: String
+  operator +(other: TextBox) -> String = self.text + "+" + other.text
+
+class Counter:
+  var count: int
+  inc: int
+
+  init with_inc(start: int, inc: int = 2) = Counter(start, inc)
+
+  property doubled: int:
+    get:
+      return self.count * 2
+    set(v):
+      self.count = v ~/ 2
+
+class Named:
+  var raw: String
+  property title: String:
+    get:
+      return self.raw
+    set(v):
+      self.raw = v
+
+color_code(c: Color) -> String:
+  return match c:
+    Color.red => "R"
+    Color.green => "G"
+    Color.blue => "B"
+
+main():
+  # 1. Enums
+  c1 = Color.red
+  c2 = Color.blue
+  st = Status.active
+  print(c1 == Color.red)
+  print(c1 != c2)
+  print(c2 to int)
+  print(st to int)
+  print(color_code(DEFAULT_COLOR))
+
+  # 2. Type aliases & wraps newtypes
+  nums: IntList = [10, 20, 30]
+  print(nums.len)
+  p0 = Point2D.zero()
+  p1 = Point2D(3.0, 4.0)
+  print(p0.len2 to int)
+  print(p1.len2 to int)
+
+  d = Meters(1500.0) + Meters(500.0)
+  print(d.km to int)
+  print((d to f64) to int)
+  print((Meters.zero() to f64) to int)
+
+  t = Tag("quds_newtype_heap_0123456789")
+  print(t.label())
+
+  # 3. Static & factory init / init
+  u1 = Vec2.unit()
+  u2 = Vec2.unit(scale: 3.0)
+  print((u1.x + u2.y) to int)
+
+  ctr = Counter.with_inc(10)
+  print(ctr.doubled)
+  ctr.doubled = 30
+  print(ctr.count)
+  ctr.doubled += 10
+  print(ctr.count)
+
+  # 4. Value class & heap class properties (incl. String +=)
+  var v = Vec2(2.0, 5.0)
+  v.first = 7.0
+  v.first += 3.0
+  print(v.first to int)
+
+  nm = Named("hello_heap_prop_0123456789")
+  nm.title = "world_heap_prop_0123456789"
+  nm.title += "_ext"
+  print(nm.title)
+
+  # 5. Operators (+, -, *, unary -, ==, != auto-fallback, [], heap String)
+  va = Vec2(1.0, 2.0)
+  vb = Vec2(3.0, 4.0)
+  vc = (va + vb) * 2.0 - Vec2(1.0, 1.0)
+  vn = -vc
+  print(vc[0] to int)
+  print(vc[1] to int)
+  print(vn[0] to int)
+  print(vc == Vec2(7.0, 11.0))
+  print(vc != Vec2(7.0, 11.0))
+  print(vc != va)
+
+  tb1 = TextBox("alpha_heap_op_0123456789")
+  tb2 = TextBox("beta_heap_op_0123456789")
+  print(tb1 + tb2)
