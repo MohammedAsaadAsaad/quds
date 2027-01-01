@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "module.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -2732,6 +2733,46 @@ static bool dir_of_path(const char *path, char *out, size_t out_sz) {
     return true;
 }
 
+/* Asset paths are relative to the package root (the directory holding the nearest quds.toml;
+ * for a manifest-less program, the entry file's directory). A leading '/' also means the
+ * package root, and paths may not escape it. The previous module-relative / current-directory
+ * lookup is kept for one release behind a W262 deprecation warning. */
+static bool asset_path_escapes(const char *rel) {
+    int depth = 0;
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/' && *p != '\\') p++;
+        size_t n = (size_t)(p - seg);
+        if (n == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (--depth < 0) return true;
+        } else if (!(n == 1 && seg[0] == '.')) {
+            depth++;
+        }
+    }
+    return false;
+}
+
+static bool sema_asset_package_root(Sema *s, char *out, size_t cap) {
+    const char *mod_path = NULL;
+    const char *entry_path = NULL;
+    uint32_t cur_mod = sema_cur_mod(s);
+    for (size_t i = 0; i < s->prog->module_count; i++) {
+        if (s->prog->modules[i].mod_id == cur_mod) mod_path = s->prog->modules[i].path.data;
+        if (s->prog->modules[i].mod_id == 0) entry_path = s->prog->modules[i].path.data;
+    }
+    if (mod_path && quds_package_root_of(mod_path, out, cap)) return true;
+    const char *base = mod_path ? mod_path : entry_path;
+    if (entry_path && mod_path && cur_mod != 0) base = mod_path;
+    char canon[4096];
+    if (base && quds_canonical_path(base, canon, sizeof(canon))) {
+        if (dir_of_path(canon, out, cap)) return true;
+    }
+    return false;
+}
+
 static bool sema_load_embed_asset(Sema *s, QudsSpan span, const char *fn_name,
                                   const char *rel_path, size_t rel_len, bool allow_empty,
                                   uint8_t **out_data, size_t *out_len) {
@@ -2744,40 +2785,73 @@ static bool sema_load_embed_asset(Sema *s, QudsSpan span, const char *fn_name,
     rel[rel_len] = '\0';
 
     bool loaded = false;
-    bool is_abs = (rel[0] == '/' || rel[0] == '\\' ||
-                   (rel_len >= 2 && isalpha((unsigned char)rel[0]) && rel[1] == ':'));
-    if (is_abs) {
-        loaded = try_read_asset_file(rel, s->arena, out_data, out_len);
-    } else {
-        /* 1. Resolve relative to current module directory and its parent (project root) */
-        const char *mod_path = NULL;
-        const char *entry_path = NULL;
-        uint32_t cur_mod = sema_cur_mod(s);
-        for (size_t i = 0; i < s->prog->module_count; i++) {
-            if (s->prog->modules[i].mod_id == cur_mod) mod_path = s->prog->modules[i].path.data;
-            if (s->prog->modules[i].mod_id == 0) entry_path = s->prog->modules[i].path.data;
-        }
-        const char *bases[2] = { mod_path, entry_path };
-        for (int b = 0; b < 2 && !loaded; b++) {
-            if (!bases[b] || !bases[b][0]) continue;
-            char dir1[512], dir2[512], cand[1040];
-            if (dir_of_path(bases[b], dir1, sizeof(dir1))) {
-                snprintf(cand, sizeof(cand), "%s/%s", dir1, rel);
-                loaded = try_read_asset_file(cand, s->arena, out_data, out_len);
-                if (!loaded && dir_of_path(dir1, dir2, sizeof(dir2))) {
-                    snprintf(cand, sizeof(cand), "%s/%s", dir2, rel);
-                    loaded = try_read_asset_file(cand, s->arena, out_data, out_len);
+    char root[4096];
+    bool have_root = sema_asset_package_root(s, root, sizeof(root));
+
+    /* 1. Package-root relative (the only non-deprecated form) */
+    const char *stripped = rel;
+    while (*stripped == '/') stripped++;
+    if (have_root && *stripped && !asset_path_escapes(stripped)) {
+        char cand[4700];
+        snprintf(cand, sizeof(cand), "%s/%s", root, stripped);
+        loaded = try_read_asset_file(cand, s->arena, out_data, out_len);
+    }
+
+    /* 2. DEPRECATED legacy lookup: absolute paths, module dir (+ parent), entry dir (+ parent), cwd */
+    if (!loaded) {
+        char found[1040];
+        found[0] = '\0';
+        bool is_abs = (rel[0] == '/' || rel[0] == '\\' ||
+                       (rel_len >= 2 && isalpha((unsigned char)rel[0]) && rel[1] == ':'));
+        if (is_abs) {
+            if (try_read_asset_file(rel, s->arena, out_data, out_len)) snprintf(found, sizeof(found), "%s", rel);
+        } else {
+            const char *mod_path = NULL;
+            const char *entry_path = NULL;
+            uint32_t cur_mod = sema_cur_mod(s);
+            for (size_t i = 0; i < s->prog->module_count; i++) {
+                if (s->prog->modules[i].mod_id == cur_mod) mod_path = s->prog->modules[i].path.data;
+                if (s->prog->modules[i].mod_id == 0) entry_path = s->prog->modules[i].path.data;
+            }
+            const char *bases[2] = { mod_path, entry_path };
+            for (int b = 0; b < 2 && !found[0]; b++) {
+                if (!bases[b] || !bases[b][0]) continue;
+                char dir1[512], dir2[512], cand[1040];
+                if (dir_of_path(bases[b], dir1, sizeof(dir1))) {
+                    snprintf(cand, sizeof(cand), "%s/%s", dir1, rel);
+                    if (try_read_asset_file(cand, s->arena, out_data, out_len)) {
+                        snprintf(found, sizeof(found), "%s", cand);
+                    } else if (dir_of_path(dir1, dir2, sizeof(dir2))) {
+                        snprintf(cand, sizeof(cand), "%s/%s", dir2, rel);
+                        if (try_read_asset_file(cand, s->arena, out_data, out_len)) snprintf(found, sizeof(found), "%s", cand);
+                    }
                 }
             }
+            if (!found[0] && try_read_asset_file(rel, s->arena, out_data, out_len)) {
+                snprintf(found, sizeof(found), "%s", rel);
+            }
         }
-        /* 2. Fallback to current working directory */
-        if (!loaded) {
-            loaded = try_read_asset_file(rel, s->arena, out_data, out_len);
+        if (found[0]) {
+            loaded = true;
+            char canon[4096];
+            size_t rl = have_root ? strlen(root) : 0;
+            if (have_root && quds_canonical_path(found, canon, sizeof(canon)) &&
+                strncmp(canon, root, rl) == 0 && canon[rl] == '/') {
+                quds_diag_warnf(s->diags, span, "W262",
+                                "%s(\"%s\"): asset paths are now relative to the package root; write \"%s\" instead "
+                                "(the old lookup is deprecated and will be removed in the next release)",
+                                fn_name, rel, canon + rl + 1);
+            } else {
+                quds_diag_warnf(s->diags, span, "W262",
+                                "%s(\"%s\"): asset is outside the package root; this lookup is deprecated and will be "
+                                "removed in the next release (move the file into the package)",
+                                fn_name, rel);
+            }
         }
     }
 
     if (!loaded) {
-        quds_diag_errorf(s->diags, span, "E262", "%s(): cannot read asset '%s'", fn_name, rel);
+        quds_diag_errorf(s->diags, span, "E262", "%s(): cannot read asset '%s' (paths are relative to the package root)", fn_name, rel);
         return false;
     }
     if (!allow_empty && *out_len == 0) {

@@ -291,6 +291,7 @@ cat > build/demo_lib/src/math_extra.quds << 'EOF'
 triple(n: int) -> int:
   return n * 3
 EOF
+{ printf 'public use math_extra as math_extra\n\n'; cat build/demo_lib/src/lib.quds; } > build/demo_lib/src/lib.tmp && mv build/demo_lib/src/lib.tmp build/demo_lib/src/lib.quds
 lib_test_out=$(cd build/demo_lib && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" test --cc gcc)
 if printf '%s' "$lib_test_out" | grep -q "Quds Test Summary: 1 passed, 0 failed"; then
     echo "  [PASS] quds init --lib scaffolded library passes quds test (tests/ -> src/lib.quds)"
@@ -522,6 +523,116 @@ else
     FAIL=$((FAIL + 1))
 fi
 rm -rf build/trans_pkg_test
+
+# 5f. Package layout: package-root asset paths, strict privacy (`public use`), deprecated cwd fallbacks
+rm -rf build/pkg_layout_test
+mkdir -p build/pkg_layout_test/pkg_gfx/src build/pkg_layout_test/pkg_gfx/assets \
+         build/pkg_layout_test/app/src build/pkg_layout_test/app/assets \
+         build/pkg_layout_test/bad_app/src build/pkg_layout_test/legacy_app/src build/pkg_layout_test/legacy_app/assets \
+         build/pkg_layout_test/cwd_case/sub
+cat > build/pkg_layout_test/pkg_gfx/quds.toml << 'EOF'
+[package]
+name = "pkg_gfx"
+version = "0.1.0"
+lib = "src/lib.quds"
+EOF
+cat > build/pkg_layout_test/pkg_gfx/src/lib.quds << 'EOF'
+public use shapes
+use secret as sec
+
+public logo() -> String = embed_text("assets/logo.txt")
+public gfx_version() -> int = sec.hidden() + 1
+EOF
+printf 'public area(w: int, h: int) -> int = w * h\n' > build/pkg_layout_test/pkg_gfx/src/shapes.quds
+printf 'public hidden() -> int = 41\n' > build/pkg_layout_test/pkg_gfx/src/secret.quds
+printf 'GFX-LOGO' > build/pkg_layout_test/pkg_gfx/assets/logo.txt
+for app in app bad_app legacy_app; do
+cat > build/pkg_layout_test/$app/quds.toml << EOF
+[package]
+name = "$app"
+version = "0.1.0"
+entry = "src/main.quds"
+
+[dependencies]
+pkg_gfx = { path = "../pkg_gfx" }
+EOF
+done
+cat > build/pkg_layout_test/app/src/main.quds << 'EOF'
+use pkg_gfx as g
+use pkg_gfx/shapes as sh
+
+main():
+  print(g.logo())
+  print(g.gfx_version())
+  print(sh.area(6, 7))
+  print(embed_text("assets/app.txt"))
+  print(embed_text("/assets/app.txt"))
+EOF
+printf 'APP-ASSET' > build/pkg_layout_test/app/assets/app.txt
+layout_out=$(cd build/pkg_layout_test/app && "$QUDS_HOME_ABS/build/quds_asan" run --cc gcc --sanitize --leak-check 2> ../app.err)
+assert_eq "package-root assets (own + dependency) + 'public use' re-export (ASan/leak)" \
+    "$layout_out" "$(printf 'GFX-LOGO\n42\n42\nAPP-ASSET\nAPP-ASSET')"
+if ! grep -q "warning" build/pkg_layout_test/app.err; then
+    echo "  [PASS] package-root layout produces no deprecation warnings"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] unexpected warnings for package-root layout:"; cat build/pkg_layout_test/app.err
+    FAIL=$((FAIL + 1))
+fi
+
+cat > build/pkg_layout_test/bad_app/src/main.quds << 'EOF'
+use pkg_gfx/secret as s
+
+main():
+  print(s.hidden())
+EOF
+set +e
+bad_err=$(cd build/pkg_layout_test/bad_app && "$QUDS_ABS" check src/main.quds 2>&1)
+bad_rc=$?
+set -e
+if [ "$bad_rc" -ne 0 ] && printf '%s' "$bad_err" | grep -q "E276"; then
+    echo "  [PASS] strict package privacy rejects non-exported module (E276)"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] strict package privacy (rc=$bad_rc): $bad_err"
+    FAIL=$((FAIL + 1))
+fi
+
+cat > build/pkg_layout_test/legacy_app/src/main.quds << 'EOF'
+main():
+  print(embed_text("../assets/old.txt"))
+EOF
+printf 'OLD-PATH' > build/pkg_layout_test/legacy_app/assets/old.txt
+legacy_out=$(cd build/pkg_layout_test/legacy_app && "$QUDS_ABS" run 2> ../legacy.err)
+if [ "$legacy_out" = "OLD-PATH" ] && grep -q "W262" build/pkg_layout_test/legacy.err && \
+   grep -q '"assets/old.txt"' build/pkg_layout_test/legacy.err; then
+    echo "  [PASS] legacy module-relative asset path still works with W262 deprecation + fix-it"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] legacy asset path deprecation (out=$legacy_out)"; cat build/pkg_layout_test/legacy.err
+    FAIL=$((FAIL + 1))
+fi
+
+printf 'public helper_val() -> int = 7\n' > build/pkg_layout_test/cwd_case/helper.quds
+printf 'use helper\n\nmain():\n  print(helper_val())\n' > build/pkg_layout_test/cwd_case/sub/main.quds
+cwd_out=$(cd build/pkg_layout_test/cwd_case && "$QUDS_ABS" run sub/main.quds 2> ../cwd.err)
+if [ "$cwd_out" = "7" ] && grep -q "W270" build/pkg_layout_test/cwd.err; then
+    echo "  [PASS] current-directory module fallback still works with W270 deprecation warning"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] cwd module fallback deprecation (out=$cwd_out)"; cat build/pkg_layout_test/cwd.err
+    FAIL=$((FAIL + 1))
+fi
+printf 'use std/math\n\nmain():\n  print(1)\n' > build/pkg_layout_test/home_probe.quds
+home_out=$(cd /tmp && env -u QUDS_HOME "$QUDS_ABS" run "$QUDS_HOME_ABS/build/pkg_layout_test/home_probe.quds" 2> "$QUDS_HOME_ABS/build/pkg_layout_test/home.err")
+if [ "$home_out" = "1" ] && ! grep -q "warning" build/pkg_layout_test/home.err; then
+    echo "  [PASS] std + runtime resolve from the compiler location without QUDS_HOME or cwd"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] compiler-home resolution (out=$home_out)"; cat build/pkg_layout_test/home.err
+    FAIL=$((FAIL + 1))
+fi
+rm -rf build/pkg_layout_test
 
 # 5e. Target-specific [target.<os>.dependencies] resolution (same module name, per-OS package)
 rm -rf build/target_dep_test

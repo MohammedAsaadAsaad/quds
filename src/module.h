@@ -21,4 +21,13 @@ bool quds_load_modules_ex(QudsProgram *prog, const char *entry_path,
                           const QudsDepSpec *deps, size_t dep_count,
                           QudsArena *arena, QudsDiagList *diags);
 
+/* realpath() wrapper usable from strict-C11 translation units. */
+bool quds_canonical_path(const char *path, char *out, size_t cap);
+
+/* Directory of the nearest enclosing quds.toml for `file_path` (canonical). False if none. */
+bool quds_package_root_of(const char *file_path, char *out, size_t cap);
+
+/* Compiler home: $QUDS_HOME, else the directory above the `quds` executable that contains std/. */
+const char *quds_home_dir(void);
+
 #endif /* QUDS_MODULE_H */

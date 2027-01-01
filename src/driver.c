@@ -64,7 +64,7 @@ static bool fnv1a_file(uint64_t *h, const char *path) {
 
 static const char *resolve_runtime_dir(const QudsDriverOptions *opts, char *buf, size_t buf_size) {
     if (opts->runtime_dir && file_exists(opts->runtime_dir)) return opts->runtime_dir;
-    const char *env_home = getenv("QUDS_HOME");
+    const char *env_home = quds_home_dir();
     if (env_home) {
         snprintf(buf, buf_size, "%s/runtime", env_home);
         char hdr[1024];

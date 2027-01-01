@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static bool path_exists(const char *p) {
     struct stat st;
@@ -38,9 +39,111 @@ static bool has_quds_ext(const char *p) {
     return n >= 5 && strcmp(p + n - 5, ".quds") == 0;
 }
 
+static bool dir_exists(const char *p) {
+    struct stat st;
+    return p && stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool quds_canonical_path(const char *path, char *out, size_t cap) {
+    char abs[4096];
+    if (!path || !path[0] || !out || cap == 0 || !realpath(path, abs)) return false;
+    snprintf(out, cap, "%s", abs);
+    return true;
+}
+
+bool quds_package_root_of(const char *file_path, char *out, size_t cap) {
+    if (!file_path || !file_path[0] || !out || cap == 0) return false;
+    char abs[4096];
+    if (!realpath(file_path, abs)) return false;
+    char dir[4096];
+    get_dirname(abs, dir, sizeof(dir));
+    for (int guard = 0; guard < 64; guard++) {
+        char toml[4200];
+        snprintf(toml, sizeof(toml), "%s/quds.toml", dir);
+        if (path_exists(toml)) {
+            snprintf(out, cap, "%s", dir);
+            return true;
+        }
+        if (strcmp(dir, "/") == 0 || dir[0] == '\0') break;
+        char parent[4096];
+        get_dirname(dir, parent, sizeof(parent));
+        if (strcmp(parent, dir) == 0) break;
+        snprintf(dir, sizeof(dir), "%s", parent);
+    }
+    return false;
+}
+
+const char *quds_home_dir(void) {
+    static char home[4096];
+    static int state = 0; /* 0 = unknown, 1 = found, 2 = none */
+    if (state == 1) return home;
+    if (state == 2) return NULL;
+    const char *env = getenv("QUDS_HOME");
+    if (env && env[0]) {
+        snprintf(home, sizeof(home), "%s", env);
+        state = 1;
+        return home;
+    }
+#if defined(__linux__)
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char bin_dir[4096], root[4096], probe[4200];
+        get_dirname(exe, bin_dir, sizeof(bin_dir));
+        get_dirname(bin_dir, root, sizeof(root));
+        const char *cands[2] = { root, bin_dir };
+        for (int i = 0; i < 2; i++) {
+            snprintf(probe, sizeof(probe), "%s/std", cands[i]);
+            if (dir_exists(probe)) {
+                snprintf(home, sizeof(home), "%s", cands[i]);
+                state = 1;
+                return home;
+            }
+        }
+    }
+#endif
+    state = 2;
+    return NULL;
+}
+
+typedef struct ModResolveInfo {
+    bool legacy_cwd;     /* resolved only through a deprecated current-directory fallback */
+    int dep_index;       /* index of the dependency this path was resolved through, or -1 */
+    bool dep_deep;       /* `use dep/sub` (not the dependency root) */
+    char dep_root_file[1536];
+} ModResolveInfo;
+
+static bool dep_root_file(const QudsDepSpec *dep, char *out, size_t cap) {
+    char dep_toml[1024];
+    snprintf(dep_toml, sizeof(dep_toml), "%s/quds.toml", dep->path);
+    QudsManifest dm;
+    if (quds_manifest_load(dep_toml, &dm)) {
+        const char *target = dm.lib[0] ? dm.lib : dm.entry;
+        if (target[0]) {
+            snprintf(out, cap, "%s/%s", dep->path, target);
+            if (path_exists(out)) return true;
+        }
+    }
+    snprintf(out, cap, "%s/src/lib.quds", dep->path);
+    if (path_exists(out)) return true;
+    snprintf(out, cap, "%s/src/%s.quds", dep->path, dep->name);
+    if (path_exists(out)) return true;
+    snprintf(out, cap, "%s/%s.quds", dep->path, dep->name);
+    if (path_exists(out)) return true;
+    return false;
+}
+
 static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
                                 const QudsDepSpec *deps, size_t dep_count,
-                                char *out, size_t cap) {
+                                char *out, size_t cap, ModResolveInfo *info) {
+    ModResolveInfo scratch;
+    if (!info) info = &scratch;
+    info->legacy_cwd = false;
+    info->dep_index = -1;
+    info->dep_deep = false;
+    info->dep_root_file[0] = '\0';
+
     char raw[512];
     size_t rlen = mod_path.len < sizeof(raw) - 1 ? mod_path.len : sizeof(raw) - 1;
     memcpy(raw, mod_path.data, rlen);
@@ -50,33 +153,34 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
     char dir[512];
     get_dirname(importer_path, dir, sizeof(dir));
 
-    /* 1. Named local dependencies declared in quds.toml [dependencies] */
+    /* 1. Named dependencies declared in quds.toml [dependencies] */
     for (size_t i = 0; i < dep_count; i++) {
         if (!deps[i].name || !deps[i].path) continue;
         size_t dlen = strlen(deps[i].name);
         if (strcmp(raw, deps[i].name) == 0) {
-            char dep_toml[1024];
-            snprintf(dep_toml, sizeof(dep_toml), "%s/quds.toml", deps[i].path);
-            QudsManifest dm;
-            if (quds_manifest_load(dep_toml, &dm)) {
-                const char *target = dm.lib[0] ? dm.lib : dm.entry;
-                if (target[0]) {
-                    snprintf(out, cap, "%s/%s", deps[i].path, target);
-                    if (path_exists(out)) return true;
-                }
+            if (dep_root_file(&deps[i], out, cap)) {
+                info->dep_index = (int)i;
+                snprintf(info->dep_root_file, sizeof(info->dep_root_file), "%s", out);
+                return true;
             }
-            snprintf(out, cap, "%s/src/lib.quds", deps[i].path);
-            if (path_exists(out)) return true;
-            snprintf(out, cap, "%s/src/%s.quds", deps[i].path, deps[i].name);
-            if (path_exists(out)) return true;
-            snprintf(out, cap, "%s/%s.quds", deps[i].path, deps[i].name);
-            if (path_exists(out)) return true;
         } else if (strncmp(raw, deps[i].name, dlen) == 0 && raw[dlen] == '/') {
             const char *sub = raw + dlen + 1;
+            bool found = false;
             snprintf(out, cap, "%s/src/%s%s", deps[i].path, sub, ext);
-            if (path_exists(out)) return true;
-            snprintf(out, cap, "%s/%s%s", deps[i].path, sub, ext);
-            if (path_exists(out)) return true;
+            found = path_exists(out);
+            if (!found) {
+                snprintf(out, cap, "%s/%s%s", deps[i].path, sub, ext);
+                found = path_exists(out);
+            }
+            if (found) {
+                info->dep_index = (int)i;
+                info->dep_deep = true;
+                char tmp[1536];
+                if (dep_root_file(&deps[i], tmp, sizeof(tmp))) {
+                    snprintf(info->dep_root_file, sizeof(info->dep_root_file), "%s", tmp);
+                }
+                return true;
+            }
         }
     }
 
@@ -84,38 +188,67 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
     snprintf(out, cap, "%s/%s%s", dir, raw, ext);
     if (path_exists(out)) return true;
 
-    /* 3. Relative to sibling src/ directory (e.g., tests/ importing src/lib.quds) */
-    snprintf(out, cap, "src/%s%s", raw, ext);
-    if (path_exists(out)) return true;
+    /* 3. Relative to the importer's sibling src/ directory (e.g., tests/ importing src/lib.quds) */
     snprintf(out, cap, "%s/../src/%s%s", dir, raw, ext);
     if (path_exists(out)) return true;
 
-    /* 4. Relative to current working directory (e.g. core/math, alloc/buf, std/net) */
-    snprintf(out, cap, "%s%s", raw, ext);
-    if (path_exists(out)) return true;
-
-    /* 5. Tiered standard library directories (core/, alloc/, std/) */
-    snprintf(out, cap, "std/%s%s", raw, ext);
-    if (path_exists(out)) return true;
-    snprintf(out, cap, "core/%s%s", raw, ext);
-    if (path_exists(out)) return true;
-    snprintf(out, cap, "alloc/%s%s", raw, ext);
-    if (path_exists(out)) return true;
-
-    /* 6. Under $QUDS_HOME */
-    const char *qhome = getenv("QUDS_HOME");
+    /* 4. Compiler home ($QUDS_HOME, else the directory above the `quds` executable) */
+    const char *qhome = quds_home_dir();
     if (qhome) {
-        snprintf(out, cap, "%s/%s%s", qhome, raw, ext);
-        if (path_exists(out)) return true;
-        snprintf(out, cap, "%s/std/%s%s", qhome, raw, ext);
-        if (path_exists(out)) return true;
-        snprintf(out, cap, "%s/core/%s%s", qhome, raw, ext);
-        if (path_exists(out)) return true;
-        snprintf(out, cap, "%s/alloc/%s%s", qhome, raw, ext);
-        if (path_exists(out)) return true;
+        static const char *const tiers[4] = { "", "std/", "core/", "alloc/" };
+        for (int t = 0; t < 4; t++) {
+            snprintf(out, cap, "%s/%s%s%s", qhome, tiers[t], raw, ext);
+            if (path_exists(out)) return true;
+        }
+    }
+
+    /* 5. DEPRECATED: current working directory fallbacks (removed in the next release) */
+    {
+        static const char *const legacy[5] = { "src/", "", "std/", "core/", "alloc/" };
+        for (int t = 0; t < 5; t++) {
+            snprintf(out, cap, "%s%s%s", legacy[t], raw, ext);
+            if (path_exists(out)) {
+                info->legacy_cwd = true;
+                return true;
+            }
+        }
     }
 
     return false;
+}
+
+/* Strict package privacy: `use dep/sub` from outside the package is allowed only when the
+ * dependency's root file re-exports that module with `public use sub`. */
+static bool pkg_root_exports(const char *root_file, const char *target_file, QudsArena *arena) {
+    char target_canon[4096];
+    if (!realpath(target_file, target_canon)) return false;
+    char root_canon[4096];
+    if (realpath(root_file, root_canon) && strcmp(root_canon, target_canon) == 0) return true;
+
+    QudsSource src;
+    if (!quds_source_from_file(&src, root_file)) return false;
+    bool exported = false;
+    QudsDiagList scratch;
+    quds_diag_init(&scratch);
+    QudsTokenList toks;
+    QudsProgram rp;
+    memset(&rp, 0, sizeof(rp));
+    if (quds_lex(&src, arena, &scratch, &toks)) {
+        if (quds_parse(&toks, arena, &scratch, &rp)) {
+            for (size_t i = 0; i < rp.use_count && !exported; i++) {
+                if (!rp.uses[i].is_pub) continue;
+                char cand[1536], canon[4096];
+                if (resolve_module_path(root_file, rp.uses[i].path, NULL, 0, cand, sizeof(cand), NULL) &&
+                    realpath(cand, canon) && strcmp(canon, target_canon) == 0) {
+                    exported = true;
+                }
+            }
+        }
+        quds_token_list_free(&toks);
+    }
+    quds_diag_free(&scratch);
+    quds_source_free(&src);
+    return exported;
 }
 
 typedef struct LoadedSet {
@@ -430,11 +563,33 @@ static bool load_recursive(QudsProgram *root, uint32_t owner_mod_id,
     bool ok = true;
     for (size_t i = 0; i < use_count; i++) {
         char resolved[1536];
-        if (!resolve_module_path(importer_path, uses[i].path, deps, dep_count, resolved, sizeof(resolved))) {
+        ModResolveInfo rinfo;
+        if (!resolve_module_path(importer_path, uses[i].path, deps, dep_count, resolved, sizeof(resolved), &rinfo)) {
             quds_diag_errorf(diags, uses[i].span, "E270", "cannot find imported module '%.*s'",
                              (int)uses[i].path.len, uses[i].path.data);
             ok = false;
             continue;
+        }
+        if (rinfo.legacy_cwd) {
+            quds_diag_warnf(diags, uses[i].span, "W270",
+                            "module '%.*s' was found only relative to the current directory ('%s'); this fallback is "
+                            "deprecated and will be removed in the next release (declare it in [dependencies], use a "
+                            "path relative to the importing file, or set QUDS_HOME)",
+                            (int)uses[i].path.len, uses[i].path.data, resolved);
+        }
+        if (rinfo.dep_deep && rinfo.dep_index >= 0) {
+            const char *dname = deps[rinfo.dep_index].name;
+            char imp_root[4096], dep_canon[4096];
+            bool same_pkg = quds_package_root_of(importer_path, imp_root, sizeof(imp_root)) &&
+                            realpath(deps[rinfo.dep_index].path, dep_canon) && strcmp(imp_root, dep_canon) == 0;
+            if (!same_pkg && (!rinfo.dep_root_file[0] || !pkg_root_exports(rinfo.dep_root_file, resolved, arena))) {
+                quds_diag_errorf(diags, uses[i].span, "E276",
+                                 "module '%.*s' is private to package '%s'; only modules re-exported by its root "
+                                 "file with 'public use ...' can be imported from other packages",
+                                 (int)uses[i].path.len, uses[i].path.data, dname);
+                ok = false;
+                continue;
+            }
         }
         int existing_id = loaded_find(loaded, resolved);
         if (existing_id >= 0) {

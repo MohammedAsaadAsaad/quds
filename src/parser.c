@@ -3229,6 +3229,11 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
         skip_newlines(p);
         if (check(p, TOK_EOF) || (stop_at_dedent && check(p, TOK_DEDENT))) break;
 
+        bool use_is_pub = false;
+        if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "public") && peek(p, 1)->kind == TOK_KW_USE) {
+            advance(p);
+            use_is_pub = true;
+        }
         if (check(p, TOK_KW_USE)) {
             QudsSpan ustart = cur(p)->span;
             advance(p);
@@ -3277,6 +3282,7 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
             uses[ucount].alias = ualias;
             uses[ucount].target_mod_id = 0;
             uses[ucount].span = ustart;
+            uses[ucount].is_pub = use_is_pub;
             ucount++;
             continue;
         }

@@ -519,7 +519,16 @@ static int run_single_test_file(const char *file_path, const QudsDriverOptions *
         }
     } else {
         char tmp_path[512];
-        snprintf(tmp_path, sizeof(tmp_path), "/tmp/quds_test_runner_%ld.quds", (long)getpid());
+        /* Place the runner next to the test file so imports and package-root
+         * asset paths resolve exactly as they do for the test itself. */
+        const char *slash = strrchr(file_path, '/');
+        int dir_len = slash ? (int)(slash - file_path) : 0;
+        if (slash) {
+            snprintf(tmp_path, sizeof(tmp_path), "%.*s/.quds_test_runner_%ld.quds",
+                     dir_len, file_path, (long)getpid());
+        } else {
+            snprintf(tmp_path, sizeof(tmp_path), ".quds_test_runner_%ld.quds", (long)getpid());
+        }
         if (!write_str_file(tmp_path, runner.data)) {
             (*failed_out)++;
             rc = 1;

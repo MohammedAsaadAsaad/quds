@@ -935,6 +935,7 @@ typedef struct QudsUseDecl {
     QudsStrView alias;      /* optional: `use foo/bar as bar` */
     uint32_t target_mod_id; /* populated by module loader */
     QudsSpan span;
+    bool is_pub;            /* `public use sub`: re-export `pkg/sub` to other packages */
 } QudsUseDecl;
 
 typedef struct QudsModuleInfo {
