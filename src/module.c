@@ -216,12 +216,18 @@ static void tag_module_decls(QudsProgram *mprog, uint32_t mod_id, QudsArena *are
         for (size_t m = 0; m < mprog->vclasses[i]->method_count; m++) {
             mprog->vclasses[i]->methods[m]->mod_id = mod_id;
         }
+        for (size_t c = 0; c < mprog->vclasses[i]->cast_count; c++) {
+            mprog->vclasses[i]->casts[c]->mod_id = mod_id;
+        }
     }
     for (size_t i = 0; i < mprog->iface_count; i++) mprog->interfaces[i]->mod_id = mod_id;
     for (size_t i = 0; i < mprog->class_count; i++) {
         mprog->classes[i]->mod_id = mod_id;
         for (size_t m = 0; m < mprog->classes[i]->method_count; m++) {
             mprog->classes[i]->methods[m]->mod_id = mod_id;
+        }
+        for (size_t c = 0; c < mprog->classes[i]->cast_count; c++) {
+            mprog->classes[i]->casts[c]->mod_id = mod_id;
         }
     }
     for (size_t i = 0; i < mprog->sealed_count; i++) mprog->sealeds[i]->mod_id = mod_id;

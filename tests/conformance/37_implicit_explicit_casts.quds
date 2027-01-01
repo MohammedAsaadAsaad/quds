@@ -1,0 +1,111 @@
+# Conformance 37: Range-checked numeric literals, lossless widening,
+# and user-defined implicit/explicit cast inside value class and class.
+
+public value class Color:
+  rgba: u32 = 0
+
+  @noalloc
+  public implicit cast(source: u32) -> Color = Color(rgba: source)
+
+  @noalloc
+  public explicit cast(source: Color) -> u32 = source.rgba
+
+  public explicit cast(source: Color) -> String:
+    return "Color({source.rgba})"
+
+public class Box:
+  public value: int = 0
+  public label: String = "box"
+
+  public implicit cast(source: int) -> Box:
+    return Box(value: source, label: "from_int_{source}")
+
+  public implicit cast(source: String) -> Box:
+    return Box(value: source.byteLength, label: source)
+
+  public explicit cast(source: Box) -> int = source.value
+
+  public explicit cast(source: Box) -> String = source.label
+
+public value class Wrap<T>:
+  inner: T
+
+  public implicit cast(source: T) -> Wrap<T> = Wrap<T>(inner: source)
+  public explicit cast(source: Wrap<T>) -> T = source.inner
+
+@noalloc
+take_port(port: u16, val: u8) -> u32:
+  a: u32 = port
+  b: u32 = val
+  return (a << 8) | b
+
+@noalloc
+accept_color(c: Color) -> u32:
+  return c to u32
+
+@noalloc
+make_color(v: u32) -> Color:
+  return v
+
+accept_box(b: Box) -> int:
+  return b to int
+
+main() -> int:
+  # 1. Range-checked numeric literals without `to`
+  x: u32 = 1024
+  b_max: u8 = 255
+  s_min: i8 = -128
+  s_max: i8 = 127
+  mask: u32 = 1 << 4
+  f_single: f32 = 2.5
+  f_wide: f64 = f_single
+
+  # 2. Lossless numeric widening (u8 -> u16 -> u32 -> u64, u8 -> i64, i8 -> i64)
+  w_u16: u16 = b_max
+  w_u32: u32 = w_u16
+  w_u64: u64 = w_u32
+  w_i64: i64 = s_min
+  mixed_u32: u32 = 1 + x
+  mixed_i64: i64 = b_max + 300
+  port_res = take_port(0x3F8, 0x0A)
+
+  # 3. value class implicit & explicit cast (including literal -> u32 -> Color)
+  c1: Color = 0xFF00AAFF
+  c2 = make_color(0x11223344)
+  c3 = 0x1234 to Color
+  c_raw: u32 = accept_color(0x00FF00FF)
+  c_str: String = c3 to String
+
+  # 4. heap class implicit & explicit cast with ARC & owned temporaries
+  bx1: Box = 42
+  bx2: Box = "quds_heap_cast_string_0123456789"
+  bx_from_call = accept_box(77)
+  bx_temp_str = accept_box("temp_" + "allocated_heap_string_987654321")
+  bx_to_int: int = bx1 to int
+  bx_to_str: String = bx2 to String
+
+  # 5. Generic value class implicit & explicit cast
+  w_int: Wrap<int> = 99
+  unwrapped: int = w_int to int
+
+  print(x)
+  print(b_max)
+  print(s_min)
+  print(s_max)
+  print(mask)
+  print(f_wide)
+  print(w_u64)
+  print(w_i64)
+  print(mixed_u32)
+  print(mixed_i64)
+  print(port_res)
+  print(c1 to u32)
+  print(c2 to u32)
+  print(c_raw)
+  print(c_str)
+  print(bx_to_int)
+  print(bx_to_str)
+  print(bx_from_call)
+  print(bx_temp_str)
+  print(unwrapped)
+  return 0

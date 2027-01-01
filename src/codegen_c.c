@@ -474,6 +474,9 @@ static bool is_owned_temp_expr(const QudsExpr *e) {
         case EXPR_COALESCE:
         case EXPR_TRY_ELSE:
             return true;
+        case EXPR_CAST:
+            return e->as.cast.resolved_cast_fn != NULL ||
+                   (e->type.kind == TY_STRING && e->as.cast.expr && e->as.cast.expr->type.kind != TY_STRING);
         default:
             return false;
     }
@@ -796,7 +799,13 @@ static void hoist_exprs(Emitter *em, const QudsExpr *e) {
                 record_hoisted(em, e, tid, false);
             }
             break;
-        case EXPR_CAST: hoist_exprs(em, e->as.cast.expr); break;
+        case EXPR_CAST:
+            hoist_exprs(em, e->as.cast.expr);
+            if (e->as.cast.resolved_cast_fn && e->as.cast.resolved_cast_fn->param_count == 1 &&
+                !e->as.cast.resolved_cast_fn->params[0].is_take) {
+                hoist_temp_owned(em, e->as.cast.expr);
+            }
+            break;
         case EXPR_FIELD:
             if (!e->as.field.resolved_const) {
                 hoist_exprs(em, e->as.field.object);
@@ -1380,6 +1389,17 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             }
             break;
         case EXPR_UNARY:
+            if (e->as.unary.op == UNOP_NEG && e->as.unary.operand && e->as.unary.operand->kind == EXPR_INT) {
+                uint64_t uv = (uint64_t)e->as.unary.operand->as.int_val;
+                if (e->type.kind == TY_I64 || e->type.kind == TY_ISIZE) {
+                    if (uv == 9223372036854775808ULL) quds_buf_append(em->out, "INT64_MIN");
+                    else quds_buf_appendf(em->out, "INT64_C(-%" PRIu64 ")", uv);
+                } else {
+                    quds_buf_append(em->out, "(("); emit_c_type(em, e->type);
+                    quds_buf_appendf(em->out, ")(-INT64_C(%" PRIu64 ")))", uv);
+                }
+                break;
+            }
             quds_buf_push_char(em->out, '(');
             switch (e->as.unary.op) {
                 case UNOP_NEG: quds_buf_push_char(em->out, '-'); break;
@@ -1459,7 +1479,17 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
             break;
         }
         case EXPR_CAST:
-            if (e->type.kind == TY_STRING) emit_to_string_expr(em, e->as.cast.expr);
+            if (e->as.cast.resolved_cast_fn) {
+                const QudsFuncDecl *cf = e->as.cast.resolved_cast_fn;
+                QudsStrView fn_name = cf->mangled_name.len ? cf->mangled_name : cf->name;
+                quds_buf_appendf(em->out, "quds_fn_%.*s(", (int)fn_name.len, fn_name.data);
+                if (cf->params[0].is_take) {
+                    emit_expr_owned(em, e->as.cast.expr, cf->params[0].type_ref.resolved);
+                } else {
+                    emit_expr_as(em, e->as.cast.expr, cf->params[0].type_ref.resolved);
+                }
+                quds_buf_push_char(em->out, ')');
+            } else if (e->type.kind == TY_STRING) emit_to_string_expr(em, e->as.cast.expr);
             else if (e->type.kind == TY_CFN || e->as.cast.expr->type.kind == TY_CFN ||
                      (e->type.kind == TY_PTR && quds_type_is_int(e->as.cast.expr->type)) ||
                      (quds_type_is_int(e->type) && e->as.cast.expr->type.kind == TY_PTR)) {
@@ -4285,6 +4315,7 @@ static void reach_walk_expr(ReachSet *rs, const QudsExpr *e) {
             break;
         case EXPR_CAST:
             reach_walk_expr(rs, e->as.cast.expr);
+            if (e->as.cast.resolved_cast_fn) reach_mark_func(rs, e->as.cast.resolved_cast_fn);
             break;
         case EXPR_CALL:
             reach_walk_expr(rs, e->as.call.callee);
@@ -4762,21 +4793,33 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     }
     if (prog->const_count > 0) quds_buf_push_char(out_c, '\n');
 
-    /* 8. Forward declarations for reachable concrete methods & functions */
+    /* 8. Forward declarations for reachable concrete methods, casts & functions */
     for (size_t i = 0; i < prog->vclass_count; i++) {
         if (prog->vclasses[i]->type_param_count != 0) continue;
+        for (size_t c = 0; c < prog->vclasses[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->vclasses[i]->casts[c])) continue;
+            emit_func_signature(&em, prog->vclasses[i]->casts[c]); quds_buf_append(out_c, ";\n");
+        }
         for (size_t m = 0; m < prog->vclasses[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->vclasses[i]->methods[m])) continue;
             emit_func_signature(&em, prog->vclasses[i]->methods[m]); quds_buf_append(out_c, ";\n");
         }
     }
     for (size_t i = 0; i < prog->mono_vclass_count; i++) {
+        for (size_t c = 0; c < prog->mono_vclasses[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->mono_vclasses[i]->casts[c])) continue;
+            emit_func_signature(&em, prog->mono_vclasses[i]->casts[c]); quds_buf_append(out_c, ";\n");
+        }
         for (size_t m = 0; m < prog->mono_vclasses[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->mono_vclasses[i]->methods[m])) continue;
             emit_func_signature(&em, prog->mono_vclasses[i]->methods[m]); quds_buf_append(out_c, ";\n");
         }
     }
     for (size_t i = 0; i < prog->class_count; i++) {
+        for (size_t c = 0; c < prog->classes[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->classes[i]->casts[c])) continue;
+            emit_func_signature(&em, prog->classes[i]->casts[c]); quds_buf_append(out_c, ";\n");
+        }
         for (size_t m = 0; m < prog->classes[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->classes[i]->methods[m])) continue;
             emit_func_signature(&em, prog->classes[i]->methods[m]); quds_buf_append(out_c, ";\n");
@@ -4800,21 +4843,33 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
         emit_lambda_def(&em, prog->lambdas[i]);
     }
 
-    /* 10. Reachable method & function bodies (tree-shaken) */
+    /* 10. Reachable method, cast & function bodies (tree-shaken) */
     for (size_t i = 0; i < prog->vclass_count; i++) {
         if (prog->vclasses[i]->type_param_count != 0) continue;
+        for (size_t c = 0; c < prog->vclasses[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->vclasses[i]->casts[c])) continue;
+            emit_func_def(&em, prog->vclasses[i]->casts[c]);
+        }
         for (size_t m = 0; m < prog->vclasses[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->vclasses[i]->methods[m])) continue;
             emit_func_def(&em, prog->vclasses[i]->methods[m]);
         }
     }
     for (size_t i = 0; i < prog->mono_vclass_count; i++) {
+        for (size_t c = 0; c < prog->mono_vclasses[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->mono_vclasses[i]->casts[c])) continue;
+            emit_func_def(&em, prog->mono_vclasses[i]->casts[c]);
+        }
         for (size_t m = 0; m < prog->mono_vclasses[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->mono_vclasses[i]->methods[m])) continue;
             emit_func_def(&em, prog->mono_vclasses[i]->methods[m]);
         }
     }
     for (size_t i = 0; i < prog->class_count; i++) {
+        for (size_t c = 0; c < prog->classes[i]->cast_count; c++) {
+            if (!reach_has_func(&reach, prog->classes[i]->casts[c])) continue;
+            emit_func_def(&em, prog->classes[i]->casts[c]);
+        }
         for (size_t m = 0; m < prog->classes[i]->method_count; m++) {
             if (!reach_has_func(&reach, prog->classes[i]->methods[m])) continue;
             emit_func_def(&em, prog->classes[i]->methods[m]);

@@ -444,6 +444,7 @@ struct QudsExpr {
         struct {
             QudsExpr *expr;
             QudsTypeRef target;
+            QudsFuncDecl *resolved_cast_fn;
         } cast;
         struct {
             QudsExpr *callee;
@@ -724,6 +725,10 @@ struct QudsFuncDecl {
     QudsBlock block_body;
     QudsValueClassDecl *owner_vclass;
     QudsClassDecl *owner_class;
+    bool is_cast;
+    bool is_implicit_cast;
+    QudsValueClassDecl *cast_owner_vclass;
+    QudsClassDecl *cast_owner_class;
     uint32_t self_sym_id;
     uint32_t *param_sym_ids;
     QudsSpan span;
@@ -738,6 +743,8 @@ struct QudsValueClassDecl {
     size_t field_count;
     QudsFuncDecl **methods;
     size_t method_count;
+    QudsFuncDecl **casts;
+    size_t cast_count;
     bool is_packed;
     bool is_union;
     bool is_pub;
@@ -770,6 +777,8 @@ struct QudsClassDecl {
     size_t field_count;
     QudsFuncDecl **methods;
     size_t method_count;
+    QudsFuncDecl **casts;
+    size_t cast_count;
     bool is_cyclic; /* computed statically by Sema acyclicity pass */
     bool is_pub;
     bool is_private;

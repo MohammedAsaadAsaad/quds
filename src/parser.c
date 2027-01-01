@@ -1668,6 +1668,8 @@ static QudsValueClassDecl *parse_value_class(Parser *p, bool is_union) {
     size_t fcount = 0, fcap = 0;
     QudsFuncDecl **methods = NULL;
     size_t mcount = 0, mcap = 0;
+    QudsFuncDecl **casts = NULL;
+    size_t ccount = 0, ccap = 0;
 
     while (!check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
         skip_newlines(p);
@@ -1697,7 +1699,29 @@ static QudsValueClassDecl *parse_value_class(Parser *p, bool is_union) {
             }
             break;
         }
-        if (is_member_name_tok(cur(p)->kind) && (peek(p, 1)->kind == TOK_LPAREN || peek(p, 1)->kind == TOK_LT)) {
+        bool is_imp_cast = check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "implicit") &&
+                           peek(p, 1)->kind == TOK_IDENT && quds_sv_eq_cstr(peek(p, 1)->lexeme, "cast") &&
+                           peek(p, 2)->kind == TOK_LPAREN;
+        bool is_exp_cast = check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "explicit") &&
+                           peek(p, 1)->kind == TOK_IDENT && quds_sv_eq_cstr(peek(p, 1)->lexeme, "cast") &&
+                           peek(p, 2)->kind == TOK_LPAREN;
+        if (is_imp_cast || is_exp_cast) {
+            advance(p); /* consume 'implicit' / 'explicit' */
+            QudsFuncDecl *cf = parse_func_decl(p, NULL, NULL, m_noalloc, false, false);
+            cf->is_pub = m_pub;
+            cf->is_private = m_priv;
+            cf->is_cast = true;
+            cf->is_implicit_cast = is_imp_cast;
+            cf->cast_owner_vclass = vc;
+            if (ccount >= ccap) {
+                size_t nc = ccap ? ccap * 2 : 4;
+                QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsFuncDecl *, nc);
+                if (ccount > 0) memcpy(next, casts, sizeof(QudsFuncDecl *) * ccount);
+                casts = next;
+                ccap = nc;
+            }
+            casts[ccount++] = cf;
+        } else if (is_member_name_tok(cur(p)->kind) && (peek(p, 1)->kind == TOK_LPAREN || peek(p, 1)->kind == TOK_LT)) {
             QudsFuncDecl *m = parse_func_decl(p, vc, NULL, m_noalloc, false, false);
             m->is_pub = m_pub;
             m->is_private = m_priv;
@@ -1732,7 +1756,7 @@ static QudsValueClassDecl *parse_value_class(Parser *p, bool is_union) {
             fields[fcount++] = fd;
         } else {
             quds_diag_errorf(p->diags, cur(p)->span, "E110",
-                             "expected field or method declaration inside value class '%s'", vc->name.data);
+                             "expected field, method, or cast declaration inside value class '%s'", vc->name.data);
             sync_to_newline(p);
         }
     }
@@ -1742,6 +1766,8 @@ static QudsValueClassDecl *parse_value_class(Parser *p, bool is_union) {
     vc->field_count = fcount;
     vc->methods = methods;
     vc->method_count = mcount;
+    vc->casts = casts;
+    vc->cast_count = ccount;
     return vc;
 }
 
@@ -1859,6 +1885,8 @@ static QudsClassDecl *parse_heap_class(Parser *p) {
     size_t fcount = 0, fcap = 0;
     QudsFuncDecl **methods = NULL;
     size_t mcount = 0, mcap = 0;
+    QudsFuncDecl **casts = NULL;
+    size_t ccount = 0, ccap = 0;
 
     while (!check(p, TOK_EOF) && !check(p, TOK_DEDENT)) {
         skip_newlines(p);
@@ -1890,7 +1918,31 @@ static QudsClassDecl *parse_heap_class(Parser *p) {
         }
         bool is_weak = match(p, TOK_KW_WEAK);
         bool is_var = match(p, TOK_KW_VAR);
-        if (!is_weak && !is_var && is_member_name_tok(cur(p)->kind) && peek(p, 1)->kind == TOK_LPAREN) {
+        bool is_imp_cast = !is_weak && !is_var &&
+                           check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "implicit") &&
+                           peek(p, 1)->kind == TOK_IDENT && quds_sv_eq_cstr(peek(p, 1)->lexeme, "cast") &&
+                           peek(p, 2)->kind == TOK_LPAREN;
+        bool is_exp_cast = !is_weak && !is_var &&
+                           check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "explicit") &&
+                           peek(p, 1)->kind == TOK_IDENT && quds_sv_eq_cstr(peek(p, 1)->lexeme, "cast") &&
+                           peek(p, 2)->kind == TOK_LPAREN;
+        if (is_imp_cast || is_exp_cast) {
+            advance(p); /* consume 'implicit' / 'explicit' */
+            QudsFuncDecl *cf = parse_func_decl(p, NULL, NULL, m_noalloc, false, false);
+            cf->is_pub = m_pub;
+            cf->is_private = m_priv;
+            cf->is_cast = true;
+            cf->is_implicit_cast = is_imp_cast;
+            cf->cast_owner_class = cls;
+            if (ccount >= ccap) {
+                size_t nc = ccap ? ccap * 2 : 4;
+                QudsFuncDecl **next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsFuncDecl *, nc);
+                if (ccount > 0) memcpy(next, casts, sizeof(QudsFuncDecl *) * ccount);
+                casts = next;
+                ccap = nc;
+            }
+            casts[ccount++] = cf;
+        } else if (!is_weak && !is_var && is_member_name_tok(cur(p)->kind) && peek(p, 1)->kind == TOK_LPAREN) {
             QudsFuncDecl *m = parse_func_decl(p, NULL, cls, m_noalloc, false, false);
             m->is_pub = m_pub;
             m->is_private = m_priv;
@@ -1927,7 +1979,7 @@ static QudsClassDecl *parse_heap_class(Parser *p) {
             fields[fcount++] = fd;
         } else {
             quds_diag_errorf(p->diags, cur(p)->span, "E110",
-                             "expected field or method inside class '%s'", cls->name.data);
+                             "expected field, method, or cast inside class '%s'", cls->name.data);
             sync_to_newline(p);
         }
     }
@@ -1937,6 +1989,8 @@ static QudsClassDecl *parse_heap_class(Parser *p) {
     cls->field_count = fcount;
     cls->methods = methods;
     cls->method_count = mcount;
+    cls->casts = casts;
+    cls->cast_count = ccount;
     return cls;
 }
 

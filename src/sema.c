@@ -725,6 +725,61 @@ static QudsType resolve_type_ref(Sema *s, QudsTypeRef *tr);
 static void check_func_body(Sema *s, QudsFuncDecl *fn);
 static void check_func_param_defaults(Sema *s, QudsFuncDecl *fn);
 
+static void resolve_and_validate_casts(Sema *s, QudsType owner_t, const char *prefix,
+                                       QudsStrView owner_name, uint32_t owner_mod,
+                                       QudsFuncDecl **casts, size_t cast_count) {
+    for (size_t c = 0; c < cast_count; c++) {
+        QudsFuncDecl *cf = casts[c];
+        cf->mod_id = owner_mod;
+        for (size_t p = 0; p < cf->param_count; p++) resolve_type_ref(s, &cf->params[p].type_ref);
+        if (cf->has_return_type) cf->resolved_return_type = resolve_type_ref(s, &cf->return_type_ref);
+        else cf->resolved_return_type = quds_type_primitive(TY_ERROR);
+
+        char mbuf[256];
+        int mn = snprintf(mbuf, sizeof(mbuf), "%s_m%u_%.*s_%zu", prefix, owner_mod,
+                          (int)owner_name.len, owner_name.data, c);
+        if (mn > 0) cf->mangled_name = quds_sv_from_cstr(quds_arena_strdup(s->arena, mbuf, (size_t)mn));
+
+        if (cf->param_count != 1) {
+            quds_diag_errorf(s->diags, cf->span, "E207",
+                             "%s cast must declare exactly 1 source parameter",
+                             cf->is_implicit_cast ? "implicit" : "explicit");
+            continue;
+        }
+        if (!cf->has_return_type) {
+            quds_diag_errorf(s->diags, cf->span, "E207",
+                             "%s cast requires an explicit target return type ('-> Target')",
+                             cf->is_implicit_cast ? "implicit" : "explicit");
+            continue;
+        }
+        QudsType src_t = cf->params[0].type_ref.resolved;
+        QudsType dst_t = cf->resolved_return_type;
+        if (src_t.kind == TY_ERROR || dst_t.kind == TY_ERROR) continue;
+        if (quds_type_eq(src_t, dst_t)) {
+            quds_diag_errorf(s->diags, cf->span, "E207",
+                             "cast cannot convert type '%s' to itself", quds_type_name(src_t));
+            continue;
+        }
+        if (!quds_type_eq(src_t, owner_t) && !quds_type_eq(dst_t, owner_t)) {
+            quds_diag_errorf(s->diags, cf->span, "E207",
+                             "cast declared inside '%s' must convert from or to '%s'",
+                             quds_type_name(owner_t), quds_type_name(owner_t));
+            continue;
+        }
+        for (size_t prev = 0; prev < c; prev++) {
+            QudsFuncDecl *pf = casts[prev];
+            if (pf->param_count == 1 &&
+                quds_type_eq(pf->params[0].type_ref.resolved, src_t) &&
+                quds_type_eq(pf->resolved_return_type, dst_t)) {
+                quds_diag_errorf(s->diags, cf->span, "E242",
+                                 "duplicate cast from '%s' to '%s' on '%s'",
+                                 quds_type_name(src_t), quds_type_name(dst_t), quds_type_name(owner_t));
+                break;
+            }
+        }
+    }
+}
+
 static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
                                               const QudsType *args, size_t arg_count, QudsSpan span) {
     if (arg_count != tmpl->type_param_count) {
@@ -750,6 +805,7 @@ static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
     QudsValueClassDecl *spec = QUDS_ARENA_NEW(s->arena, QudsValueClassDecl);
     spec->name = tmpl->name;
     spec->mangled_name = mangled;
+    spec->mod_id = tmpl->mod_id;
     spec->span = tmpl->span;
     spec->field_count = tmpl->field_count;
     spec->fields = QUDS_ARENA_NEW_ARRAY(s->arena, QudsFieldDecl, tmpl->field_count ? tmpl->field_count : 1);
@@ -762,6 +818,12 @@ static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
     spec->methods = QUDS_ARENA_NEW_ARRAY(s->arena, QudsFuncDecl *, tmpl->method_count ? tmpl->method_count : 1);
     for (size_t m = 0; m < tmpl->method_count; m++) {
         spec->methods[m] = clone_func(s->arena, tmpl->methods[m], spec);
+    }
+    spec->cast_count = tmpl->cast_count;
+    spec->casts = QUDS_ARENA_NEW_ARRAY(s->arena, QudsFuncDecl *, tmpl->cast_count ? tmpl->cast_count : 1);
+    for (size_t c = 0; c < tmpl->cast_count; c++) {
+        spec->casts[c] = clone_func(s->arena, tmpl->casts[c], NULL);
+        spec->casts[c]->cast_owner_vclass = spec;
     }
 
     if (s->prog->mono_vclass_count >= s->prog->mono_vclass_cap) {
@@ -785,6 +847,11 @@ static QudsValueClassDecl *instantiate_vclass(Sema *s, QudsValueClassDecl *tmpl,
     s->type_env.count = arg_count;
 
     for (size_t f = 0; f < spec->field_count; f++) resolve_type_ref(s, &spec->fields[f].type_ref);
+    resolve_and_validate_casts(s, quds_type_vclass(spec), "cast_vc", spec->mangled_name, spec->mod_id,
+                               spec->casts, spec->cast_count);
+    for (size_t c = 0; c < spec->cast_count; c++) {
+        check_func_body(s, spec->casts[c]);
+    }
     for (size_t m = 0; m < spec->method_count; m++) {
         QudsFuncDecl *fn = spec->methods[m];
         for (size_t p = 0; p < fn->param_count; p++) resolve_type_ref(s, &fn->params[p].type_ref);
@@ -1170,7 +1237,7 @@ static bool is_const_expr(const QudsExpr *e) {
             return e->as.field.resolved_const != NULL && !e->as.field.resolved_const->is_static_var;
         case EXPR_UNARY: return is_const_expr(e->as.unary.operand);
         case EXPR_BINARY: return is_const_expr(e->as.binary.left) && is_const_expr(e->as.binary.right);
-        case EXPR_CAST: return is_const_expr(e->as.cast.expr);
+        case EXPR_CAST: return !e->as.cast.resolved_cast_fn && is_const_expr(e->as.cast.expr);
         case EXPR_LIST_LIT:
             if (e->type.kind != TY_ARRAY) return false;
             for (size_t i = 0; i < e->as.list_lit.count; i++) {
@@ -1193,7 +1260,7 @@ static bool is_static_init_expr(const QudsExpr *e) {
             return e->as.field.resolved_const != NULL && !e->as.field.resolved_const->is_static_var;
         case EXPR_UNARY: return is_static_init_expr(e->as.unary.operand);
         case EXPR_BINARY: return is_static_init_expr(e->as.binary.left) && is_static_init_expr(e->as.binary.right);
-        case EXPR_CAST: return is_static_init_expr(e->as.cast.expr);
+        case EXPR_CAST: return !e->as.cast.resolved_cast_fn && is_static_init_expr(e->as.cast.expr);
         case EXPR_ARRAY_REPEAT:
             return is_static_init_expr(e->as.array_repeat.value);
         case EXPR_LIST_LIT:
@@ -1215,7 +1282,231 @@ static bool is_static_init_expr(const QudsExpr *e) {
     }
 }
 
-static bool check_assignable(QudsExpr *expr, QudsType target) {
+static bool is_numeric_literal_expr(const QudsExpr *e) {
+    if (!e) return false;
+    if (e->kind == EXPR_INT || e->kind == EXPR_FLOAT) return true;
+    if (e->kind == EXPR_UNARY && e->as.unary.op == UNOP_NEG && e->as.unary.operand) {
+        return e->as.unary.operand->kind == EXPR_INT || e->as.unary.operand->kind == EXPR_FLOAT;
+    }
+    return false;
+}
+
+static bool int_literal_fits_type(uint64_t uv, bool is_neg, QudsType target) {
+    if (!is_neg) {
+        switch (target.kind) {
+            case TY_U8:    return uv <= 255ULL;
+            case TY_U16:   return uv <= 65535ULL;
+            case TY_U32:
+            case TY_C_UINT: return uv <= 4294967295ULL;
+            case TY_U64:
+            case TY_USIZE:
+            case TY_C_ULONG: return true;
+            case TY_I8:    return uv <= 127ULL;
+            case TY_I16:   return uv <= 32767ULL;
+            case TY_I32:
+            case TY_C_INT: return uv <= 2147483647ULL;
+            case TY_I64:
+            case TY_ISIZE:
+            case TY_C_LONG: return true;
+            default:       return false;
+        }
+    } else {
+        switch (target.kind) {
+            case TY_U8:
+            case TY_U16:
+            case TY_U32:
+            case TY_C_UINT:
+            case TY_U64:
+            case TY_USIZE:
+            case TY_C_ULONG: return uv == 0ULL;
+            case TY_I8:    return uv <= 128ULL;
+            case TY_I16:   return uv <= 32768ULL;
+            case TY_I32:
+            case TY_C_INT: return uv <= 2147483648ULL;
+            case TY_I64:
+            case TY_ISIZE:
+            case TY_C_LONG: return uv <= 9223372036854775808ULL;
+            default:       return false;
+        }
+    }
+}
+
+static bool try_adapt_literal(QudsExpr *expr, QudsType target) {
+    if (!expr) return false;
+    if (expr->kind == EXPR_INT && quds_type_is_int(target)) {
+        if (!int_literal_fits_type((uint64_t)expr->as.int_val, false, target)) return false;
+        expr->type = target;
+        return true;
+    }
+    if (expr->kind == EXPR_FLOAT && quds_type_is_float(target)) {
+        expr->type = target;
+        return true;
+    }
+    if (expr->kind == EXPR_UNARY && expr->as.unary.op == UNOP_NEG && expr->as.unary.operand) {
+        if (expr->as.unary.operand->kind == EXPR_INT && quds_type_is_int(target)) {
+            if (!int_literal_fits_type((uint64_t)expr->as.unary.operand->as.int_val, true, target)) return false;
+            expr->as.unary.operand->type = target;
+            expr->type = target;
+            return true;
+        }
+        if (expr->as.unary.operand->kind == EXPR_FLOAT && quds_type_is_float(target)) {
+            expr->as.unary.operand->type = target;
+            expr->type = target;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_lossless_numeric_widening(QudsType src, QudsType dst) {
+    if (quds_type_eq(src, dst)) return false;
+    switch (src.kind) {
+        case TY_I8:
+            return dst.kind == TY_I16 || dst.kind == TY_I32 || dst.kind == TY_C_INT || dst.kind == TY_I64 || dst.kind == TY_ISIZE;
+        case TY_I16:
+            return dst.kind == TY_I32 || dst.kind == TY_C_INT || dst.kind == TY_I64 || dst.kind == TY_ISIZE;
+        case TY_I32:
+        case TY_C_INT:
+            return dst.kind == TY_I64 || dst.kind == TY_ISIZE;
+        case TY_U8:
+            return dst.kind == TY_U16 || dst.kind == TY_U32 || dst.kind == TY_C_UINT || dst.kind == TY_U64 || dst.kind == TY_USIZE ||
+                   dst.kind == TY_I16 || dst.kind == TY_I32 || dst.kind == TY_C_INT || dst.kind == TY_I64 || dst.kind == TY_ISIZE;
+        case TY_U16:
+            return dst.kind == TY_U32 || dst.kind == TY_C_UINT || dst.kind == TY_U64 || dst.kind == TY_USIZE ||
+                   dst.kind == TY_I32 || dst.kind == TY_C_INT || dst.kind == TY_I64 || dst.kind == TY_ISIZE;
+        case TY_U32:
+        case TY_C_UINT:
+            return dst.kind == TY_U64 || dst.kind == TY_USIZE ||
+                   dst.kind == TY_I64 || dst.kind == TY_ISIZE;
+        case TY_F32:
+            return dst.kind == TY_F64;
+        default:
+            return false;
+    }
+}
+
+static void wrap_expr_with_cast(Sema *s, QudsExpr *expr, QudsType target, QudsFuncDecl *cast_fn) {
+    QudsExpr *inner = QUDS_ARENA_NEW(s->arena, QudsExpr);
+    *inner = *expr;
+    QudsSpan sp = expr->span;
+    memset(expr, 0, sizeof(*expr));
+    expr->kind = EXPR_CAST;
+    expr->span = sp;
+    expr->type = target;
+    expr->as.cast.expr = inner;
+    expr->as.cast.resolved_cast_fn = cast_fn;
+}
+
+static bool cast_is_accessible(Sema *s, const QudsFuncDecl *cf) {
+    if (!cf || !cf->is_cast) return false;
+    if (cf->mod_id == sema_cur_mod(s)) return true;
+    if (cf->is_private) return false;
+    return true;
+}
+
+static bool cast_matches_src(const QudsExpr *expr, QudsType src_t, QudsType param_t, bool *used_literal_adapt) {
+    *used_literal_adapt = false;
+    if (quds_type_eq(src_t, param_t)) return true;
+    if (expr && is_numeric_literal_expr(expr)) {
+        if (expr->kind == EXPR_INT && quds_type_is_int(param_t)) {
+            if (int_literal_fits_type((uint64_t)expr->as.int_val, false, param_t)) {
+                *used_literal_adapt = true;
+                return true;
+            }
+        } else if (expr->kind == EXPR_FLOAT && quds_type_is_float(param_t)) {
+            *used_literal_adapt = true;
+            return true;
+        } else if (expr->kind == EXPR_UNARY && expr->as.unary.op == UNOP_NEG && expr->as.unary.operand) {
+            if (expr->as.unary.operand->kind == EXPR_INT && quds_type_is_int(param_t) &&
+                int_literal_fits_type((uint64_t)expr->as.unary.operand->as.int_val, true, param_t)) {
+                *used_literal_adapt = true;
+                return true;
+            }
+            if (expr->as.unary.operand->kind == EXPR_FLOAT && quds_type_is_float(param_t)) {
+                *used_literal_adapt = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void collect_user_casts_on_type(Sema *s, QudsType owner_t, const QudsExpr *expr,
+                                       QudsType src_t, QudsType dst_t, bool allow_explicit,
+                                       QudsFuncDecl **exact_match, int *exact_count,
+                                       QudsFuncDecl **lit_match, int *lit_count) {
+    if (owner_t.kind == TY_VALUE_CLASS && owner_t.vclass) {
+        QudsValueClassDecl *vc = owner_t.vclass;
+        for (size_t i = 0; i < vc->cast_count; i++) {
+            QudsFuncDecl *cf = vc->casts[i];
+            if (!cf || cf->param_count != 1) continue;
+            if (!allow_explicit && !cf->is_implicit_cast) continue;
+            if (!cast_is_accessible(s, cf)) continue;
+            if (!quds_type_eq(cf->resolved_return_type, dst_t)) continue;
+            bool used_lit = false;
+            if (!cast_matches_src(expr, src_t, cf->params[0].type_ref.resolved, &used_lit)) continue;
+            if (!used_lit) {
+                if (*exact_match != cf) { *exact_match = cf; (*exact_count)++; }
+            } else {
+                if (*lit_match != cf) { *lit_match = cf; (*lit_count)++; }
+            }
+        }
+    } else if (owner_t.kind == TY_CLASS && owner_t.cls) {
+        for (QudsClassDecl *cls = owner_t.cls; cls != NULL; cls = cls->base_class) {
+            for (size_t i = 0; i < cls->cast_count; i++) {
+                QudsFuncDecl *cf = cls->casts[i];
+                if (!cf || cf->param_count != 1) continue;
+                if (!allow_explicit && !cf->is_implicit_cast) continue;
+                if (!cast_is_accessible(s, cf)) continue;
+                if (!quds_type_eq(cf->resolved_return_type, dst_t)) continue;
+                bool used_lit = false;
+                if (!cast_matches_src(expr, src_t, cf->params[0].type_ref.resolved, &used_lit)) continue;
+                if (!used_lit) {
+                    if (*exact_match != cf) { *exact_match = cf; (*exact_count)++; }
+                } else {
+                    if (*lit_match != cf) { *lit_match = cf; (*lit_count)++; }
+                }
+            }
+        }
+    }
+}
+
+static QudsFuncDecl *find_user_cast(Sema *s, QudsExpr *expr, QudsType src_t, QudsType dst_t,
+                                    bool allow_explicit, QudsSpan span, bool *out_ambiguous) {
+    *out_ambiguous = false;
+    QudsFuncDecl *exact_match = NULL;
+    int exact_count = 0;
+    QudsFuncDecl *lit_match = NULL;
+    int lit_count = 0;
+    collect_user_casts_on_type(s, src_t, expr, src_t, dst_t, allow_explicit,
+                               &exact_match, &exact_count, &lit_match, &lit_count);
+    collect_user_casts_on_type(s, dst_t, expr, src_t, dst_t, allow_explicit,
+                               &exact_match, &exact_count, &lit_match, &lit_count);
+    if (exact_count > 1) {
+        *out_ambiguous = true;
+        quds_diag_errorf(s->diags, span, "E207",
+                         "ambiguous %s cast from '%s' to '%s'",
+                         allow_explicit ? "explicit" : "implicit",
+                         quds_type_name(src_t), quds_type_name(dst_t));
+        return NULL;
+    }
+    if (exact_count == 1) return exact_match;
+    if (lit_count > 1) {
+        *out_ambiguous = true;
+        quds_diag_errorf(s->diags, span, "E207",
+                         "ambiguous %s cast from literal '%s' to '%s'",
+                         allow_explicit ? "explicit" : "implicit",
+                         quds_type_name(src_t), quds_type_name(dst_t));
+        return NULL;
+    }
+    if (lit_count == 1) {
+        if (expr) try_adapt_literal(expr, lit_match->params[0].type_ref.resolved);
+        return lit_match;
+    }
+    return NULL;
+}
+
+static bool check_assignable(Sema *s, QudsExpr *expr, QudsType target) {
     if (expr->type.kind == TY_ERROR || target.kind == TY_ERROR) return true;
     if (quds_type_eq(expr->type, target)) return true;
     /* Implicit [T; N] -> Slice<T> zero-copy view coercion */
@@ -1238,26 +1529,43 @@ static bool check_assignable(QudsExpr *expr, QudsType target) {
         expr->type = target;
         return true;
     }
-    if (target.kind == TY_OPTIONAL && target.elem && check_assignable(expr, *target.elem)) {
+    if (target.kind == TY_OPTIONAL && target.elem && check_assignable(s, expr, *target.elem)) {
         return true;
     }
-    if (expr->kind == EXPR_INT && quds_type_is_int(target)) {
-        expr->type = target;
+    /* Range-checked numeric literal adaptation (e.g. x: u32 = 1024, b: u8 = 255) */
+    if (try_adapt_literal(expr, target)) {
         return true;
     }
-    if (expr->kind == EXPR_FLOAT && quds_type_is_float(target)) {
-        expr->type = target;
+    /* Safe lossless numeric widening (e.g. u8 -> u32, i32 -> i64, f32 -> f64) */
+    if (s && is_lossless_numeric_widening(expr->type, target)) {
+        wrap_expr_with_cast(s, expr, target, NULL);
         return true;
     }
-    if (expr->kind == EXPR_UNARY && expr->as.unary.op == UNOP_NEG) {
-        if (expr->as.unary.operand->kind == EXPR_INT && quds_type_is_signed_int(target)) {
-            expr->as.unary.operand->type = target;
-            expr->type = target;
+    /* User-defined single-hop `implicit cast(source: Src) -> Target` */
+    if (s && expr->kind != EXPR_CAST) {
+        bool ambig = false;
+        QudsFuncDecl *cf = find_user_cast(s, expr, expr->type, target, false, expr->span, &ambig);
+        if (ambig) {
+            expr->type = quds_type_primitive(TY_ERROR);
             return true;
         }
-        if (expr->as.unary.operand->kind == EXPR_FLOAT && quds_type_is_float(target)) {
-            expr->as.unary.operand->type = target;
-            expr->type = target;
+        if (cf) {
+            if (s->cur_func && s->cur_func->is_noalloc && !cf->is_noalloc) {
+                check_noalloc_violation(s, expr->span, "non-@noalloc implicit cast");
+            }
+            if (cf->params[0].is_take) {
+                QudsExpr *src_id = expr;
+                if (src_id->kind == EXPR_MOVE) src_id = src_id->as.move_expr.inner;
+                if (src_id->kind == EXPR_IDENT) {
+                    Symbol *sym = scope_find_any(s->scope, src_id->as.ident.name);
+                    if (sym && quds_type_needs_drop(sym->type)) {
+                        sym->is_moved = true;
+                        sym->moved_span = expr->span;
+                        sym->mem_tier = MEM_MOVED;
+                    }
+                }
+            }
+            wrap_expr_with_cast(s, expr, target, cf);
             return true;
         }
     }
@@ -1440,7 +1748,7 @@ static void check_call_args_against_params(Sema *s, QudsExpr *call,
 
         QudsType expected = is_ctor ? fields[idx].type_ref.resolved : params[idx].type_ref.resolved;
         check_expr(s, arg->value, expected);
-        if (!check_assignable(arg->value, expected)) {
+        if (!check_assignable(s, arg->value, expected)) {
             quds_diag_errorf(s->diags, arg->span, "E214",
                              "argument type mismatch in call to '%s': expected '%s', got '%s'",
                              callee_label, quds_type_name(expected), quds_type_name(arg->value->type));
@@ -1563,7 +1871,7 @@ static QudsType check_match_arms(Sema *s, QudsExpr *subject, QudsMatchArm *arms,
             }
         } else if (arm->lit_expr) {
             QudsType lt = check_expr(s, arm->lit_expr, st);
-            if (!check_assignable(arm->lit_expr, st)) {
+            if (!check_assignable(s, arm->lit_expr, st)) {
                 quds_diag_errorf(s->diags, arm->lit_expr->span, "E260",
                                  "match pattern type '%s' does not match subject type '%s'",
                                  quds_type_name(lt), quds_type_name(st));
@@ -1573,7 +1881,7 @@ static QudsType check_match_arms(Sema *s, QudsExpr *subject, QudsMatchArm *arms,
         if (is_expr) {
             QudsType bt = check_expr(s, arm->body_expr, result_t.kind != TY_UNKNOWN ? result_t : expected_hint);
             if (result_t.kind == TY_UNKNOWN) result_t = bt;
-            else if (!check_assignable(arm->body_expr, result_t)) {
+            else if (!check_assignable(s, arm->body_expr, result_t)) {
                 quds_diag_errorf(s->diags, arm->body_expr->span, "E218",
                                  "match arm type '%s' does not match previous arm type '%s'",
                                  quds_type_name(bt), quds_type_name(result_t));
@@ -1714,8 +2022,14 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
     if (!e) return quds_type_primitive(TY_ERROR);
 
     switch (e->kind) {
-        case EXPR_INT: e->type = quds_type_primitive(TY_I64); return e->type;
-        case EXPR_FLOAT: e->type = quds_type_primitive(TY_F64); return e->type;
+        case EXPR_INT:
+            if (quds_type_is_int(expected_hint) && try_adapt_literal(e, expected_hint)) return e->type;
+            e->type = quds_type_primitive(TY_I64);
+            return e->type;
+        case EXPR_FLOAT:
+            if (quds_type_is_float(expected_hint) && try_adapt_literal(e, expected_hint)) return e->type;
+            e->type = quds_type_primitive(TY_F64);
+            return e->type;
         case EXPR_BOOL: e->type = quds_type_primitive(TY_BOOL); return e->type;
         case EXPR_STRING: e->type = quds_type_primitive(TY_STRING); return e->type;
         case EXPR_EMBED_BYTES:
@@ -1787,7 +2101,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             }
             QudsType body_t = check_expr(s, e->as.lambda.body_expr, ret_hint);
             if (e->as.lambda.has_return_type) {
-                if (!check_assignable(e->as.lambda.body_expr, ret_hint)) {
+                if (!check_assignable(s, e->as.lambda.body_expr, ret_hint)) {
                     quds_diag_errorf(s->diags, e->as.lambda.body_expr->span, "E232",
                                      "lambda return type mismatch: expected '%s', got '%s'",
                                      quds_type_name(ret_hint), quds_type_name(body_t));
@@ -1831,7 +2145,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 }
                 for (size_t i = 0; i < e->as.list_lit.count; i++) {
                     QudsType it = check_expr(s, e->as.list_lit.items[i], *expected_hint.elem);
-                    if (!check_assignable(e->as.list_lit.items[i], *expected_hint.elem)) {
+                    if (!check_assignable(s, e->as.list_lit.items[i], *expected_hint.elem)) {
                         quds_diag_errorf(s->diags, e->as.list_lit.items[i]->span, "E221",
                                          "array element type mismatch: expected '%s', got '%s'",
                                          quds_type_name(*expected_hint.elem), quds_type_name(it));
@@ -1855,7 +2169,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 for (size_t i = 0; i < e->as.list_lit.count; i++) {
                     QudsType it = check_expr(s, e->as.list_lit.items[i], elem_t);
                     if (elem_t.kind == TY_UNKNOWN) elem_t = it;
-                    else if (!check_assignable(e->as.list_lit.items[i], elem_t)) {
+                    else if (!check_assignable(s, e->as.list_lit.items[i], elem_t)) {
                         quds_diag_errorf(s->diags, e->as.list_lit.items[i]->span, "E221",
                                          "list element type mismatch: expected '%s', got '%s'",
                                          quds_type_name(elem_t), quds_type_name(it));
@@ -1880,7 +2194,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                      : quds_type_primitive(TY_UNKNOWN);
             QudsType vt = check_expr(s, e->as.array_repeat.value, elem_hint);
             if (elem_hint.kind != TY_UNKNOWN) {
-                if (!check_assignable(e->as.array_repeat.value, elem_hint)) {
+                if (!check_assignable(s, e->as.array_repeat.value, elem_hint)) {
                     quds_diag_errorf(s->diags, e->as.array_repeat.value->span, "E221",
                                      "array repeat element type mismatch: expected '%s', got '%s'",
                                      quds_type_name(elem_hint), quds_type_name(vt));
@@ -1915,11 +2229,11 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     QudsType ek = check_expr(s, e->as.map_lit.entries[i].key, kt);
                     QudsType ev = check_expr(s, e->as.map_lit.entries[i].value, vt);
                     if (kt.kind == TY_UNKNOWN) kt = ek;
-                    else if (!check_assignable(e->as.map_lit.entries[i].key, kt)) {
+                    else if (!check_assignable(s, e->as.map_lit.entries[i].key, kt)) {
                         quds_diag_errorf(s->diags, e->as.map_lit.entries[i].key->span, "E221", "map key type mismatch");
                     }
                     if (vt.kind == TY_UNKNOWN) vt = ev;
-                    else if (!check_assignable(e->as.map_lit.entries[i].value, vt)) {
+                    else if (!check_assignable(s, e->as.map_lit.entries[i].value, vt)) {
                         quds_diag_errorf(s->diags, e->as.map_lit.entries[i].value->span, "E221", "map value type mismatch");
                     }
                 }
@@ -1932,7 +2246,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             QudsType ok_hint = (expected_hint.kind == TY_RESULT && expected_hint.ok) ? *expected_hint.ok : quds_type_primitive(TY_UNKNOWN);
             QudsType vt = check_expr(s, e->as.wrap.value, ok_hint);
             if (expected_hint.kind == TY_RESULT && expected_hint.ok && expected_hint.err) {
-                if (!check_assignable(e->as.wrap.value, *expected_hint.ok)) {
+                if (!check_assignable(s, e->as.wrap.value, *expected_hint.ok)) {
                     quds_diag_errorf(s->diags, e->span, "E221", "Ok(...) value type '%s' does not match '%s'",
                                      quds_type_name(vt), quds_type_name(*expected_hint.ok));
                 }
@@ -1948,7 +2262,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             QudsType err_hint = (expected_hint.kind == TY_RESULT && expected_hint.err) ? *expected_hint.err : quds_type_primitive(TY_UNKNOWN);
             QudsType vt = check_expr(s, e->as.wrap.value, err_hint);
             if (expected_hint.kind == TY_RESULT && expected_hint.ok && expected_hint.err) {
-                if (!check_assignable(e->as.wrap.value, *expected_hint.err)) {
+                if (!check_assignable(s, e->as.wrap.value, *expected_hint.err)) {
                     quds_diag_errorf(s->diags, e->span, "E221", "Error(...) value type '%s' does not match '%s'",
                                      quds_type_name(vt), quds_type_name(*expected_hint.err));
                 }
@@ -2031,6 +2345,18 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             return e->type;
         }
         case EXPR_UNARY: {
+            if (e->as.unary.op == UNOP_NEG && e->as.unary.operand &&
+                (e->as.unary.operand->kind == EXPR_INT || e->as.unary.operand->kind == EXPR_FLOAT)) {
+                if (quds_type_is_numeric(expected_hint) && try_adapt_literal(e, expected_hint)) {
+                    return e->type;
+                }
+                QudsType def_t = (e->as.unary.operand->kind == EXPR_INT)
+                                     ? quds_type_primitive(TY_I64)
+                                     : quds_type_primitive(TY_F64);
+                e->as.unary.operand->type = def_t;
+                e->type = def_t;
+                return e->type;
+            }
             QudsType ot = check_expr(s, e->as.unary.operand, expected_hint);
             if (ot.kind == TY_ERROR) { e->type = ot; return ot; }
             switch (e->as.unary.op) {
@@ -2056,14 +2382,27 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             return e->type;
         }
         case EXPR_BINARY: {
-            QudsType lt = check_expr(s, e->as.binary.left, quds_type_primitive(TY_UNKNOWN));
+            QudsBinOp op = e->as.binary.op;
+            bool is_cmp = (op == BINOP_EQ || op == BINOP_NEQ || op == BINOP_LT ||
+                           op == BINOP_LTE || op == BINOP_GT || op == BINOP_GTE ||
+                           op == BINOP_AND || op == BINOP_OR);
+            QudsType left_hint = (!is_cmp && quds_type_is_numeric(expected_hint))
+                                     ? expected_hint
+                                     : quds_type_primitive(TY_UNKNOWN);
+            QudsType lt = check_expr(s, e->as.binary.left, left_hint);
             QudsType rt = check_expr(s, e->as.binary.right, lt);
             if (lt.kind == TY_ERROR || rt.kind == TY_ERROR) { e->type = quds_type_primitive(TY_ERROR); return e->type; }
             if (!quds_type_eq(lt, rt)) {
-                if (check_assignable(e->as.binary.right, lt)) rt = e->as.binary.right->type;
-                else if (check_assignable(e->as.binary.left, rt)) lt = e->as.binary.left->type;
+                bool l_lit = is_numeric_literal_expr(e->as.binary.left);
+                bool r_lit = is_numeric_literal_expr(e->as.binary.right);
+                if (l_lit && !r_lit && check_assignable(s, e->as.binary.left, rt)) {
+                    lt = e->as.binary.left->type;
+                } else if (check_assignable(s, e->as.binary.right, lt)) {
+                    rt = e->as.binary.right->type;
+                } else if (check_assignable(s, e->as.binary.left, rt)) {
+                    lt = e->as.binary.left->type;
+                }
             }
-            QudsBinOp op = e->as.binary.op;
             if (op == BINOP_ADD && lt.kind == TY_STRING && rt.kind == TY_STRING) {
                 check_noalloc_violation(s, e->span, "String concatenation");
                 e->type = quds_type_primitive(TY_STRING);
@@ -2112,6 +2451,35 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             QudsType src_t = check_expr(s, e->as.cast.expr, quds_type_primitive(TY_UNKNOWN));
             QudsType dst_t = resolve_type_ref(s, &e->as.cast.target);
             if (src_t.kind == TY_ERROR || dst_t.kind == TY_ERROR) { e->type = quds_type_primitive(TY_ERROR); return e->type; }
+            /* Check user-defined explicit or implicit cast(source: Src) -> Dst first */
+            if (!quds_type_eq(src_t, dst_t)) {
+                bool ambig = false;
+                QudsFuncDecl *cf = find_user_cast(s, e->as.cast.expr, src_t, dst_t, true, e->span, &ambig);
+                if (ambig) {
+                    e->type = quds_type_primitive(TY_ERROR);
+                    return e->type;
+                }
+                if (cf) {
+                    if (s->cur_func && s->cur_func->is_noalloc && !cf->is_noalloc) {
+                        check_noalloc_violation(s, e->span, "non-@noalloc explicit cast");
+                    }
+                    if (cf->params[0].is_take) {
+                        QudsExpr *src_id = e->as.cast.expr;
+                        if (src_id->kind == EXPR_MOVE) src_id = src_id->as.move_expr.inner;
+                        if (src_id->kind == EXPR_IDENT) {
+                            Symbol *sym = scope_find_any(s->scope, src_id->as.ident.name);
+                            if (sym && quds_type_needs_drop(sym->type)) {
+                                sym->is_moved = true;
+                                sym->moved_span = e->span;
+                                sym->mem_tier = MEM_MOVED;
+                            }
+                        }
+                    }
+                    e->as.cast.resolved_cast_fn = cf;
+                    e->type = dst_t;
+                    return e->type;
+                }
+            }
             bool is_ptr_cast = (src_t.kind == TY_PTR || dst_t.kind == TY_PTR || src_t.kind == TY_CFN || dst_t.kind == TY_CFN) &&
                                (((src_t.kind == TY_PTR || src_t.kind == TY_CFN) && (dst_t.kind == TY_PTR || dst_t.kind == TY_CFN)) ||
                                 (quds_type_is_int(src_t) && (dst_t.kind == TY_PTR || dst_t.kind == TY_CFN)) ||
@@ -2152,7 +2520,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             }
             if (obj_t.kind == TY_MAP && obj_t.key && obj_t.val) {
                 QudsType kt = check_expr(s, e->as.index_expr.index, *obj_t.key);
-                if (!check_assignable(e->as.index_expr.index, *obj_t.key)) {
+                if (!check_assignable(s, e->as.index_expr.index, *obj_t.key)) {
                     quds_diag_errorf(s->diags, e->as.index_expr.index->span, "E221",
                                      "Map key type mismatch: expected '%s', got '%s'",
                                      quds_type_name(*obj_t.key), quds_type_name(kt));
@@ -2176,7 +2544,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 return e->type;
             }
             QudsType rt = check_expr(s, e->as.coalesce.right, *lt.elem);
-            if (!check_assignable(e->as.coalesce.right, *lt.elem)) {
+            if (!check_assignable(s, e->as.coalesce.right, *lt.elem)) {
                 quds_diag_errorf(s->diags, e->as.coalesce.right->span, "E218",
                                  "operator ?\? fallback type '%s' does not match '%s'",
                                  quds_type_name(rt), quds_type_name(*lt.elem));
@@ -2217,7 +2585,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 return e->type;
             }
             QudsType ft = check_expr(s, e->as.try_else.fallback, *it.ok);
-            if (!check_assignable(e->as.try_else.fallback, *it.ok)) {
+            if (!check_assignable(s, e->as.try_else.fallback, *it.ok)) {
                 quds_diag_errorf(s->diags, e->as.try_else.fallback->span, "E218",
                                  "'try ... else' fallback type '%s' does not match '%s'", quds_type_name(ft), quds_type_name(*it.ok));
             }
@@ -2390,7 +2758,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             } else {
                                 for (size_t i = 0; i < e->as.call.arg_count; i++) {
                                     check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
-                                    if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                                    if (!check_assignable(s, e->as.call.args[i].value, ft->param_types[i])) {
                                         quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
                                                          "function pointer argument type mismatch");
                                     }
@@ -2540,7 +2908,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     QudsType elem_t = recv_t.elem ? *recv_t.elem : quds_type_primitive(TY_I64);
                     if (quds_sv_eq_cstr(mname, "send") && e->as.call.arg_count == 1) {
                         QudsType at = check_expr(s, e->as.call.args[0].value, elem_t);
-                        if (!check_assignable(e->as.call.args[0].value, elem_t)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, elem_t)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E214",
                                              "Channel.send expects '%s', got '%s'", quds_type_name(elem_t), quds_type_name(at));
                         }
@@ -2619,7 +2987,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         check_noalloc_violation(s, e->span, "List.add allocation");
                         require_mutable_receiver(s, recv, e->span, "add");
                         QudsType at = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E214",
                                              "List.add expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(at));
                         }
@@ -2633,7 +3001,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E230", "List.insert index must be integer");
                         }
                         QudsType at = check_expr(s, e->as.call.args[1].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[1].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[1].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[1].span, "E214",
                                              "List.insert expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(at));
                         }
@@ -2657,7 +3025,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     }
                     if (quds_sv_eq_cstr(mname, "contains") && e->as.call.arg_count == 1) {
                         QudsType at = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E214",
                                              "List.contains expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(at));
                         }
@@ -2665,7 +3033,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     }
                     if (quds_sv_eq_cstr(mname, "indexOf") && e->as.call.arg_count == 1) {
                         QudsType at = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E214",
                                              "List.indexOf expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(at));
                         }
@@ -2683,7 +3051,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         check_noalloc_violation(s, e->span, "List.extend allocation");
                         require_mutable_receiver(s, recv, e->span, "extend");
                         QudsType at = check_expr(s, e->as.call.args[0].value, recv_t);
-                        if (!check_assignable(e->as.call.args[0].value, recv_t)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, recv_t)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E214",
                                              "List.extend expects '%s', got '%s'", quds_type_name(recv_t), quds_type_name(at));
                         }
@@ -2734,7 +3102,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].span, "E230", "List.resize length must be integer");
                         }
                         QudsType ft = check_expr(s, e->as.call.args[1].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[1].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[1].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[1].span, "E214",
                                              "List.resize fill expects '%s', got '%s'", quds_type_name(*recv_t.elem), quds_type_name(ft));
                         }
@@ -2769,8 +3137,8 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         require_mutable_receiver(s, recv, e->span, "set");
                         check_expr(s, e->as.call.args[0].value, *recv_t.key);
                         check_expr(s, e->as.call.args[1].value, *recv_t.val);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.key) ||
-                            !check_assignable(e->as.call.args[1].value, *recv_t.val)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.key) ||
+                            !check_assignable(s, e->as.call.args[1].value, *recv_t.val)) {
                             quds_diag_errorf(s->diags, e->span, "E214", "Map.set key/value type mismatch");
                         }
                         e->as.call.builtin_method = BM_MAP_SET; e->type = quds_type_primitive(TY_VOID); return e->type;
@@ -2810,7 +3178,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 } else if (recv_t.kind == TY_RESULT && recv_t.ok && recv_t.err) {
                     if (quds_sv_eq_cstr(mname, "unwrapOr") && e->as.call.arg_count == 1) {
                         check_expr(s, e->as.call.args[0].value, *recv_t.ok);
-                        check_assignable(e->as.call.args[0].value, *recv_t.ok);
+                        check_assignable(s, e->as.call.args[0].value, *recv_t.ok);
                         e->as.call.builtin_method = BM_RES_UNWRAP_OR; e->type = *recv_t.ok; return e->type;
                     }
                     if (quds_sv_eq_cstr(mname, "unwrap") && e->as.call.arg_count == 0) {
@@ -2829,7 +3197,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 } else if (recv_t.kind == TY_OPTIONAL && recv_t.elem) {
                     if (quds_sv_eq_cstr(mname, "unwrapOr") && e->as.call.arg_count == 1) {
                         check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        check_assignable(e->as.call.args[0].value, *recv_t.elem);
+                        check_assignable(s, e->as.call.args[0].value, *recv_t.elem);
                         e->as.call.builtin_method = BM_OPT_UNWRAP_OR; e->type = *recv_t.elem; return e->type;
                     }
                     if (quds_sv_eq_cstr(mname, "unwrap") && e->as.call.arg_count == 0) {
@@ -2896,7 +3264,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             quds_diag_errorf(s->diags, e->span, "E209", "cannot write through Ptr<void>");
                         }
                         QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
                                              "Ptr.write type mismatch: expected '%s', got '%s'",
                                              quds_type_name(*recv_t.elem), quds_type_name(vt));
@@ -2924,7 +3292,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                             quds_diag_errorf(s->diags, e->span, "E209", "cannot write through Ptr<void>");
                         }
                         QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
                                              "Ptr.volatile_write type mismatch: expected '%s', got '%s'",
                                              quds_type_name(*recv_t.elem), quds_type_name(vt));
@@ -2986,7 +3354,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                              quds_type_name(*recv_t.elem));
                         }
                         QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
                                              "Ptr.%.*s type mismatch: expected '%s', got '%s'",
                                              (int)mname.len, mname.data,
@@ -3011,7 +3379,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                              quds_type_name(*recv_t.elem));
                         }
                         QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
                                              "Ptr.atomic_swap type mismatch: expected '%s', got '%s'",
                                              quds_type_name(*recv_t.elem), quds_type_name(vt));
@@ -3037,7 +3405,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                              (int)mname.len, mname.data, quds_type_name(*recv_t.elem));
                         }
                         QudsType vt = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
                                              "Ptr.%.*s type mismatch: expected '%s', got '%s'",
                                              (int)mname.len, mname.data,
@@ -3066,13 +3434,13 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                                              quds_type_name(*recv_t.elem));
                         }
                         QudsType et = check_expr(s, e->as.call.args[0].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[0].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[0].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
                                              "Ptr.atomic_cas expected value mismatch: expected '%s', got '%s'",
                                              quds_type_name(*recv_t.elem), quds_type_name(et));
                         }
                         QudsType dt = check_expr(s, e->as.call.args[1].value, *recv_t.elem);
-                        if (!check_assignable(e->as.call.args[1].value, *recv_t.elem)) {
+                        if (!check_assignable(s, e->as.call.args[1].value, *recv_t.elem)) {
                             quds_diag_errorf(s->diags, e->as.call.args[1].value->span, "E221",
                                              "Ptr.atomic_cas desired value mismatch: expected '%s', got '%s'",
                                              quds_type_name(*recv_t.elem), quds_type_name(dt));
@@ -3102,7 +3470,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         } else {
                             for (size_t i = 0; i < e->as.call.arg_count; i++) {
                                 check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
-                                if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                                if (!check_assignable(s, e->as.call.args[i].value, ft->param_types[i])) {
                                     quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
                                                      "CFn argument type mismatch");
                                 }
@@ -3426,7 +3794,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     } else {
                         for (size_t i = 0; i < e->as.call.arg_count; i++) {
                             check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
-                            if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                            if (!check_assignable(s, e->as.call.args[i].value, ft->param_types[i])) {
                                 quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
                                                  "function pointer argument type mismatch");
                             }
@@ -3457,7 +3825,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                     } else {
                         for (size_t i = 0; i < e->as.call.arg_count; i++) {
                             check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
-                            if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                            if (!check_assignable(s, e->as.call.args[i].value, ft->param_types[i])) {
                                 quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
                                                  "function pointer argument type mismatch");
                             }
@@ -3596,7 +3964,7 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 } else {
                     for (size_t i = 0; i < e->as.call.arg_count; i++) {
                         check_expr(s, e->as.call.args[i].value, ft->param_types[i]);
-                        if (!check_assignable(e->as.call.args[i].value, ft->param_types[i])) {
+                        if (!check_assignable(s, e->as.call.args[i].value, ft->param_types[i])) {
                             quds_diag_errorf(s->diags, e->as.call.args[i].span, "E214",
                                              "CFn argument type mismatch");
                         }
@@ -3640,8 +4008,8 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
             QudsType et = check_expr(s, e->as.if_expr.else_expr, tt.kind != TY_UNKNOWN ? tt : expected_hint);
             if (tt.kind == TY_ERROR || et.kind == TY_ERROR) { e->type = quds_type_primitive(TY_ERROR); return e->type; }
             if (!quds_type_eq(tt, et)) {
-                if (check_assignable(e->as.if_expr.else_expr, tt)) et = e->as.if_expr.else_expr->type;
-                else if (check_assignable(e->as.if_expr.then_expr, et)) tt = e->as.if_expr.then_expr->type;
+                if (check_assignable(s, e->as.if_expr.else_expr, tt)) et = e->as.if_expr.else_expr->type;
+                else if (check_assignable(s, e->as.if_expr.then_expr, et)) tt = e->as.if_expr.then_expr->type;
             }
             if (!quds_type_eq(tt, et)) {
                 quds_diag_errorf(s->diags, e->span, "E218", "if-expression branches must have the same type");
@@ -3682,7 +4050,7 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                 quds_diag_errorf(s->diags, st->as.binding.init->span, "E220", "'const' requires a constant initializer");
             }
             if (st->as.binding.has_type) {
-                if (!check_assignable(st->as.binding.init, hint)) {
+                if (!check_assignable(s, st->as.binding.init, hint)) {
                     quds_diag_errorf(s->diags, st->span, "E221",
                                      "type mismatch for '%.*s': declared '%s', initialized with '%s'",
                                      (int)st->as.binding.name.len, st->as.binding.name.data,
@@ -3697,7 +4065,7 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                     quds_diag_errorf(s->diags, st->span, "E223",
                                      "cannot reassign immutable field '%.*s' (declare with 'var' to mutate)",
                                      (int)st->as.binding.name.len, st->as.binding.name.data);
-                } else if (!check_assignable(st->as.binding.init, fd->type_ref.resolved)) {
+                } else if (!check_assignable(s, st->as.binding.init, fd->type_ref.resolved)) {
                     quds_diag_errorf(s->diags, st->span, "E222", "assignment type mismatch");
                 }
                 st->as.binding.resolved_as_assign = true;
@@ -3712,7 +4080,7 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             if (st->as.binding.is_bare && existing_static != NULL) {
                 check_decl_visibility(s, existing_static->mod_id, existing_static->is_pub,
                                       existing_static->is_private, existing_static->name, st->span);
-                if (!check_assignable(st->as.binding.init, existing_static->resolved_type)) {
+                if (!check_assignable(s, st->as.binding.init, existing_static->resolved_type)) {
                     quds_diag_errorf(s->diags, st->span, "E222", "assignment type mismatch");
                 }
                 st->as.binding.resolved_as_assign = true;
@@ -3725,7 +4093,7 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
 
             if (st->as.binding.is_bare && existing_any != NULL) {
                 if (existing_any->is_mutable) {
-                    if (!check_assignable(st->as.binding.init, existing_any->type)) {
+                    if (!check_assignable(s, st->as.binding.init, existing_any->type)) {
                         quds_diag_errorf(s->diags, st->span, "E222", "assignment type mismatch");
                     }
                     if (existing_any->type.kind == TY_STRING &&
@@ -3802,7 +4170,7 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
                     quds_diag_errorf(s->diags, st->span, "E228", "'%%=' requires integer type");
                 }
             }
-            if (!check_assignable(st->as.assign.value, tt)) {
+            if (!check_assignable(s, st->as.assign.value, tt)) {
                 quds_diag_errorf(s->diags, st->span, "E222", "cannot assign '%s' to '%s'",
                                  quds_type_name(vt), quds_type_name(tt));
             }
@@ -3994,7 +4362,7 @@ static bool check_stmt(Sema *s, QudsStmt *st) {
             } else {
                 QudsType got = check_expr(s, st->as.ret.value, expected);
                 if (expected.kind == TY_VOID) quds_diag_errorf(s->diags, st->span, "E232", "void function cannot return a value");
-                else if (!check_assignable(st->as.ret.value, expected)) {
+                else if (!check_assignable(s, st->as.ret.value, expected)) {
                     quds_diag_errorf(s->diags, st->span, "E232", "return type mismatch: expected '%s', got '%s'",
                                      quds_type_name(expected), quds_type_name(got));
                 }
@@ -4049,7 +4417,7 @@ static void check_func_param_defaults(Sema *s, QudsFuncDecl *fn) {
         }
         QudsType expected = fn->params[p].type_ref.resolved;
         QudsType got = check_expr(s, fn->params[p].default_expr, expected);
-        if (!check_assignable(fn->params[p].default_expr, expected)) {
+        if (!check_assignable(s, fn->params[p].default_expr, expected)) {
             quds_diag_errorf(s->diags, fn->params[p].default_expr->span, "E214",
                              "default value type mismatch for parameter '%.*s': expected '%s', got '%s'",
                              (int)fn->params[p].name.len, fn->params[p].name.data,
@@ -4104,7 +4472,7 @@ static void check_func_body(Sema *s, QudsFuncDecl *fn) {
         QudsType hint = fn->has_return_type ? fn->resolved_return_type : quds_type_primitive(TY_UNKNOWN);
         QudsType body_t = check_expr(s, fn->expr_body, hint);
         if (fn->has_return_type) {
-            if (!check_assignable(fn->expr_body, fn->resolved_return_type)) {
+            if (!check_assignable(s, fn->expr_body, fn->resolved_return_type)) {
                 quds_diag_errorf(s->diags, fn->expr_body->span, "E232",
                                  "expression body type '%s' does not match '%s'",
                                  quds_type_name(body_t), quds_type_name(fn->resolved_return_type));
@@ -4171,6 +4539,8 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(&s, &fn->return_type_ref);
             else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
         }
+        resolve_and_validate_casts(&s, quds_type_vclass(vc), "cast_vc", vc->name, vc->mod_id,
+                                   vc->casts, vc->cast_count);
     }
     for (size_t i = 0; i < prog->vclass_count; i++) {
         QudsValueClassDecl *vc = prog->vclasses[i];
@@ -4250,6 +4620,8 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             if (fn->has_return_type) fn->resolved_return_type = resolve_type_ref(&s, &fn->return_type_ref);
             else if (!fn->is_expr_body) fn->resolved_return_type = quds_type_primitive(TY_VOID);
         }
+        resolve_and_validate_casts(&s, quds_type_class(cls), "cast_cls", cls->name, cls->mod_id,
+                                   cls->casts, cls->cast_count);
     }
 
     /* Flatten inherited fields from base classes onto subclasses (order-independent) */
@@ -4343,7 +4715,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         QudsType hint = cd->has_type ? resolve_type_ref(&s, &cd->type_ref) : quds_type_primitive(TY_UNKNOWN);
         QudsType init_t = check_expr(&s, cd->init, hint);
         if (cd->has_type) {
-            if (!check_assignable(cd->init, hint)) {
+            if (!check_assignable(&s, cd->init, hint)) {
                 quds_diag_errorf(diags, cd->span, "E221",
                                  cd->is_static_var ? "static var type mismatch" : "const type mismatch");
             }
@@ -4403,7 +4775,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         if (prog->funcs[i]->type_param_count == 0) check_func_param_defaults(&s, prog->funcs[i]);
     }
 
-    /* Check defaults & method bodies on value classes and heap classes */
+    /* Check defaults, cast bodies & method bodies on value classes and heap classes */
     for (size_t i = 0; i < prog->vclass_count; i++) {
         QudsValueClassDecl *vc = prog->vclasses[i];
         if (vc->type_param_count > 0) continue;
@@ -4411,10 +4783,11 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
         for (size_t f = 0; f < vc->field_count; f++) {
             if (vc->fields[f].default_expr) {
                 check_expr(&s, vc->fields[f].default_expr, vc->fields[f].type_ref.resolved);
-                check_assignable(vc->fields[f].default_expr, vc->fields[f].type_ref.resolved);
+                check_assignable(&s, vc->fields[f].default_expr, vc->fields[f].type_ref.resolved);
             }
         }
         s.cur_mod_id = 0;
+        for (size_t c = 0; c < vc->cast_count; c++) check_func_body(&s, vc->casts[c]);
         for (size_t m = 0; m < vc->method_count; m++) check_func_body(&s, vc->methods[m]);
     }
     for (size_t i = 0; i < prog->class_count; i++) {
@@ -4423,10 +4796,11 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
             if (cls->fields[f].default_expr) {
                 s.cur_mod_id = cls->fields[f].mod_id;
                 check_expr(&s, cls->fields[f].default_expr, cls->fields[f].type_ref.resolved);
-                check_assignable(cls->fields[f].default_expr, cls->fields[f].type_ref.resolved);
+                check_assignable(&s, cls->fields[f].default_expr, cls->fields[f].type_ref.resolved);
             }
         }
         s.cur_mod_id = 0;
+        for (size_t c = 0; c < cls->cast_count; c++) check_func_body(&s, cls->casts[c]);
         for (size_t m = 0; m < cls->method_count; m++) check_func_body(&s, cls->methods[m]);
     }
 

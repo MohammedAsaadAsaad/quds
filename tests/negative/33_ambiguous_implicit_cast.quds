@@ -1,0 +1,12 @@
+value class A:
+  v: int = 0
+  implicit cast(source: A) -> B = B(v: source.v)
+
+value class B:
+  v: int = 0
+  implicit cast(source: A) -> B = B(v: source.v + 1)
+
+main():
+  a = A(v: 5)
+  b: B = a
+  print(b.v)

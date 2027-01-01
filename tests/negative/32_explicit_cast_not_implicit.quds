@@ -1,0 +1,7 @@
+value class Meter:
+  v: int = 0
+  explicit cast(source: int) -> Meter = Meter(v: source)
+
+main():
+  m: Meter = 10
+  print(m.v)
