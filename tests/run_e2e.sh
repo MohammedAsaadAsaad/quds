@@ -74,6 +74,7 @@ run_conformance "tests/conformance/10_generics_and_monomorphization.quds" "$(pri
 run_conformance "tests/conformance/11_result_optional_and_try_catch.quds" "$(printf 'true\n15\ntrue\n999\ndivide by zero\n8\n-1\n8\nwas-missing')"
 run_conformance "tests/conformance/12_ownership_take_defer_arena_noalloc.quds" "$(printf '42\n56\nreturning-early\ndefer-2\ndefer-1\n1\nnormal-end\ndefer-2\ndefer-1\n2\n0')"
 run_conformance "tests/conformance/13_classes_rc_weak_and_orc.quds" "$(printf 'hits\n15\n3\nRoot\nparent-dropped')"
+run_conformance "tests/conformance/optional_exit.quds" "42"
 run_conformance "tests/conformance/generic_reference.quds" "$(printf '5\nok')"
 run_negative "tests/negative/generic_reference.quds" "E214"
 run_conformance "tests/conformance/14_interfaces_and_inheritance.quds" "$(printf 'Animal:Cat\n30\nDog:Rex(Husky)\n40\nBook:Al-Quds\n250\nRex\n4')"

@@ -1,0 +1,18 @@
+class Item:
+  id: int
+
+make_item() -> Item?:
+  return Item(42)
+
+forward() -> Item?:
+  if let item = make_item():
+    return item
+  return missing
+
+main():
+  for i in 0..<4:
+    if let item = forward():
+      if i == 0:
+        continue
+      print item.id
+      break

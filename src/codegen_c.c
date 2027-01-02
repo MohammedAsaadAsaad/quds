@@ -2841,6 +2841,14 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
             quds_buf_appendf(em->out, " __q_opt_%u = ", tid);
             emit_expr(em, st->as.if_let.opt_expr);
             quds_buf_append(em->out, ";\n");
+            /* The payload borrows the optional until either branch exits.
+             * Register the owner so return, break and continue also release it. */
+            push_emit_scope(em, false);
+            if (temp_opt_drop) {
+                char oname[64];
+                snprintf(oname, sizeof(oname), "__q_opt_%u", tid);
+                scope_track_var(em, oname, 0, st->as.if_let.opt_expr->type);
+            }
             emit_indent(em); quds_buf_appendf(em->out, "if (__q_opt_%u.has_value) {\n", tid);
             em->indent++; push_emit_scope(em, false);
             emit_indent(em); quds_buf_append(em->out, "QUDS_UNUSED "); emit_c_type(em, st->as.if_let.bound_type);
@@ -2856,10 +2864,7 @@ static void emit_stmt(Emitter *em, const QudsStmt *st) {
                 pop_emit_scope(em, true); em->indent--;
                 emit_indent(em); quds_buf_append(em->out, "}\n");
             }
-            if (temp_opt_drop) {
-                char oname[64]; snprintf(oname, sizeof(oname), "__q_opt_%u", tid);
-                emit_indent(em); emit_drop_call(em->out, st->as.if_let.opt_expr->type, oname); quds_buf_append(em->out, ";\n");
-            }
+            pop_emit_scope(em, true);
             em->indent--; emit_indent(em); quds_buf_append(em->out, "}\n");
             break;
         }
