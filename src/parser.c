@@ -2695,6 +2695,10 @@ static QudsSealedDecl *parse_enum(Parser *p, QudsExtendDecl **out_ext) {
             memset(&vd, 0, sizeof(vd));
             vd.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, vtok->lexeme.data, vtok->lexeme.len));
             vd.span = vtok->span;
+            if (match(p, TOK_ASSIGN)) {
+                vd.has_value = true;
+                vd.value_expr = parse_expr(p);
+            }
             if (vcount >= vcap) {
                 size_t nc = vcap ? vcap * 2 : 4;
                 QudsVariantDecl *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsVariantDecl, nc);
@@ -2735,6 +2739,10 @@ static QudsSealedDecl *parse_enum(Parser *p, QudsExtendDecl **out_ext) {
             memset(&vd, 0, sizeof(vd));
             vd.name = quds_sv_from_cstr(quds_arena_strdup(p->arena, vtok->lexeme.data, vtok->lexeme.len));
             vd.span = vtok->span;
+            if (match(p, TOK_ASSIGN)) {
+                vd.has_value = true;
+                vd.value_expr = parse_expr(p);
+            }
             if (vcount >= vcap) {
                 size_t nc = vcap ? vcap * 2 : 4;
                 QudsVariantDecl *next = QUDS_ARENA_NEW_ARRAY(p->arena, QudsVariantDecl, nc);
@@ -3311,6 +3319,7 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
         bool is_used = false;
         bool is_noinline = false;
         bool is_packed = false;
+        bool is_flags = false;
         uint32_t align_bytes = 0;
         QudsCallConv fn_callconv = CC_C;
         bool is_pub = false;
@@ -3325,6 +3334,9 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
                 } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "packed")) {
                     advance(p);
                     is_packed = true;
+                } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "flags")) {
+                    advance(p);
+                    is_flags = true;
                 } else if (check(p, TOK_IDENT) && quds_sv_eq_cstr(cur(p)->lexeme, "naked")) {
                     advance(p);
                     is_naked = true;
@@ -3498,6 +3510,7 @@ static void parse_top_decls(Parser *p, bool stop_at_dedent, QudsProgram *out) {
             if (sd) {
                 sd->is_pub = is_pub;
                 sd->is_private = is_private;
+                sd->is_flags = is_flags;
                 if (scount >= scap) {
                     size_t nc = scap ? scap * 2 : 4;
                     QudsSealedDecl **next = QUDS_ARENA_NEW_ARRAY(arena, QudsSealedDecl *, nc);

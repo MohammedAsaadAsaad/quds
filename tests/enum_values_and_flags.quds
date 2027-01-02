@@ -1,0 +1,65 @@
+enum HttpStatus:
+  Ok = 200
+  Created
+  NotFound = 404
+  ServerError = 500
+
+enum SignedCode: Err = -1, Zero = 0, High = 100, Next
+
+@flags enum FilePerm:
+  None = 0
+  Read = 1 << 0
+  Write = 1 << 1
+  Exec = 1 << 2
+  ReadWrite = Read | Write
+  All = Read | Write | Exec
+
+@flags enum TextStyle:
+  Bold
+  Italic
+  Underline
+
+main():
+  if (HttpStatus.Ok to int) != 200: panic "Ok != 200"
+  if (HttpStatus.Created to int) != 201: panic "Created != 201"
+  if (HttpStatus.NotFound to int) != 404: panic "NotFound != 404"
+  if (404 to HttpStatus) != HttpStatus.NotFound: panic "404 cast failed"
+  if (999 to HttpStatus) != HttpStatus.Ok: panic "invalid cast fallback failed"
+  if (SignedCode.Err to int) != -1: panic "Err != -1"
+  if (SignedCode.Next to int) != 101: panic "Next != 101"
+
+  var msg = match HttpStatus.NotFound:
+    HttpStatus.Ok => "ok"
+    HttpStatus.NotFound => "not_found"
+    _ => "other"
+  if msg != "not_found": panic "match failed"
+
+  var p = FilePerm.Read | FilePerm.Write
+  if not p.has(FilePerm.Read): panic "missing Read"
+  if not p.has(FilePerm.Write): panic "missing Write"
+  if p.has(FilePerm.Exec): panic "unexpected Exec"
+  if p != FilePerm.ReadWrite: panic "Read | Write != ReadWrite"
+  if (p to int) != 3: panic "Read | Write != 3"
+
+  p = p | FilePerm.Exec
+  if p != FilePerm.All: panic "not All"
+  p = p & (~FilePerm.Write)
+  if p.has(FilePerm.Write): panic "Write not cleared"
+  if not p.has(FilePerm.Read): panic "Read lost"
+  if not p.has(FilePerm.Exec): panic "Exec lost"
+
+  p = p ^ FilePerm.Read
+  if p.has(FilePerm.Read): panic "Read not toggled off"
+  if not p.has_any(FilePerm.Read | FilePerm.Exec): panic "has_any failed"
+
+  raw_p = 5 to FilePerm
+  if not raw_p.has(FilePerm.Read) or not raw_p.has(FilePerm.Exec) or raw_p.has(FilePerm.Write):
+    panic "int to @flags failed"
+
+  var st = TextStyle.Bold | TextStyle.Underline
+  if (TextStyle.Bold to int) != 1 or (TextStyle.Italic to int) != 2 or (TextStyle.Underline to int) != 4:
+    panic "auto flags bits wrong"
+  if (st to int) != 5: panic "Bold | Underline != 5"
+  if not st.has(TextStyle.Bold) or st.has(TextStyle.Italic) or not st.has(TextStyle.Underline):
+    panic "TextStyle.has failed"
+  print "ok"

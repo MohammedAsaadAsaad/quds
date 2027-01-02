@@ -3418,12 +3418,14 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                         e->type = quds_type_primitive(TY_ERROR);
                     } else e->type = quds_type_primitive(TY_BOOL);
                     break;
-                case UNOP_BITNOT:
-                    if (!quds_type_is_int(ot)) {
-                        quds_diag_errorf(s->diags, e->span, "E202", "'~' requires integer type, got '%s'", quds_type_name(ot));
+                case UNOP_BITNOT: {
+                    bool is_flags_enum = (ot.kind == TY_SEALED && ot.sealed && ot.sealed->is_enum && ot.sealed->is_flags);
+                    if (!quds_type_is_int(ot) && !is_flags_enum) {
+                        quds_diag_errorf(s->diags, e->span, "E202", "'~' requires integer or @flags enum type, got '%s'", quds_type_name(ot));
                         e->type = quds_type_primitive(TY_ERROR);
                     } else e->type = ot;
                     break;
+                }
             }
             return e->type;
         }
@@ -3495,8 +3497,15 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 } else e->type = quds_type_primitive(TY_BOOL);
                 return e->type;
             }
-            if (op == BINOP_BITAND || op == BINOP_BITOR || op == BINOP_BITXOR ||
-                op == BINOP_SHL || op == BINOP_SHR || op == BINOP_MOD || op == BINOP_IDIV) {
+            if (op == BINOP_BITAND || op == BINOP_BITOR || op == BINOP_BITXOR) {
+                bool is_flags_enum = (lt.kind == TY_SEALED && lt.sealed && lt.sealed->is_enum && lt.sealed->is_flags);
+                if (!quds_type_eq(lt, rt) || (!quds_type_is_int(lt) && !is_flags_enum)) {
+                    quds_diag_errorf(s->diags, e->span, "E205", "bitwise operator requires matching integer or @flags enum operands");
+                    e->type = quds_type_primitive(TY_ERROR);
+                } else e->type = lt;
+                return e->type;
+            }
+            if (op == BINOP_SHL || op == BINOP_SHR || op == BINOP_MOD || op == BINOP_IDIV) {
                 if (!quds_type_eq(lt, rt) || !quds_type_is_int(lt)) {
                     quds_diag_errorf(s->diags, e->span, "E205", "integer operator requires matching integer operands");
                     e->type = quds_type_primitive(TY_ERROR);
@@ -4104,6 +4113,23 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 if (recv_t.kind == TY_ERROR) { e->type = recv_t; return recv_t; }
                 e->as.call.is_method_call = true;
                 e->as.call.method_receiver = recv;
+
+                if (recv_t.kind == TY_SEALED && recv_t.sealed && recv_t.sealed->is_enum && recv_t.sealed->is_flags) {
+                    if ((quds_sv_eq_cstr(mname, "has") || quds_sv_eq_cstr(mname, "has_flag") || quds_sv_eq_cstr(mname, "has_any")) &&
+                        e->as.call.arg_count == 1) {
+                        QudsType at = check_expr(s, e->as.call.args[0].value, recv_t);
+                        if (at.kind != TY_ERROR && !quds_type_eq(at, recv_t)) {
+                            quds_diag_errorf(s->diags, e->as.call.args[0].value->span, "E221",
+                                             "'%.*s.%.*s' expects '%s', got '%s'",
+                                             (int)recv_t.sealed->name.len, recv_t.sealed->name.data,
+                                             (int)mname.len, mname.data,
+                                             quds_type_name(recv_t), quds_type_name(at));
+                        }
+                        e->as.call.builtin_method = quds_sv_eq_cstr(mname, "has_any") ? BM_ENUM_HAS_ANY : BM_ENUM_HAS;
+                        e->type = quds_type_primitive(TY_BOOL);
+                        return e->type;
+                    }
+                }
 
                 if (recv_t.kind == TY_STRING) {
                     if (quds_sv_eq_cstr(mname, "contains") && e->as.call.arg_count == 1) {
@@ -6046,6 +6072,88 @@ static void validate_operator_arity(Sema *s, QudsFuncDecl *fn) {
     }
 }
 
+static bool eval_enum_val_expr(const QudsSealedDecl *sd, size_t up_to, const QudsExpr *e, int64_t *out, int depth) {
+    if (!e || depth > 32) return false;
+    switch (e->kind) {
+        case EXPR_INT:
+            *out = e->as.int_val;
+            return true;
+        case EXPR_IDENT:
+            for (size_t i = 0; i < up_to; i++) {
+                if (quds_sv_eq(sd->variants[i].name, e->as.ident.name)) {
+                    *out = sd->variants[i].int_value;
+                    return true;
+                }
+            }
+            return false;
+        case EXPR_FIELD:
+            if (e->as.field.object && e->as.field.object->kind == EXPR_IDENT &&
+                quds_sv_eq(e->as.field.object->as.ident.name, sd->name)) {
+                for (size_t i = 0; i < up_to; i++) {
+                    if (quds_sv_eq(sd->variants[i].name, e->as.field.field_name)) {
+                        *out = sd->variants[i].int_value;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        case EXPR_UNARY: {
+            int64_t v = 0;
+            if (!eval_enum_val_expr(sd, up_to, e->as.unary.operand, &v, depth + 1)) return false;
+            if (e->as.unary.op == UNOP_NEG) { *out = -v; return true; }
+            if (e->as.unary.op == UNOP_BITNOT) { *out = ~v; return true; }
+            return false;
+        }
+        case EXPR_BINARY: {
+            int64_t l = 0, r = 0;
+            if (!eval_enum_val_expr(sd, up_to, e->as.binary.left, &l, depth + 1)) return false;
+            if (!eval_enum_val_expr(sd, up_to, e->as.binary.right, &r, depth + 1)) return false;
+            switch (e->as.binary.op) {
+                case BINOP_ADD: *out = l + r; return true;
+                case BINOP_SUB: *out = l - r; return true;
+                case BINOP_MUL: *out = l * r; return true;
+                case BINOP_BITOR: *out = l | r; return true;
+                case BINOP_BITAND: *out = l & r; return true;
+                case BINOP_BITXOR: *out = l ^ r; return true;
+                case BINOP_SHL: *out = (r >= 0 && r < 63) ? (int64_t)((uint64_t)l << (uint64_t)r) : 0; return true;
+                case BINOP_SHR: *out = (r >= 0 && r < 63) ? (l >> r) : 0; return true;
+                default: return false;
+            }
+        }
+        default:
+            return false;
+    }
+}
+
+static void resolve_enum_values(QudsSealedDecl *sd, QudsDiagList *diags) {
+    if (!sd || !sd->is_enum) return;
+    int64_t next_val = sd->is_flags ? 1 : 0;
+    for (size_t v = 0; v < sd->variant_count; v++) {
+        QudsVariantDecl *vd = &sd->variants[v];
+        if (vd->has_value && vd->value_expr) {
+            int64_t ev = 0;
+            if (!eval_enum_val_expr(sd, v, vd->value_expr, &ev, 0)) {
+                quds_diag_errorf(diags, vd->value_expr->span, "E241",
+                                 "enum variant '%.*s.%.*s' value must be an integer constant expression",
+                                 (int)sd->name.len, sd->name.data, (int)vd->name.len, vd->name.data);
+                vd->int_value = next_val;
+            } else {
+                vd->int_value = ev;
+            }
+        } else {
+            vd->int_value = next_val;
+        }
+        if (sd->is_flags) {
+            int64_t cur_v = vd->int_value;
+            if (cur_v <= 0) next_val = 1;
+            else if ((cur_v & (cur_v - 1)) == 0) next_val = (int64_t)((uint64_t)cur_v << 1);
+            else next_val = cur_v + 1;
+        } else {
+            next_val = vd->int_value + 1;
+        }
+    }
+}
+
 bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     Sema s;
     memset(&s, 0, sizeof(s));
@@ -6080,6 +6188,7 @@ bool quds_sema_check(QudsProgram *prog, QudsArena *arena, QudsDiagList *diags) {
     for (size_t i = 0; i < prog->sealed_count; i++) {
         QudsSealedDecl *sd = prog->sealeds[i];
         s.cur_mod_id = sd->mod_id;
+        if (sd->is_enum) resolve_enum_values(sd, diags);
         for (size_t v = 0; v < sd->variant_count; v++) {
             for (size_t f = 0; f < sd->variants[v].field_count; f++) {
                 resolve_type_ref(&s, &sd->variants[v].fields[f].type_ref);

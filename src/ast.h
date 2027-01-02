@@ -395,6 +395,8 @@ typedef enum QudsBuiltinMethod {
     BM_UTF16_TO_STRING,
     BM_ENUM_FROM_INDEX,
     BM_ENUM_FROM_NAME,
+    BM_ENUM_HAS,
+    BM_ENUM_HAS_ANY,
     BM_STATIC_ASSERT,   /* verified by the compiler; emits nothing */
     BM_STATIC_ASSERT_C  /* depends on C layout (size_of/align_of): emitted as _Static_assert */
 } QudsBuiltinMethod;
@@ -877,6 +879,9 @@ struct QudsVariantDecl {
     QudsStrView name;
     QudsFieldDecl *fields;
     size_t field_count;
+    bool has_value;
+    QudsExpr *value_expr;
+    int64_t int_value;
     QudsSpan span;
 };
 
@@ -885,6 +890,7 @@ struct QudsSealedDecl {
     QudsVariantDecl *variants;
     size_t variant_count;
     bool is_enum;
+    bool is_flags;
     bool is_pub;
     bool is_private;
     uint32_t mod_id;

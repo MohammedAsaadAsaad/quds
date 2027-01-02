@@ -603,7 +603,10 @@ static void emit_match_dispatch(Emitter *em, const QudsExpr *subj, const QudsMat
             em->indent++;
             if (subj->type.kind == TY_SEALED && !arm->is_wildcard) {
                 emit_indent(em);
-                quds_buf_appendf(em->out, "if (__q_ms_%u.tag == %d) {\n", sid, arm->variant_index);
+                int64_t tag_v = (subj->type.sealed && subj->type.sealed->is_enum)
+                                    ? subj->type.sealed->variants[arm->variant_index].int_value
+                                    : (int64_t)arm->variant_index;
+                quds_buf_appendf(em->out, "if (__q_ms_%u.tag == INT64_C(%" PRId64 ")) {\n", sid, tag_v);
                 em->indent++;
             } else if (subj->type.kind != TY_SEALED && !arm->is_wildcard && arm->lit_expr) {
                 emit_indent(em);
@@ -681,7 +684,12 @@ static void emit_match_dispatch(Emitter *em, const QudsExpr *subj, const QudsMat
             const QudsMatchArm *arm = &arms[i];
             emit_indent(em);
             if (arm->is_wildcard) quds_buf_append(em->out, "default: {\n");
-            else quds_buf_appendf(em->out, "case %d: {\n", arm->variant_index);
+            else {
+                int64_t tag_v = (subj->type.sealed && subj->type.sealed->is_enum)
+                                    ? subj->type.sealed->variants[arm->variant_index].int_value
+                                    : (int64_t)arm->variant_index;
+                quds_buf_appendf(em->out, "case INT64_C(%" PRId64 "): {\n", tag_v);
+            }
             em->indent++;
             push_emit_scope(em, false);
             if (arm->is_variant && arm->variant_index >= 0) {
@@ -1312,11 +1320,15 @@ static void emit_static_init_expr(Emitter *em, const QudsExpr *e) {
         return;
     }
     if (e->kind == EXPR_IDENT && e->as.ident.is_unit_variant) {
-        quds_buf_appendf(em->out, "{ .tag = %d }", e->as.ident.unit_variant_idx);
+        int64_t tv = (e->as.ident.unit_sealed && e->as.ident.unit_sealed->is_enum)
+                         ? e->as.ident.unit_sealed->variants[e->as.ident.unit_variant_idx].int_value
+                         : (int64_t)e->as.ident.unit_variant_idx;
+        quds_buf_appendf(em->out, "{ .tag = INT64_C(%" PRId64 ") }", tv);
         return;
     }
     if (e->kind == EXPR_FIELD && e->as.field.resolved_enum != NULL) {
-        quds_buf_appendf(em->out, "{ .tag = %d }", e->as.field.resolved_enum_idx);
+        int64_t tv = e->as.field.resolved_enum->variants[e->as.field.resolved_enum_idx].int_value;
+        quds_buf_appendf(em->out, "{ .tag = INT64_C(%" PRId64 ") }", tv);
         return;
     }
     emit_expr(em, e);
@@ -1676,9 +1688,11 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
         }
         case EXPR_IDENT:
             if (e->as.ident.is_unit_variant) {
-                quds_buf_appendf(em->out, "(quds_sd_%.*s){ .tag = %d }",
-                                 (int)e->as.ident.unit_sealed->name.len, e->as.ident.unit_sealed->name.data,
-                                 e->as.ident.unit_variant_idx);
+                int64_t tv = e->as.ident.unit_sealed->is_enum
+                                 ? e->as.ident.unit_sealed->variants[e->as.ident.unit_variant_idx].int_value
+                                 : (int64_t)e->as.ident.unit_variant_idx;
+                quds_buf_appendf(em->out, "(quds_sd_%.*s){ .tag = INT64_C(%" PRId64 ") }",
+                                 (int)e->as.ident.unit_sealed->name.len, e->as.ident.unit_sealed->name.data, tv);
             } else if (e->as.ident.is_class_field_of_self) {
                 quds_buf_appendf(em->out, "quds_self->qf_%.*s",
                                  (int)e->as.ident.name.len, e->as.ident.name.data);
@@ -1718,6 +1732,11 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 }
                 break;
             }
+            if (e->as.unary.op == UNOP_BITNOT && e->type.kind == TY_SEALED && e->type.sealed && e->type.sealed->is_flags) {
+                quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_append(em->out, "){ .tag = ~((");
+                emit_expr(em, e->as.unary.operand); quds_buf_append(em->out, ").tag) })");
+                break;
+            }
             quds_buf_push_char(em->out, '(');
             switch (e->as.unary.op) {
                 case UNOP_NEG: quds_buf_push_char(em->out, '-'); break;
@@ -1752,6 +1771,14 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 break;
             }
             QudsType lt = e->as.binary.left->type;
+            if ((op == BINOP_BITOR || op == BINOP_BITAND || op == BINOP_BITXOR) &&
+                lt.kind == TY_SEALED && lt.sealed && lt.sealed->is_flags) {
+                const char *bop = (op == BINOP_BITOR) ? "|" : (op == BINOP_BITAND) ? "&" : "^";
+                quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_append(em->out, "){ .tag = ((");
+                emit_expr(em, e->as.binary.left); quds_buf_appendf(em->out, ").tag %s (", bop);
+                emit_expr(em, e->as.binary.right); quds_buf_append(em->out, ").tag) })");
+                break;
+            }
             if (op == BINOP_ADD && lt.kind == TY_STRING) {
                 quds_buf_append(em->out, "quds_str_concat(");
                 emit_expr(em, e->as.binary.left); quds_buf_append(em->out, ", ");
@@ -1831,10 +1858,17 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 emit_expr(em, e->as.cast.expr); quds_buf_append(em->out, ").tag))");
             } else if (quds_type_is_int(e->as.cast.expr->type) && e->type.kind == TY_SEALED &&
                        e->type.sealed && e->type.sealed->is_enum) {
-                quds_buf_append(em->out, "(("); emit_c_type(em, e->type);
-                quds_buf_append(em->out, "){ .tag = quds_enum_tag_checked((int64_t)(");
-                emit_expr(em, e->as.cast.expr);
-                quds_buf_appendf(em->out, "), %d) })", (int)e->type.sealed->variant_count);
+                if (e->type.sealed->is_flags) {
+                    quds_buf_append(em->out, "(("); emit_c_type(em, e->type);
+                    quds_buf_append(em->out, "){ .tag = (int64_t)(");
+                    emit_expr(em, e->as.cast.expr);
+                    quds_buf_append(em->out, ") })");
+                } else {
+                    quds_buf_appendf(em->out, "quds_enum_cast_%.*s((int64_t)(",
+                                     (int)e->type.sealed->name.len, e->type.sealed->name.data);
+                    emit_expr(em, e->as.cast.expr);
+                    quds_buf_append(em->out, "))");
+                }
             } else if (e->type.kind == TY_STRING) emit_to_string_expr(em, e->as.cast.expr);
             else if (e->type.kind == TY_CFN || e->as.cast.expr->type.kind == TY_CFN ||
                      (e->type.kind == TY_PTR && quds_type_is_int(e->as.cast.expr->type)) ||
@@ -1893,9 +1927,9 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
         }
         case EXPR_FIELD:
             if (e->as.field.resolved_enum) {
-                quds_buf_appendf(em->out, "(quds_sd_%.*s){ .tag = %d }",
-                                 (int)e->as.field.resolved_enum->name.len, e->as.field.resolved_enum->name.data,
-                                 e->as.field.resolved_enum_idx);
+                int64_t tv = e->as.field.resolved_enum->variants[e->as.field.resolved_enum_idx].int_value;
+                quds_buf_appendf(em->out, "(quds_sd_%.*s){ .tag = INT64_C(%" PRId64 ") }",
+                                 (int)e->as.field.resolved_enum->name.len, e->as.field.resolved_enum->name.data, tv);
                 break;
             }
             if (e->as.field.resolved_prop_getter) {
@@ -1949,11 +1983,13 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                     quds_buf_appendf(em->out, "INT64_C(%d)", e->as.field.resolved_enum_idx);
                     break;
                 case BP_ENUM_VALUES: {
+                    const QudsSealedDecl *esd = (e->type.elem && e->type.elem->kind == TY_SEALED) ? e->type.elem->sealed : NULL;
                     quds_buf_append(em->out, "((");
                     emit_c_type(em, e->type);
                     quds_buf_append(em->out, "){ {");
                     for (int64_t vi = 0; vi < e->type.array_len; vi++) {
-                        quds_buf_appendf(em->out, "%s{ .tag = %" PRId64 " }", vi ? ", " : " ", vi);
+                        int64_t tv = (esd && esd->is_enum) ? esd->variants[vi].int_value : vi;
+                        quds_buf_appendf(em->out, "%s{ .tag = INT64_C(%" PRId64 ") }", vi ? ", " : " ", tv);
                     }
                     quds_buf_append(em->out, " } })");
                     break;
@@ -2159,6 +2195,21 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 if (by_name) emit_expr(em, e->as.call.args[0].value);
                 else { quds_buf_append(em->out, "(int64_t)("); emit_expr(em, e->as.call.args[0].value); quds_buf_push_char(em->out, ')'); }
                 quds_buf_push_char(em->out, ')');
+                break;
+            }
+            if (e->as.call.builtin_method == BM_ENUM_HAS || e->as.call.builtin_method == BM_ENUM_HAS_ANY) {
+                bool is_any = e->as.call.builtin_method == BM_ENUM_HAS_ANY;
+                quds_buf_append(em->out, "(((");
+                emit_expr(em, e->as.call.method_receiver);
+                quds_buf_append(em->out, ").tag & (");
+                emit_expr(em, e->as.call.args[0].value);
+                if (is_any) {
+                    quds_buf_append(em->out, ").tag) != 0)");
+                } else {
+                    quds_buf_append(em->out, ").tag) == (");
+                    emit_expr(em, e->as.call.args[0].value);
+                    quds_buf_append(em->out, ").tag)");
+                }
                 break;
             }
             if (e->as.call.builtin_method == BM_ADDR_OF) {
@@ -3891,9 +3942,17 @@ static void emit_interface_vtable(QudsBuf *out, const QudsInterfaceDecl *ifc) {
     quds_buf_append(out, "};\n\n");
 }
 
+static bool enum_val_seen_before(const QudsSealedDecl *sd, size_t vi) {
+    int64_t v = sd->variants[vi].int_value;
+    for (size_t j = 0; j < vi; j++) {
+        if (sd->variants[j].int_value == v) return true;
+    }
+    return false;
+}
+
 static void emit_sealed_def(Emitter *em, const QudsSealedDecl *sd) {
-    quds_buf_appendf(em->out, "typedef struct quds_sd_%.*s {\n    uint32_t tag;\n    union {\n        uint8_t _empty;\n",
-                     (int)sd->name.len, sd->name.data);
+    quds_buf_appendf(em->out, "typedef struct quds_sd_%.*s {\n    %s tag;\n    union {\n        uint8_t _empty;\n",
+                     (int)sd->name.len, sd->name.data, sd->is_enum ? "int64_t" : "uint32_t");
     for (size_t v = 0; v < sd->variant_count; v++) {
         if (sd->variants[v].field_count == 0) continue;
         quds_buf_append(em->out, "        struct { ");
@@ -3904,6 +3963,70 @@ static void emit_sealed_def(Emitter *em, const QudsSealedDecl *sd) {
         quds_buf_appendf(em->out, "} v%zu;\n", v);
     }
     quds_buf_appendf(em->out, "    } u;\n} quds_sd_%.*s;\n", (int)sd->name.len, sd->name.data);
+
+    if (sd->is_enum) {
+        QudsStrView n = sd->name;
+        quds_buf_appendf(em->out,
+                         "static inline QUDS_UNUSED quds_sd_%.*s quds_retain_sd_%.*s(quds_sd_%.*s v) { return v; }\n"
+                         "static inline QUDS_UNUSED void quds_drop_sd_%.*s(quds_sd_%.*s v) { (void)v; }\n"
+                         "static inline QUDS_UNUSED bool quds_eq_sd_%.*s(quds_sd_%.*s a, quds_sd_%.*s b) { return a.tag == b.tag; }\n",
+                         (int)n.len, n.data, (int)n.len, n.data, (int)n.len, n.data,
+                         (int)n.len, n.data, (int)n.len, n.data,
+                         (int)n.len, n.data, (int)n.len, n.data, (int)n.len, n.data);
+
+        int64_t def_v = sd->variant_count > 0 ? sd->variants[0].int_value : 0;
+        quds_buf_appendf(em->out, "static inline QUDS_UNUSED quds_sd_%.*s quds_enum_cast_%.*s(int64_t v) {\n    switch (v) {\n",
+                         (int)n.len, n.data, (int)n.len, n.data);
+        for (size_t vi = 0; vi < sd->variant_count; vi++) {
+            if (enum_val_seen_before(sd, vi)) continue;
+            quds_buf_appendf(em->out, "        case INT64_C(%" PRId64 "): return (quds_sd_%.*s){ .tag = v };\n",
+                             sd->variants[vi].int_value, (int)n.len, n.data);
+        }
+        quds_buf_appendf(em->out, "        default: return (quds_sd_%.*s){ .tag = INT64_C(%" PRId64 ") };\n    }\n}\n",
+                         (int)n.len, n.data, def_v);
+
+        if (sd->is_flags) {
+            quds_buf_appendf(em->out, "static inline QUDS_UNUSED void quds_write_sd_%.*s(quds_sd_%.*s v) {\n",
+                             (int)n.len, n.data, (int)n.len, n.data);
+            for (size_t vi = 0; vi < sd->variant_count; vi++) {
+                if (sd->variants[vi].int_value == 0) {
+                    quds_buf_appendf(em->out, "    if (v.tag == 0) { quds_write_cstr(\"%.*s\"); return; }\n",
+                                     (int)sd->variants[vi].name.len, sd->variants[vi].name.data);
+                    break;
+                }
+            }
+            quds_buf_append(em->out, "    bool __first = true; int64_t __rem = v.tag;\n");
+            for (size_t vi = 0; vi < sd->variant_count; vi++) {
+                int64_t fv = sd->variants[vi].int_value;
+                if (fv > 0 && (fv & (fv - 1)) == 0) {
+                    quds_buf_appendf(em->out,
+                                     "    if ((__rem & INT64_C(%" PRId64 ")) == INT64_C(%" PRId64 ")) { if (!__first) quds_write_cstr(\" | \"); quds_write_cstr(\"%.*s\"); __first = false; __rem &= ~INT64_C(%" PRId64 "); }\n",
+                                     fv, fv, (int)sd->variants[vi].name.len, sd->variants[vi].name.data, fv);
+                }
+            }
+            quds_buf_append(em->out, "    if (__first) quds_write_i64(v.tag);\n}\n");
+        } else {
+            quds_buf_appendf(em->out, "static inline QUDS_UNUSED void quds_write_sd_%.*s(quds_sd_%.*s v) {\n    switch (v.tag) {\n",
+                             (int)n.len, n.data, (int)n.len, n.data);
+            for (size_t vi = 0; vi < sd->variant_count; vi++) {
+                if (enum_val_seen_before(sd, vi)) continue;
+                quds_buf_appendf(em->out, "        case INT64_C(%" PRId64 "): quds_write_cstr(\"%.*s\"); break;\n",
+                                 sd->variants[vi].int_value, (int)sd->variants[vi].name.len, sd->variants[vi].name.data);
+            }
+            quds_buf_append(em->out, "        default: quds_write_i64(v.tag); break;\n    }\n}\n");
+        }
+
+        quds_buf_appendf(em->out, "static inline QUDS_UNUSED QudsString quds_enum_name_%.*s(quds_sd_%.*s v) {\n    switch (v.tag) {\n",
+                         (int)n.len, n.data, (int)n.len, n.data);
+        for (size_t vi = 0; vi < sd->variant_count; vi++) {
+            if (enum_val_seen_before(sd, vi)) continue;
+            quds_buf_appendf(em->out, "        case INT64_C(%" PRId64 "): return quds_str_lit(\"%.*s\", %zu);\n",
+                             sd->variants[vi].int_value,
+                             (int)sd->variants[vi].name.len, sd->variants[vi].name.data, sd->variants[vi].name.len);
+        }
+        quds_buf_append(em->out, "        default: return quds_str_lit(\"\", 0);\n    }\n}\n\n");
+        return;
+    }
 
     quds_buf_appendf(em->out, "static inline QUDS_UNUSED quds_sd_%.*s quds_retain_sd_%.*s(quds_sd_%.*s v) {\n    switch (v.tag) {\n",
                      (int)sd->name.len, sd->name.data, (int)sd->name.len, sd->name.data, (int)sd->name.len, sd->name.data);
@@ -4009,16 +4132,27 @@ static void emit_enum_conversions(QudsBuf *out, const QudsProgram *prog) {
         if (!has_opt) { quds_buf_free(&m); continue; }
         QudsStrView n = sd->name;
         quds_buf_appendf(out, "static inline QUDS_UNUSED quds_%s quds_enum_from_index_%.*s(int64_t i) {\n"
-                              "    quds_%s r = { .has_value = false };\n"
-                              "    if (i >= 0 && i < %zu) { r.has_value = true; r.value.tag = (uint32_t)i; }\n"
-                              "    return r;\n}\n",
-                         m.data, (int)n.len, n.data, m.data, sd->variant_count);
+                              "    quds_%s r = { .has_value = false };\n",
+                         m.data, (int)n.len, n.data, m.data);
+        if (sd->is_flags) {
+            quds_buf_append(out, "    r.has_value = true; r.value.tag = i;\n");
+        } else {
+            quds_buf_append(out, "    switch (i) {\n");
+            for (size_t vi = 0; vi < sd->variant_count; vi++) {
+                if (enum_val_seen_before(sd, vi)) continue;
+                quds_buf_appendf(out, "        case INT64_C(%" PRId64 "): r.has_value = true; r.value.tag = i; break;\n",
+                                 sd->variants[vi].int_value);
+            }
+            quds_buf_append(out, "        default: break;\n    }\n");
+        }
+        quds_buf_append(out, "    return r;\n}\n");
         quds_buf_appendf(out, "static inline QUDS_UNUSED quds_%s quds_enum_from_name_%.*s(QudsString s) {\n"
                               "    quds_%s r = { .has_value = false };\n",
                          m.data, (int)n.len, n.data, m.data);
         for (size_t vi = 0; vi < sd->variant_count; vi++) {
-            quds_buf_appendf(out, "    if (quds_str_eq(s, quds_str_lit(\"%.*s\", %zu))) { r.has_value = true; r.value.tag = %zu; return r; }\n",
-                             (int)sd->variants[vi].name.len, sd->variants[vi].name.data, sd->variants[vi].name.len, vi);
+            quds_buf_appendf(out, "    if (quds_str_eq(s, quds_str_lit(\"%.*s\", %zu))) { r.has_value = true; r.value.tag = INT64_C(%" PRId64 "); return r; }\n",
+                             (int)sd->variants[vi].name.len, sd->variants[vi].name.data, sd->variants[vi].name.len,
+                             sd->variants[vi].int_value);
         }
         quds_buf_append(out, "    return r;\n}\n\n");
         quds_buf_free(&m);
