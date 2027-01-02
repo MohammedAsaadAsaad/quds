@@ -1,4 +1,8 @@
-# Quds
+<p align="center">
+  <img src="assets/brand/quds-logo.png" alt="Quds Logo" width="128" />
+</p>
+
+# Quds (قدس)
 
 **Quds** is a general-purpose, indentation-based, statically typed native programming language compiled to portable **C11** for native machine-code performance across **Linux, macOS, Windows, Android, iOS, WebAssembly, and bare-metal targets** — with zero stop-the-world garbage collector and zero external runtime dependencies.
 
@@ -15,7 +19,7 @@
 - [Memory Management Specification](docs/MEMORY_MODEL.md)
 - [Core Language & Native Semantics](docs/NATIVE_SPEC_DELTA.md)
 - [Tiered Standard Library (`core` / `alloc` / `std`)](docs/STANDARD_LIBRARY.md)
-- [Project Layout & `quds.toml` Manifest](docs/PROJECT_LAYOUT.md)
+- [Project Layout & `quds.spec` Manifest](docs/PROJECT_LAYOUT.md)
 - [Freestanding, Bare-Metal & Universal Systems Guide](docs/FREESTANDING_AND_SYSTEMS.md)
 - [Implementation Roadmap](docs/ROADMAP.md)
 
