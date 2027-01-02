@@ -5754,6 +5754,12 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
             quds_buf_append(out_c, "    return 0;\n");
         }
         quds_buf_append(out_c, "}\n");
+    } else if (main_fn && !opts.freestanding && opts.no_main) {
+        quds_buf_append(out_c, "QUDS_EXPORT(\"quds_main\") void quds_main(void) {\n");
+        if (opts.cycle_check_off) quds_buf_append(out_c, "    quds_orc_set_enabled(false);\n");
+        quds_buf_append(out_c,
+                        "    quds_fn_main();\n"
+                        "}\n");
     }
 
     free(reach.funcs);
