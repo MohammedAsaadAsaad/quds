@@ -5350,6 +5350,11 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     }
     if (prog->mono_array_count > 0 || prog->mono_slice_count > 0) quds_buf_push_char(out_c, '\n');
 
+    /* 2b. Plain & @flags Enums (tag-only, needed by value classes that hold enum fields) */
+    for (size_t i = 0; i < prog->sealed_count; i++) {
+        if (prog->sealeds[i]->is_enum) emit_sealed_def(&em, prog->sealeds[i]);
+    }
+
     /* 3. Value classes & Unions (interleaving arrays of each value class once defined) */
     for (size_t i = 0; i < prog->vclass_count; i++) {
         if (prog->vclasses[i]->type_param_count != 0) continue;
@@ -5451,7 +5456,9 @@ bool quds_codegen_c(const QudsProgram *prog, const QudsSource *src,
     quds_buf_push_char(out_c, '\n');
 
     /* 4. Sealed ADTs & Monomorphized Optionals, Results, Lists, Maps, Channels & Remaining Arrays */
-    for (size_t i = 0; i < prog->sealed_count; i++) emit_sealed_def(&em, prog->sealeds[i]);
+    for (size_t i = 0; i < prog->sealed_count; i++) {
+        if (!prog->sealeds[i]->is_enum) emit_sealed_def(&em, prog->sealeds[i]);
+    }
     for (size_t i = 0; i < prog->mono_opt_count; i++) emit_mono_optional_def(out_c, prog->mono_optionals[i]);
     emit_enum_conversions(out_c, prog);
     for (size_t i = 0; i < prog->mono_res_count; i++) emit_mono_result_def(out_c, prog->mono_results[i]);
