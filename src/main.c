@@ -328,6 +328,10 @@ int main(int argc, char **argv) {
                         snprintf(sh_name, sizeof(sh_name), "lib%s.so", manifest.name);
                     }
                     opts.output_path = pool_copy_str(sh_name);
+                } else if (active_os == TARGET_OS_WINDOWS) {
+                    char exe_name[320];
+                    snprintf(exe_name, sizeof(exe_name), "%s.exe", manifest.name);
+                    opts.output_path = pool_copy_str(exe_name);
                 } else {
                     opts.output_path = manifest.name;
                 }

@@ -525,7 +525,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
                         QudsBuf cmd;
                         quds_buf_init(&cmd);
                         quds_buf_appendf(&cmd,
-                                         "%s -std=c11 %s -Wall -Wextra %s %s %s%s -I'%s'%s -c '%s' -o '%s'",
+                                         "%s -std=c11 %s %s %s %s%s -I'%s'%s -c '%s' -o '%s'",
                                          cc, mode_cflags, opt_flags, san_flags,
                                          target_flag.data ? target_flag.data : "",
                                          extra_cf.data ? extra_cf.data : "",
