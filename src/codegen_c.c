@@ -1854,8 +1854,23 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                 quds_buf_push_char(em->out, ')');
             } else if (e->as.cast.expr->type.kind == TY_SEALED && e->as.cast.expr->type.sealed &&
                        e->as.cast.expr->type.sealed->is_enum && quds_type_is_int(e->type)) {
-                quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_append(em->out, ")((");
-                emit_expr(em, e->as.cast.expr); quds_buf_append(em->out, ").tag))");
+                QudsExpr *inner = e->as.cast.expr;
+                bool is_const_enum = false;
+                int64_t cv_val = 0;
+                if (inner->kind == EXPR_FIELD && inner->as.field.resolved_enum != NULL) {
+                    is_const_enum = true;
+                    cv_val = inner->as.field.resolved_enum->variants[inner->as.field.resolved_enum_idx].int_value;
+                } else if (inner->kind == EXPR_IDENT && inner->as.ident.is_unit_variant && inner->as.ident.unit_sealed) {
+                    is_const_enum = true;
+                    cv_val = inner->as.ident.unit_sealed->variants[inner->as.ident.unit_variant_idx].int_value;
+                }
+                if (is_const_enum) {
+                    quds_buf_append(em->out, "(("); emit_c_type(em, e->type);
+                    quds_buf_appendf(em->out, ")INT64_C(%" PRId64 "))", cv_val);
+                } else {
+                    quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_append(em->out, ")((");
+                    emit_expr(em, inner); quds_buf_append(em->out, ").tag))");
+                }
             } else if (quds_type_is_int(e->as.cast.expr->type) && e->type.kind == TY_SEALED &&
                        e->type.sealed && e->type.sealed->is_enum) {
                 if (e->type.sealed->is_flags) {
