@@ -2,6 +2,7 @@
 #include "module.h"
 
 #include "lexer.h"
+#include "manifest.h"
 #include "parser.h"
 #include "source.h"
 #include "tools.h"
@@ -58,9 +59,8 @@ bool quds_package_root_of(const char *file_path, char *out, size_t cap) {
     char dir[4096];
     get_dirname(abs, dir, sizeof(dir));
     for (int guard = 0; guard < 64; guard++) {
-        char toml[4200];
-        snprintf(toml, sizeof(toml), "%s/quds.toml", dir);
-        if (path_exists(toml)) {
+        char mpath[4200];
+        if (quds_manifest_find_in_dir(dir, mpath, sizeof(mpath), NULL)) {
             snprintf(out, cap, "%s", dir);
             return true;
         }
@@ -115,10 +115,8 @@ typedef struct ModResolveInfo {
 } ModResolveInfo;
 
 static bool dep_root_file(const QudsDepSpec *dep, char *out, size_t cap) {
-    char dep_toml[1024];
-    snprintf(dep_toml, sizeof(dep_toml), "%s/quds.toml", dep->path);
     QudsManifest dm;
-    if (quds_manifest_load(dep_toml, &dm)) {
+    if (quds_manifest_load_dir(dep->path, &dm, NULL, false)) {
         const char *target = dm.lib[0] ? dm.lib : dm.entry;
         if (target[0]) {
             snprintf(out, cap, "%s/%s", dep->path, target);
@@ -153,7 +151,7 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
     char dir[512];
     get_dirname(importer_path, dir, sizeof(dir));
 
-    /* 1. Named dependencies declared in quds.toml [dependencies] */
+    /* 1. Named dependencies declared in quds.spec dependencies: */
     for (size_t i = 0; i < dep_count; i++) {
         if (!deps[i].name || !deps[i].path) continue;
         size_t dlen = strlen(deps[i].name);
@@ -416,7 +414,7 @@ static void tag_module_decls(QudsProgram *mprog, uint32_t mod_id, QudsArena *are
     }
 }
 
-/* Load transitive [dependencies] from a package's own quds.toml (if present). */
+/* Load transitive local dependencies from a package's own quds.spec / quds.toml (if present). */
 static size_t collect_pkg_deps(const char *mod_file_path,
                                const QudsDepSpec *parent_deps, size_t parent_dep_count,
                                QudsDepSpec *out_deps, size_t max_deps, QudsArena *arena) {
@@ -424,24 +422,21 @@ static size_t collect_pkg_deps(const char *mod_file_path,
     char mod_dir[512];
     get_dirname(mod_file_path, mod_dir, sizeof(mod_dir));
 
-    const char *candidates[2];
     char c0[600], c1[600];
-    snprintf(c0, sizeof(c0), "%s/quds.toml", mod_dir);
-    snprintf(c1, sizeof(c1), "%s/../quds.toml", mod_dir);
-    candidates[0] = c0;
-    candidates[1] = c1;
+    snprintf(c0, sizeof(c0), "%s", mod_dir);
+    snprintf(c1, sizeof(c1), "%s/..", mod_dir);
+    const char *cand_dirs[2] = { c0, c1 };
 
     for (int ci = 0; ci < 2; ci++) {
         QudsManifest dm;
-        if (!quds_manifest_load(candidates[ci], &dm)) continue;
-        char pkg_root[600];
-        get_dirname(candidates[ci], pkg_root, sizeof(pkg_root));
+        if (!quds_manifest_load_dir(cand_dirs[ci], &dm, NULL, false)) continue;
         for (size_t i = 0; i < dm.dep_count && count < max_deps; i++) {
+            if (dm.deps[i].source_kind != DEP_SRC_PATH || !dm.deps[i].path[0]) continue;
             const char *dname = dm.deps[i].name;
             const char *dpath = dm.deps[i].path;
             char joined[1024];
             if (dpath[0] == '/') snprintf(joined, sizeof(joined), "%s", dpath);
-            else snprintf(joined, sizeof(joined), "%s/%s", pkg_root, dpath);
+            else snprintf(joined, sizeof(joined), "%s/%s", cand_dirs[ci], dpath);
             out_deps[count].name = quds_arena_strdup(arena, dname, strlen(dname));
             out_deps[count].path = quds_arena_strdup(arena, joined, strlen(joined));
             count++;

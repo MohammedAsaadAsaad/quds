@@ -18,6 +18,8 @@ set(QUDS_CORE_SRCS
     src/sema.c
     src/codegen_c.c
     src/bindgen.c
+    src/manifest.c
+    src/pkg_lock.c
     src/tools.c
     src/lsp.c
     src/driver.c
@@ -41,4 +43,4 @@ target_link_libraries(quds_rt PUBLIC Threads::Threads)
 enable_testing()
 add_executable(test_unit tests/test_unit.c)
 target_link_libraries(test_unit PRIVATE quds_core quds_rt)
-add_test(NAME quds_unit_tests COMMAND test_unit)
+add_test(NAME quds_unit_tests COMMAND test_unit WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

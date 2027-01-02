@@ -912,6 +912,214 @@ static int test_target_manifest_and_utf8_runtime(void) {
     return 1;
 }
 
+static int parse_spec_snippet(const char *text, QudsManifest *out, QudsDiagList *diags) {
+    QudsSource src;
+    if (!quds_source_from_string(&src, "quds.spec", text, strlen(text))) return 0;
+    bool ok = quds_spec_parse_source(&src, out, diags);
+    quds_source_free(&src);
+    return ok ? 1 : 0;
+}
+
+static int test_quds_spec_parser_and_formatter(void) {
+    const char *spec_text =
+        "# Sample app manifest\n"
+        "\n"
+        "package:\n"
+        "  name: demo_spec_app\n"
+        "  version: 1.2.3-beta.1\n"
+        "  entry: src/main.quds\n"
+        "  lib: src/lib.quds\n"
+        "  description: \"A Quds app # with hash & \\\"quotes\\\"\"\n"
+        "  license: MIT\n"
+        "  authors:\n"
+        "    - \"Alice Dev\"\n"
+        "    - \"Bob Eng\"\n"
+        "  quds: 0.5.0\n"
+        "\n"
+        "build:\n"
+        "  opt: size\n"
+        "  cc: clang\n"
+        "  freestanding: false\n"
+        "  shared: true\n"
+        "  cycle_check: false\n"
+        "  linker_script: native/link.ld\n"
+        "  include_dirs: native third_party/inc\n"
+        "  c_sources:\n"
+        "    - native/a.c\n"
+        "    - native/b.c\n"
+        "  asm_sources:\n"
+        "    - native/boot.S\n"
+        "  links: m pthread # trailing comment\n"
+        "  cflags: -O2 -fno-strict-aliasing\n"
+        "  ldflags: -Wl,--as-needed\n"
+        "\n"
+        "dependencies:\n"
+        "  local_lib:\n"
+        "    path: ../local_lib\n"
+        "  ui_alias:\n"
+        "    package: buraq_ui\n"
+        "    git: https://github.com/MohammedAsaadAsaad/buraq\n"
+        "    tag: v0.4.0\n"
+        "    subdir: packages/buraq_ui\n"
+        "  rev_dep:\n"
+        "    git: file:///tmp/repo\n"
+        "    rev: 3f9c2e1a\n"
+        "\n"
+        "target linux:\n"
+        "  links: X11 GL\n"
+        "  cflags:\n"
+        "    - -DQUDS_LINUX\n"
+        "\n"
+        "target android:\n"
+        "  links: log android EGL GLESv3\n"
+        "  dependencies:\n"
+        "    plat:\n"
+        "      package: buraq_platform_android\n"
+        "      path: ../buraq_platform_android\n";
+
+    QudsManifest m;
+    QudsDiagList d;
+    quds_diag_init(&d);
+    ASSERT_TRUE(parse_spec_snippet(spec_text, &m, &d));
+    ASSERT_EQ_INT(d.error_count, 0);
+    ASSERT_TRUE(strcmp(m.name, "demo_spec_app") == 0);
+    ASSERT_TRUE(strcmp(m.version, "1.2.3-beta.1") == 0);
+    ASSERT_TRUE(strcmp(m.entry, "src/main.quds") == 0);
+    ASSERT_TRUE(strcmp(m.lib, "src/lib.quds") == 0);
+    ASSERT_TRUE(strcmp(m.description, "A Quds app # with hash & \"quotes\"") == 0);
+    ASSERT_TRUE(strcmp(m.license, "MIT") == 0);
+    ASSERT_EQ_INT(m.author_count, 2);
+    ASSERT_TRUE(strcmp(m.authors[0], "Alice Dev") == 0);
+    ASSERT_TRUE(strcmp(m.opt, "size") == 0);
+    ASSERT_TRUE(m.has_shared && m.shared);
+    ASSERT_TRUE(m.has_cycle_check && !m.cycle_check);
+    ASSERT_EQ_INT(m.include_dir_count, 2);
+    ASSERT_EQ_INT(m.c_source_count, 2);
+    ASSERT_EQ_INT(m.asm_source_count, 1);
+    ASSERT_EQ_INT(m.link_count, 2);
+    ASSERT_EQ_INT(m.cflag_count, 2);
+    ASSERT_TRUE(strcmp(m.cflags[0], "-O2") == 0);
+    ASSERT_EQ_INT(m.dep_count, 3);
+    ASSERT_EQ_INT(m.deps[0].source_kind, DEP_SRC_PATH);
+    ASSERT_EQ_INT(m.deps[1].source_kind, DEP_SRC_GIT);
+    ASSERT_TRUE(strcmp(m.deps[1].package_name, "buraq_ui") == 0);
+    ASSERT_TRUE(strcmp(m.deps[1].git_tag, "v0.4.0") == 0);
+    ASSERT_TRUE(strcmp(m.deps[1].subdir, "packages/buraq_ui") == 0);
+    ASSERT_TRUE(strcmp(m.deps[2].git_rev, "3f9c2e1a") == 0);
+    ASSERT_EQ_INT(m.target_linux.link_count, 2);
+    ASSERT_EQ_INT(m.target_android.dep_count, 1);
+    ASSERT_TRUE(strcmp(m.target_android.deps[0].package_name, "buraq_platform_android") == 0);
+
+    /* Canonical formatting idempotency: fmt(parse(fmt(m))) == fmt(m) */
+    QudsBuf f1, f2;
+    quds_buf_init(&f1);
+    quds_buf_init(&f2);
+    quds_spec_format_buf(&m, "# Sample app manifest", &f1);
+
+    QudsManifest m2;
+    QudsDiagList d2;
+    quds_diag_init(&d2);
+    ASSERT_TRUE(parse_spec_snippet(f1.data, &m2, &d2));
+    ASSERT_EQ_INT(d2.error_count, 0);
+    quds_spec_format_buf(&m2, "# Sample app manifest", &f2);
+    ASSERT_TRUE(strcmp(f1.data, f2.data) == 0);
+
+    quds_buf_free(&f1);
+    quds_buf_free(&f2);
+    quds_diag_free(&d2);
+    quds_diag_free(&d);
+    return 1;
+}
+
+static int test_quds_spec_error_diagnostics(void) {
+    struct Case {
+        const char *code;
+        const char *text;
+    };
+    const struct Case cases[] = {
+        { "E301", "\xEF\xBB\xBFpackage:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E301", "package:\n\tname: a\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E301", "package:\n   name: a\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E302", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\nbuild:\ndependencies:\n  x:\n    path: ../x\n" },
+        { "E303", "package:\n  name: a\n    sub: x\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E304", "package:\n  name:\n    - bad\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E305", "package:\n  name: a\n  name: b\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E306", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\nbuild:\n  link: m\n" },
+        { "E307", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\n  description: \"unterminated\n" },
+        { "E308", "package:\n  name: a\n  version: 0.1.0\n" },
+        { "E310", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\nbuild:\n  shared: yes\n" },
+        { "E310", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\nbuild:\n  opt: turbo\n" },
+        { "E310", "package:\n  name: BadName\n  version: 0.1.0\n  entry: src/main.quds\n" },
+        { "E311", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\ntarget solaris:\n  links: m\n" },
+        { "E312", "package:\n  name: a\n  version: 0.1.0\n  entry: /etc/passwd\n" },
+        { "E312", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\nbuild:\n  c_sources: ../escape.c\n" },
+        { "E314", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\ndependencies:\n  d:\n    path: ../d\n    git: https://example.com/d\n" },
+        { "E315", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\ndependencies:\n  d:\n    path: ../d\n    tag: v1.0.0\n" },
+        { "E316", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\ndependencies:\n  d:\n    version: 1.0.0\n" },
+        { "E318", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\ndependencies:\n  d:\n    path: ../d\ntarget linux:\n  dependencies:\n    d:\n      path: ../d2\n" },
+        { "E320", "package:\n  name: a\n  version: 0.1.0\n  entry: src/main.quds\n  quds: 99.0.0\n" }
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        QudsManifest m;
+        QudsDiagList d;
+        quds_diag_init(&d);
+        ASSERT_TRUE(!parse_spec_snippet(cases[i].text, &m, &d));
+        ASSERT_TRUE(has_diag_code(&d, cases[i].code));
+        if (strcmp(cases[i].code, "E306") == 0) {
+            bool has_suggest = false;
+            for (size_t k = 0; k < d.count; k++) {
+                if (d.items[k].message && strstr(d.items[k].message, "links") != NULL) {
+                    has_suggest = true;
+                }
+            }
+            ASSERT_TRUE(has_suggest);
+        }
+        quds_diag_free(&d);
+    }
+    return 1;
+}
+
+static int test_sha256_and_lockfile_roundtrip(void) {
+    char hex[65];
+    ASSERT_TRUE(quds_sha256_bytes("", 0, hex));
+    ASSERT_TRUE(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    ASSERT_TRUE(quds_sha256_bytes("abc", 3, hex));
+    ASSERT_TRUE(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    QudsLockFile w;
+    memset(&w, 0, sizeof(w));
+    w.lock_version = 1;
+    w.entry_count = 2;
+    snprintf(w.entries[0].name, sizeof(w.entries[0].name), "zeta_pkg");
+    snprintf(w.entries[0].version, sizeof(w.entries[0].version), "0.4.0");
+    snprintf(w.entries[0].source, sizeof(w.entries[0].source), "git+https://example.com/repo?tag=v0.4.0#sub");
+    snprintf(w.entries[0].commit, sizeof(w.entries[0].commit), "0123456789abcdef0123456789abcdef01234567");
+    snprintf(w.entries[0].checksum, sizeof(w.entries[0].checksum), "sha256:%s", hex);
+    snprintf(w.entries[0].deps[0], sizeof(w.entries[0].deps[0]), "alpha_pkg");
+    w.entries[0].dep_count = 1;
+
+    snprintf(w.entries[1].name, sizeof(w.entries[1].name), "alpha_pkg");
+    snprintf(w.entries[1].version, sizeof(w.entries[1].version), "0.2.0");
+    snprintf(w.entries[1].source, sizeof(w.entries[1].source), "path+../alpha_pkg");
+
+    const char *lp = "build/test_roundtrip.lock";
+    ASSERT_TRUE(quds_lock_write(lp, &w));
+
+    QudsLockFile r;
+    ASSERT_TRUE(quds_lock_load(lp, &r));
+    ASSERT_EQ_INT(r.lock_version, 1);
+    ASSERT_EQ_INT(r.entry_count, 2);
+    /* Entries must be written sorted alphabetically */
+    ASSERT_TRUE(strcmp(r.entries[0].name, "alpha_pkg") == 0);
+    ASSERT_TRUE(strcmp(r.entries[1].name, "zeta_pkg") == 0);
+    ASSERT_TRUE(strcmp(r.entries[1].commit, "0123456789abcdef0123456789abcdef01234567") == 0);
+    ASSERT_EQ_INT(r.entries[1].dep_count, 1);
+    ASSERT_TRUE(strcmp(r.entries[1].deps[0], "alpha_pkg") == 0);
+    remove(lp);
+    return 1;
+}
+
 int main(void) {
     RUN_TEST(test_arena_alignment_and_growth);
     RUN_TEST(test_source_lines_and_spans);
@@ -931,6 +1139,9 @@ int main(void) {
     RUN_TEST(test_phase5_systems_and_freestanding_codegen);
     RUN_TEST(test_tree_shaking_eliminates_dead_functions);
     RUN_TEST(test_target_manifest_and_utf8_runtime);
+    RUN_TEST(test_quds_spec_parser_and_formatter);
+    RUN_TEST(test_quds_spec_error_diagnostics);
+    RUN_TEST(test_sha256_and_lockfile_roundtrip);
 
     printf("Unit tests: %d/%d passed.\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

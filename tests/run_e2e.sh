@@ -264,18 +264,18 @@ fmt_out=$($QUDS_ASAN fmt build/messy.quds)
 expected_fmt="$(printf 'add(a: int, b: int) -> int:\n  return a + b\n\nmain():\n  print add(1, 2)')"
 assert_eq "quds fmt normalizes indentation, blank lines, and comma spacing" "$fmt_out" "$expected_fmt"
 
-# 3. quds init (--lib & app), .gitignore, quds.toml [build] & [dependencies]
+# 3. quds init (--lib & app), .gitignore, quds.spec build & dependencies
 rm -rf build/demo_proj build/demo_lib build/demo_app
 $QUDS_ASAN init build/demo_proj >/dev/null
 QUDS_ABS="$(pwd)/build/quds"
 QUDS_HOME_ABS="$(pwd)"
 proj_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --cc gcc)
-assert_eq "quds init + quds.toml auto-run" "$proj_out" "Hello from Quds project!"
-if [ -f build/demo_proj/.gitignore ] && [ -d build/demo_proj/native ]; then
-    echo "  [PASS] quds init creates .gitignore and native/ directory"
+assert_eq "quds init + quds.spec auto-run" "$proj_out" "Hello from Quds project!"
+if [ -f build/demo_proj/quds.spec ] && [ -f build/demo_proj/.gitignore ] && [ -d build/demo_proj/native ]; then
+    echo "  [PASS] quds init creates quds.spec, .gitignore, and native/ directory"
     PASS=$((PASS + 1))
 else
-    echo "  [FAIL] quds init missing .gitignore or native/"
+    echo "  [FAIL] quds init missing quds.spec, .gitignore, or native/"
     FAIL=$((FAIL + 1))
 fi
 proj_test_out=$(cd build/demo_proj && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" test --cc gcc)
@@ -288,7 +288,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 3b. Library project (--lib) + App project with [dependencies] + native/ C FFI
+# 3b. Library project (--lib) + App project with dependencies + native/ C FFI
 $QUDS_ASAN init build/demo_lib --lib >/dev/null
 cat > build/demo_lib/src/math_extra.quds << 'EOF'
 triple(n: int) -> int:
@@ -319,20 +319,21 @@ int64_t demo_native_mul(int64_t a, int64_t b) {
     return a * b;
 }
 EOF
-cat > build/demo_app/quds.toml << 'EOF'
-[package]
-name = "demo_app"
-version = "0.1.0"
-entry = "src/main.quds"
+cat > build/demo_app/quds.spec << 'EOF'
+package:
+  name: demo_app
+  version: 0.1.0
+  entry: src/main.quds
 
-[build]
-opt = "debug"
-include_dirs = ["native"]
-c_sources = ["native/helper.c"]
-links = ["m"]
+build:
+  opt: debug
+  include_dirs: native
+  c_sources: native/helper.c
+  links: m
 
-[dependencies]
-demo_lib = { path = "../demo_lib" }
+dependencies:
+  demo_lib:
+    path: ../demo_lib
 EOF
 cat > build/demo_app/src/main.quds << 'EOF'
 use demo_lib
@@ -350,10 +351,10 @@ main():
   print triple(5)
 EOF
 app_run_out=$(cd build/demo_app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --sanitize --leak-check --cc gcc)
-assert_eq "quds.toml [dependencies] + native C FFI (cached + ASan + leak-check)" \
+assert_eq "quds.spec dependencies + native C FFI (cached + ASan + leak-check)" \
           "$app_run_out" "$(printf 'Hello, Native!\n42\n15')"
 app_build_out=$(cd build/demo_app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" build --no-cache --cc gcc && ./demo_app)
-assert_eq "quds.toml build --no-cache with native C FFI + [dependencies]" \
+assert_eq "quds.spec build --no-cache with native C FFI + dependencies" \
           "$app_build_out" "$(printf 'Hello, Native!\n42\n15')"
 
 # 4. quds lsp JSON-RPC 2.0 verification (initialize + didOpen real E223 diagnostic + hover + shutdown)
@@ -413,7 +414,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 5b. Real Bare-Metal OS Kernel ELF built from examples/baremetal_kernel/quds.toml
+# 5b. Real Bare-Metal OS Kernel ELF built from examples/baremetal_kernel/quds.spec
 rm -rf examples/baremetal_kernel/.quds_cache build/quds_kernel.elf
 (cd examples/baremetal_kernel && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" build -o "$QUDS_HOME_ABS/build/quds_kernel.elf" --cc gcc)
 rm -rf examples/baremetal_kernel/.quds_cache
@@ -468,11 +469,11 @@ assert_eq "C-ABI object embedding (quds build -c + @export called from pure C)" 
 # 5d. Transitive Package Dependencies (app -> pkg_mid -> pkg_leaf) + Namespaces + Tree Shaking
 rm -rf build/trans_pkg_test
 mkdir -p build/trans_pkg_test/pkg_leaf/src build/trans_pkg_test/pkg_mid/src build/trans_pkg_test/app/src
-cat > build/trans_pkg_test/pkg_leaf/quds.toml << 'EOF'
-[package]
-name = "pkg_leaf"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/trans_pkg_test/pkg_leaf/quds.spec << 'EOF'
+package:
+  name: pkg_leaf
+  version: 0.1.0
+  lib: src/lib.quds
 EOF
 cat > build/trans_pkg_test/pkg_leaf/src/lib.quds << 'EOF'
 public class Cell<T>:
@@ -487,14 +488,15 @@ internal_scale(x: int) -> int:
 public leaf_unused_dead_fn() -> int:
   return 999999
 EOF
-cat > build/trans_pkg_test/pkg_mid/quds.toml << 'EOF'
-[package]
-name = "pkg_mid"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/trans_pkg_test/pkg_mid/quds.spec << 'EOF'
+package:
+  name: pkg_mid
+  version: 0.1.0
+  lib: src/lib.quds
 
-[dependencies]
-pkg_leaf = { path = "../pkg_leaf" }
+dependencies:
+  pkg_leaf:
+    path: ../pkg_leaf
 EOF
 cat > build/trans_pkg_test/pkg_mid/src/lib.quds << 'EOF'
 use pkg_leaf as leaf
@@ -505,14 +507,15 @@ public wrap<T>(x: T) -> leaf.Cell<T>:
 public mid_compute(x: int) -> int:
   return leaf.leaf_val(x) * 2
 EOF
-cat > build/trans_pkg_test/app/quds.toml << 'EOF'
-[package]
-name = "trans_app"
-version = "0.1.0"
-entry = "src/main.quds"
+cat > build/trans_pkg_test/app/quds.spec << 'EOF'
+package:
+  name: trans_app
+  version: 0.1.0
+  entry: src/main.quds
 
-[dependencies]
-pkg_mid = { path = "../pkg_mid" }
+dependencies:
+  pkg_mid:
+    path: ../pkg_mid
 EOF
 cat > build/trans_pkg_test/app/src/main.quds << 'EOF'
 use pkg_mid as mid
@@ -541,11 +544,11 @@ mkdir -p build/pkg_layout_test/pkg_gfx/src build/pkg_layout_test/pkg_gfx/assets 
          build/pkg_layout_test/app/src build/pkg_layout_test/app/assets \
          build/pkg_layout_test/bad_app/src build/pkg_layout_test/legacy_app/src build/pkg_layout_test/legacy_app/assets \
          build/pkg_layout_test/cwd_case/sub
-cat > build/pkg_layout_test/pkg_gfx/quds.toml << 'EOF'
-[package]
-name = "pkg_gfx"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/pkg_layout_test/pkg_gfx/quds.spec << 'EOF'
+package:
+  name: pkg_gfx
+  version: 0.1.0
+  lib: src/lib.quds
 EOF
 cat > build/pkg_layout_test/pkg_gfx/src/lib.quds << 'EOF'
 public use shapes
@@ -558,14 +561,15 @@ printf 'public area(w: int, h: int) -> int = w * h\n' > build/pkg_layout_test/pk
 printf 'public hidden() -> int = 41\n' > build/pkg_layout_test/pkg_gfx/src/secret.quds
 printf 'GFX-LOGO' > build/pkg_layout_test/pkg_gfx/assets/logo.txt
 for app in app bad_app legacy_app; do
-cat > build/pkg_layout_test/$app/quds.toml << EOF
-[package]
-name = "$app"
-version = "0.1.0"
-entry = "src/main.quds"
+cat > build/pkg_layout_test/$app/quds.spec << EOF
+package:
+  name: $app
+  version: 0.1.0
+  entry: src/main.quds
 
-[dependencies]
-pkg_gfx = { path = "../pkg_gfx" }
+dependencies:
+  pkg_gfx:
+    path: ../pkg_gfx
 EOF
 done
 cat > build/pkg_layout_test/app/src/main.quds << 'EOF'
@@ -645,63 +649,75 @@ else
 fi
 rm -rf build/pkg_layout_test
 
-# 5e. Target-specific [target.<os>.dependencies] resolution (same module name, per-OS package)
+# 5e. Target-specific target <os>: dependencies resolution (same module name, per-OS package)
 rm -rf build/target_dep_test
 mkdir -p build/target_dep_test/gfx_linux/src build/target_dep_test/gfx_win/src build/target_dep_test/gfx_android/src build/target_dep_test/app/src
-cat > build/target_dep_test/gfx_linux/quds.toml << 'EOF'
-[package]
-name = "gfx_linux"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/target_dep_test/gfx_linux/quds.spec << 'EOF'
+package:
+  name: gfx_linux
+  version: 0.1.0
+  lib: src/lib.quds
 EOF
 cat > build/target_dep_test/gfx_linux/src/lib.quds << 'EOF'
 public backend_tag() -> String:
   return "LINUX_BACKEND_OK"
 EOF
-cat > build/target_dep_test/gfx_win/quds.toml << 'EOF'
-[package]
-name = "gfx_win"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/target_dep_test/gfx_win/quds.spec << 'EOF'
+package:
+  name: gfx_win
+  version: 0.1.0
+  lib: src/lib.quds
 EOF
 cat > build/target_dep_test/gfx_win/src/lib.quds << 'EOF'
 public backend_tag() -> String:
   return "WINDOWS_BACKEND_OK"
 EOF
-cat > build/target_dep_test/gfx_android/quds.toml << 'EOF'
-[package]
-name = "gfx_android"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/target_dep_test/gfx_android/quds.spec << 'EOF'
+package:
+  name: gfx_android
+  version: 0.1.0
+  lib: src/lib.quds
 EOF
 cat > build/target_dep_test/gfx_android/src/lib.quds << 'EOF'
 public backend_tag() -> String:
   return "ANDROID_BACKEND_OK"
 EOF
-cat > build/target_dep_test/app/quds.toml << 'EOF'
-[package]
-name = "target_dep_app"
-version = "0.1.0"
-entry = "src/main.quds"
+cat > build/target_dep_test/app/quds.spec << 'EOF'
+package:
+  name: target_dep_app
+  version: 0.1.0
+  entry: src/main.quds
 
-[target.linux.dependencies]
-gfx = { path = "../gfx_linux" }
+target linux:
+  dependencies:
+    gfx:
+      package: gfx_linux
+      path: ../gfx_linux
 
-[target.windows.dependencies]
-gfx = { path = "../gfx_win" }
+target windows:
+  dependencies:
+    gfx:
+      package: gfx_win
+      path: ../gfx_win
 
-[target.android.dependencies]
-gfx = { path = "../gfx_android" }
+target android:
+  dependencies:
+    gfx:
+      package: gfx_android
+      path: ../gfx_android
 
-[target.wasm.dependencies]
-gfx = { path = "../gfx_wasm" }
+target wasm:
+  dependencies:
+    gfx:
+      package: gfx_wasm
+      path: ../gfx_wasm
 EOF
 mkdir -p build/target_dep_test/gfx_wasm/src
-cat > build/target_dep_test/gfx_wasm/quds.toml << 'EOF'
-[package]
-name = "gfx_wasm"
-version = "0.1.0"
-lib = "src/lib.quds"
+cat > build/target_dep_test/gfx_wasm/quds.spec << 'EOF'
+package:
+  name: gfx_wasm
+  version: 0.1.0
+  lib: src/lib.quds
 EOF
 cat > build/target_dep_test/gfx_wasm/src/lib.quds << 'EOF'
 public backend_tag() -> String:
@@ -837,6 +853,265 @@ EOF
     assert_eq "--target wasm32 executes tree-shaken & full leak-checked Wasm in Node.js" "$wasm_out" "610|42|قدس-Wasm:100:100:9:256"
     rm -rf build/wasm_test
 fi
+
+# 5h. quds.spec, quds.lock, quds migrate/W300, quds fmt, quds add, git fetch/cache, --locked, --offline, E343, quds update, E319, E317
+echo "--- Phase 5h: quds.spec Manifest, Lockfile, Git Dependencies & Package Tooling ---"
+rm -rf build/spec_e2e
+mkdir -p build/spec_e2e/legacy/src build/spec_e2e/cache build/spec_e2e/empty_cache \
+         build/spec_e2e/git_repo/packages/git_math/src \
+         build/spec_e2e/git_app/src \
+         build/spec_e2e/cyc_a/src build/spec_e2e/cyc_b/src \
+         build/spec_e2e/mismatch_lib/src build/spec_e2e/mismatch_app/src
+
+# 5h.1 Legacy quds.toml W300 warning + quds migrate --rm + zero-warning rebuild
+cat > build/spec_e2e/legacy/quds.toml << 'EOF'
+# Legacy manifest header comment
+[package]
+name = "legacy_app"
+version = "0.2.0"
+entry = "src/main.quds"
+
+[build]
+opt = "size"
+links = ["m"]
+EOF
+printf 'main():\n  print "LEGACY_OK"\n' > build/spec_e2e/legacy/src/main.quds
+leg_out=$(cd build/spec_e2e/legacy && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_HOME_ABS/build/quds_asan" run --cc gcc 2> ../legacy.err)
+if [ "$leg_out" = "LEGACY_OK" ] && grep -q "W300" build/spec_e2e/legacy.err; then
+    echo "  [PASS] legacy quds.toml still runs with W300 deprecation warning"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] legacy quds.toml W300 check (out=$leg_out)"; cat build/spec_e2e/legacy.err
+    FAIL=$((FAIL + 1))
+fi
+(cd build/spec_e2e/legacy && "$QUDS_HOME_ABS/build/quds_asan" migrate --rm >/dev/null)
+if [ -f build/spec_e2e/legacy/quds.spec ] && [ ! -f build/spec_e2e/legacy/quds.toml ] && \
+   grep -q "# Legacy manifest header comment" build/spec_e2e/legacy/quds.spec && \
+   grep -q "opt: size" build/spec_e2e/legacy/quds.spec; then
+    mig_out=$(cd build/spec_e2e/legacy && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --cc gcc 2> ../migrated.err)
+    if [ "$mig_out" = "LEGACY_OK" ] && ! grep -q "W300" build/spec_e2e/migrated.err; then
+        echo "  [PASS] quds migrate --rm converts quds.toml -> canonical quds.spec (opt: size, zero warnings)"
+        PASS=$((PASS + 1))
+    else
+        echo "  [FAIL] migrated quds.spec run failed (out=$mig_out)"; cat build/spec_e2e/migrated.err
+        FAIL=$((FAIL + 1))
+    fi
+else
+    echo "  [FAIL] quds migrate --rm output verification failed"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5h.2 quds fmt quds.spec --write idempotency + quds add
+cat > build/spec_e2e/legacy/quds.spec << 'EOF'
+build:
+  links:
+    - m
+package:
+  entry: src/main.quds
+  version: 0.2.0
+  name: legacy_app
+EOF
+"$QUDS_HOME_ABS/build/quds_asan" fmt build/spec_e2e/legacy/quds.spec --write
+fmt_spec_1=$(cat build/spec_e2e/legacy/quds.spec)
+"$QUDS_HOME_ABS/build/quds_asan" fmt build/spec_e2e/legacy/quds.spec --write
+fmt_spec_2=$(cat build/spec_e2e/legacy/quds.spec)
+if [ "$fmt_spec_1" = "$fmt_spec_2" ] && printf '%s' "$fmt_spec_1" | head -n 1 | grep -q "^package:"; then
+    echo "  [PASS] quds fmt quds.spec --write produces canonical, idempotent layout"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] quds fmt quds.spec --write not canonical/idempotent"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5h.3 Local file:// Git monorepo dependency + subdir + quds.lock + --locked + --offline + E343 + quds update
+cat > build/spec_e2e/git_repo/packages/git_math/quds.spec << 'EOF'
+package:
+  name: git_math
+  version: 1.0.0
+  lib: src/lib.quds
+EOF
+cat > build/spec_e2e/git_repo/packages/git_math/src/lib.quds << 'EOF'
+public git_ver() -> int = 100
+EOF
+(
+  cd build/spec_e2e/git_repo
+  git init -q -b main
+  git config user.email "test@quds.dev"
+  git config user.name "Quds Test"
+  git add .
+  git commit -q -m "v1.0.0"
+  git tag v1.0.0
+)
+GIT_REPO_URL="file://$QUDS_HOME_ABS/build/spec_e2e/git_repo"
+GIT_CACHE_DIR="$QUDS_HOME_ABS/build/spec_e2e/cache"
+EMPTY_CACHE_DIR="$QUDS_HOME_ABS/build/spec_e2e/empty_cache"
+
+cat > build/spec_e2e/git_app/quds.spec << 'EOF'
+package:
+  name: git_app
+  version: 0.1.0
+  entry: src/main.quds
+EOF
+(cd build/spec_e2e/git_app && "$QUDS_HOME_ABS/build/quds_asan" add git_math --git "$GIT_REPO_URL" --branch main --subdir packages/git_math >/dev/null)
+cat > build/spec_e2e/git_app/src/main.quds << 'EOF'
+use git_math as gm
+main():
+  print gm.git_ver()
+EOF
+
+git_out1=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_HOME_ABS/build/quds_asan" run --cc gcc)
+assert_eq "quds add --git + file:// git subdir fetch + run (v1)" "$git_out1" "100"
+if [ -f build/spec_e2e/git_app/quds.lock ] && \
+   grep -q "package git_math:" build/spec_e2e/git_app/quds.lock && \
+   grep -q "commit: [0-9a-f]\{40\}" build/spec_e2e/git_app/quds.lock && \
+   grep -q "checksum: sha256:[0-9a-f]\{64\}" build/spec_e2e/git_app/quds.lock; then
+    echo "  [PASS] quds.lock written with 40-char commit SHA and sha256 tree checksum"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] quds.lock missing expected commit/checksum fields"; cat build/spec_e2e/git_app/quds.lock
+    FAIL=$((FAIL + 1))
+fi
+
+# --locked and --offline succeed with populated cache & matching lockfile
+git_out_locked=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_ABS" run --locked --offline --cc gcc)
+assert_eq "quds run --locked --offline succeeds from cache" "$git_out_locked" "100"
+
+# --offline with empty cache fails with E342
+set +e
+off_err=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$EMPTY_CACHE_DIR" "$QUDS_ABS" check --offline 2>&1)
+off_rc=$?
+set -e
+if [ "$off_rc" -ne 0 ] && printf '%s' "$off_err" | grep -q "E342"; then
+    echo "  [PASS] quds check --offline fails cleanly with E342 when uncached"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] expected E342 for --offline uncached (rc=$off_rc): $off_err"
+    FAIL=$((FAIL + 1))
+fi
+
+# Tampered checksum in quds.lock fails with E343
+cp build/spec_e2e/git_app/quds.lock build/spec_e2e/git_app/quds.lock.bak
+sed -i 's/checksum: sha256:.*/checksum: sha256:0000000000000000000000000000000000000000000000000000000000000000/' build/spec_e2e/git_app/quds.lock
+set +e
+chk_err=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_ABS" check 2>&1)
+chk_rc=$?
+set -e
+mv build/spec_e2e/git_app/quds.lock.bak build/spec_e2e/git_app/quds.lock
+if [ "$chk_rc" -ne 0 ] && printf '%s' "$chk_err" | grep -q "E343"; then
+    echo "  [PASS] tampered quds.lock checksum rejected with E343"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] expected E343 on tampered checksum (rc=$chk_rc): $chk_err"
+    FAIL=$((FAIL + 1))
+fi
+
+# --locked fails with E341 if quds.lock is removed
+cp build/spec_e2e/git_app/quds.lock build/spec_e2e/git_app/quds.lock.bak
+rm -f build/spec_e2e/git_app/quds.lock
+set +e
+lk_err=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_ABS" check --locked 2>&1)
+lk_rc=$?
+set -e
+mv build/spec_e2e/git_app/quds.lock.bak build/spec_e2e/git_app/quds.lock
+if [ "$lk_rc" -ne 0 ] && printf '%s' "$lk_err" | grep -q "E341"; then
+    echo "  [PASS] quds check --locked fails with E341 when lockfile is missing/outdated"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] expected E341 for --locked without lockfile (rc=$lk_rc): $lk_err"
+    FAIL=$((FAIL + 1))
+fi
+
+# Upstream commit on branch main -> quds update advances commit in quds.lock!
+cat > build/spec_e2e/git_repo/packages/git_math/src/lib.quds << 'EOF'
+public git_ver() -> int = 200
+EOF
+(cd build/spec_e2e/git_repo && git add . && git commit -q -m "v2.0.0")
+# Still pinned to old commit before `quds update`!
+git_pinned=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_ABS" run --cc gcc)
+assert_eq "quds.lock keeps dependency pinned before quds update" "$git_pinned" "100"
+(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_HOME_ABS/build/quds_asan" update git_math >/dev/null)
+git_updated=$(cd build/spec_e2e/git_app && QUDS_HOME="$QUDS_HOME_ABS" QUDS_HOME_CACHE="$GIT_CACHE_DIR" "$QUDS_ABS" run --cc gcc)
+assert_eq "quds update re-resolves branch to latest commit and updates quds.lock" "$git_updated" "200"
+
+# 5h.4 Dependency cycle detection (E319)
+cat > build/spec_e2e/cyc_a/quds.spec << 'EOF'
+package:
+  name: cyc_a
+  version: 0.1.0
+  entry: src/main.quds
+
+dependencies:
+  cyc_b:
+    path: ../cyc_b
+EOF
+printf 'main():\n  print 1\n' > build/spec_e2e/cyc_a/src/main.quds
+cat > build/spec_e2e/cyc_b/quds.spec << 'EOF'
+package:
+  name: cyc_b
+  version: 0.1.0
+  lib: src/lib.quds
+
+dependencies:
+  cyc_a:
+    path: ../cyc_a
+EOF
+printf 'public f() -> int = 1\n' > build/spec_e2e/cyc_b/src/lib.quds
+set +e
+cyc_err=$(cd build/spec_e2e/cyc_a && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" check 2>&1)
+cyc_rc=$?
+set -e
+if [ "$cyc_rc" -ne 0 ] && printf '%s' "$cyc_err" | grep -q "E319"; then
+    echo "  [PASS] dependency cycle rejected with E319"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] expected E319 on dependency cycle (rc=$cyc_rc): $cyc_err"
+    FAIL=$((FAIL + 1))
+fi
+
+# 5h.5 Dependency name mismatch rejected (E317) and explicit `package:` alias accepted
+cat > build/spec_e2e/mismatch_lib/quds.spec << 'EOF'
+package:
+  name: real_lib_name
+  version: 0.1.0
+  lib: src/lib.quds
+EOF
+printf 'public answer() -> int = 42\n' > build/spec_e2e/mismatch_lib/src/lib.quds
+cat > build/spec_e2e/mismatch_app/quds.spec << 'EOF'
+package:
+  name: mismatch_app
+  version: 0.1.0
+  entry: src/main.quds
+
+dependencies:
+  alias_lib:
+    path: ../mismatch_lib
+EOF
+printf 'use alias_lib as a\nmain():\n  print a.answer()\n' > build/spec_e2e/mismatch_app/src/main.quds
+set +e
+mm_err=$(cd build/spec_e2e/mismatch_app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" check 2>&1)
+mm_rc=$?
+set -e
+if [ "$mm_rc" -ne 0 ] && printf '%s' "$mm_err" | grep -q "E317"; then
+    echo "  [PASS] dependency name mismatch rejected with E317"
+    PASS=$((PASS + 1))
+else
+    echo "  [FAIL] expected E317 on dependency name mismatch (rc=$mm_rc): $mm_err"
+    FAIL=$((FAIL + 1))
+fi
+cat > build/spec_e2e/mismatch_app/quds.spec << 'EOF'
+package:
+  name: mismatch_app
+  version: 0.1.0
+  entry: src/main.quds
+
+dependencies:
+  alias_lib:
+    package: real_lib_name
+    path: ../mismatch_lib
+EOF
+alias_out=$(cd build/spec_e2e/mismatch_app && QUDS_HOME="$QUDS_HOME_ABS" "$QUDS_ABS" run --cc gcc)
+assert_eq "explicit package: alias in quds.spec resolves cleanly" "$alias_out" "42"
+rm -rf build/spec_e2e
 
 echo "--- GDB #line DWARF Debug Mapping & Pretty-Printer Verification ---"
 if command -v gdb >/dev/null 2>&1; then

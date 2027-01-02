@@ -7,6 +7,7 @@
 #include "diag.h"
 #include "lexer.h"
 #include "lsp.h"
+#include "manifest.h"
 #include "module.h"
 #include "parser.h"
 #include "sema.h"
@@ -169,6 +170,28 @@ static const char *resolve_android_ndk_cc(const char *triple, char *buf, size_t 
     return buf;
 }
 
+static int driver_active_os(const char *triple) {
+    if (triple && triple[0]) {
+        if (strstr(triple, "wasm")) return 4;
+        if (strstr(triple, "android")) return 3;
+        if (strstr(triple, "windows") || strstr(triple, "mingw") ||
+            strstr(triple, "win64") || strstr(triple, "win32")) return 1;
+        if (strstr(triple, "macos") || strstr(triple, "darwin") || strstr(triple, "apple")) return 2;
+        if (strstr(triple, "linux")) return 0;
+    }
+#if defined(_WIN32)
+    return 1;
+#elif defined(__APPLE__)
+    return 2;
+#elif defined(__ANDROID__)
+    return 3;
+#elif defined(__wasm__)
+    return 4;
+#else
+    return 0;
+#endif
+}
+
 int quds_driver_run(const QudsDriverOptions *opts) {
     if (opts->command == CMD_BINDGEN) {
         return quds_bindgen_run(opts->input_path, opts->bindgen_include, opts->output_path);
@@ -181,6 +204,17 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     }
     if (opts->command == CMD_INIT) {
         return quds_init_run(opts->input_path, opts->init_lib);
+    }
+    if (opts->command == CMD_MIGRATE) {
+        return quds_migrate_run(opts->input_path, opts->migrate_rm);
+    }
+    if (opts->command == CMD_ADD) {
+        return quds_add_run(opts->input_path, opts->add_path, opts->add_git,
+                            opts->add_tag, opts->add_branch, opts->add_rev,
+                            opts->add_subdir, opts->add_package, opts->add_target);
+    }
+    if (opts->command == CMD_UPDATE) {
+        return quds_update_run(opts->input_path, opts->offline, driver_active_os(opts->target_triple));
     }
     if (opts->command == CMD_TEST) {
         return quds_test_run(opts->input_path, opts);
@@ -303,7 +337,8 @@ int quds_driver_run(const QudsDriverOptions *opts) {
             snprintf(c_path, sizeof(c_path), "/tmp/quds_run_%ld.gen.c", (long)pid);
         }
 
-        const char *opt_flags = opts->release ? "-O3 -fno-math-errno -DNDEBUG" :
+        const char *opt_flags = opts->opt_size ? "-Os -fno-math-errno -DNDEBUG" :
+                                opts->release ? "-O3 -fno-math-errno -DNDEBUG" :
                                 opts->debug ? "-g -O0" : "-O2";
         const char *san_flags = (opts->sanitize && !opts->freestanding && !is_win_target && !is_android_target && !is_wasm_target) ?
                                 "-fsanitize=address,undefined -fno-omit-frame-pointer" : "";
@@ -350,7 +385,7 @@ int quds_driver_run(const QudsDriverOptions *opts) {
         quds_buf_init(&link_flags);
         if (is_wasm_target) {
             quds_buf_append(&link_flags, " -nostdlib -Wl,--no-entry -Wl,--gc-sections -Wl,--allow-undefined -Wl,--export-memory");
-            if (opts->release && !opts->debug) {
+            if ((opts->release || opts->opt_size) && !opts->debug) {
                 quds_buf_append(&link_flags, " -Wl,--strip-all");
             }
         } else {
@@ -367,14 +402,14 @@ int quds_driver_run(const QudsDriverOptions *opts) {
             }
 #if defined(__APPLE__)
             if (!opts->freestanding) quds_buf_append(&link_flags, " -Wl,-dead_strip");
-            if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
+            if ((opts->release || opts->opt_size) && !opts->debug && !opts->sanitize && !opts->freestanding) {
                 quds_buf_append(&link_flags, " -Wl,-x");
             }
 #else
             if (!opts->sanitize) {
                 quds_buf_append(&link_flags, " -Wl,--gc-sections");
             }
-            if (opts->release && !opts->debug && !opts->sanitize && !opts->freestanding) {
+            if ((opts->release || opts->opt_size) && !opts->debug && !opts->sanitize && !opts->freestanding) {
                 quds_buf_append(&link_flags, " -s");
             }
 #endif
