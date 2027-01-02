@@ -393,38 +393,8 @@ int main(int argc, char **argv) {
         if (!quds_manifest_resolve_deps(".", &manifest, &ropts, opts.deps, &opts.dep_count, 64, NULL)) {
             return 1;
         }
-
-        /* Inherit native build & target configs from all resolved dependencies */
-        for (size_t i = 0; i < opts.dep_count; i++) {
-            const char *dep_dir = opts.deps[i].path;
-            QudsManifest dep_m;
-            memset(&dep_m, 0, sizeof(dep_m));
-            if (quds_manifest_load_dir(dep_dir, &dep_m, NULL, false)) {
-                for (size_t j = 0; j < dep_m.link_count; j++) {
-                    add_opt_unique(opts.link_libs, &opts.link_lib_count, 32, pool_copy_str(dep_m.links[j]));
-                }
-                for (size_t j = 0; j < dep_m.include_dir_count; j++) {
-                    add_opt_unique(opts.include_dirs, &opts.include_dir_count, 32,
-                                   pool_join_path(dep_dir, dep_m.include_dirs[j]));
-                }
-                for (size_t j = 0; j < dep_m.c_source_count; j++) {
-                    add_opt_unique(opts.c_sources, &opts.c_source_count, 32,
-                                   pool_join_path(dep_dir, dep_m.c_sources[j]));
-                }
-                for (size_t j = 0; j < dep_m.asm_source_count; j++) {
-                    add_opt_unique(opts.asm_sources, &opts.asm_source_count, 32,
-                                   pool_join_path(dep_dir, dep_m.asm_sources[j]));
-                }
-                for (size_t j = 0; j < dep_m.cflag_count; j++) {
-                    add_opt_unique(opts.extra_cflags, &opts.extra_cflag_count, 32, pool_copy_str(dep_m.cflags[j]));
-                }
-                for (size_t j = 0; j < dep_m.ldflag_count; j++) {
-                    add_opt_unique(opts.extra_ldflags, &opts.extra_ldflag_count, 32, pool_copy_str(dep_m.ldflags[j]));
-                }
-                const QudsTargetConfig *dep_tc = manifest_target_config(&dep_m, active_os);
-                merge_target_config(&opts, dep_tc, false, dep_dir);
-            }
-        }
+        /* Native build flags (links/c_sources/cflags/ldflags) of dependencies and SDK exports
+         * are inherited lazily in driver.c strictly from actually-imported modules (tree shaking). */
     }
 
     if (!opts.input_path &&

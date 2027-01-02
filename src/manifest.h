@@ -28,6 +28,11 @@ typedef struct QudsManifestDep {
     char subdir[256];
 } QudsManifestDep;
 
+typedef struct QudsManifestExport {
+    char name[128]; /* subpath import name (`use <pkg>/<name>`) */
+    char path[512]; /* relative path to sub-package dir or .quds file */
+} QudsManifestExport;
+
 typedef struct QudsTargetConfig {
     bool present;
     char cc[128];
@@ -45,6 +50,8 @@ typedef struct QudsTargetConfig {
     size_t ldflag_count;
     QudsManifestDep deps[16];
     size_t dep_count;
+    QudsManifestExport exports[32];
+    size_t export_count;
 } QudsTargetConfig;
 
 typedef struct QudsManifest {
@@ -88,6 +95,9 @@ typedef struct QudsManifest {
 
     QudsManifestDep deps[32];
     size_t dep_count;
+
+    QudsManifestExport exports[64];
+    size_t export_count;
 
     bool is_legacy_toml;
     char loaded_path[512];

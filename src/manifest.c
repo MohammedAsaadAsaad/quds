@@ -325,6 +325,7 @@ typedef enum SpecBlockKind {
     BLK_BUILD,
     BLK_DEPS,
     BLK_DEP_ITEM,
+    BLK_EXPORTS,
     BLK_TARGET,
     BLK_LIST
 } SpecBlockKind;
@@ -454,10 +455,10 @@ bool quds_spec_parse_source(const QudsSource *src, QudsManifest *out, QudsDiagLi
         return false;
     }
 
-    static const char *const ROOT_KEYS[] = { "package", "build", "dependencies", "target" };
+    static const char *const ROOT_KEYS[] = { "package", "build", "dependencies", "exports", "target" };
     static const char *const PKG_KEYS[]  = { "name", "version", "entry", "lib", "description", "license", "authors", "quds" };
     static const char *const BLD_KEYS[]  = { "opt", "cc", "freestanding", "shared", "cycle_check", "linker_script", "include_dirs", "c_sources", "asm_sources", "links", "cflags", "ldflags" };
-    static const char *const TGT_KEYS[]  = { "cc", "include_dirs", "c_sources", "asm_sources", "links", "cflags", "ldflags", "dependencies" };
+    static const char *const TGT_KEYS[]  = { "cc", "include_dirs", "c_sources", "asm_sources", "links", "cflags", "ldflags", "dependencies", "exports" };
     static const char *const DEP_KEYS[]  = { "path", "git", "tag", "branch", "rev", "subdir", "package", "version" };
 
     BlockFrame stack[8];
@@ -650,7 +651,8 @@ bool quds_spec_parse_source(const QudsSource *src, QudsManifest *out, QudsDiagLi
                                  "unexpected qualifier '%s' on '%s'", qual, key);
                 continue;
             }
-            if (strcmp(key, "package") == 0 || strcmp(key, "build") == 0 || strcmp(key, "dependencies") == 0) {
+            if (strcmp(key, "package") == 0 || strcmp(key, "build") == 0 ||
+                strcmp(key, "dependencies") == 0 || strcmp(key, "exports") == 0) {
                 block_mark_key(cur, key, ln, col, diags);
                 if (has_val) {
                     quds_diag_errorf(diags, make_span(ln, val_col, (uint32_t)(val_raw_len - vs)), "E303",
@@ -661,7 +663,8 @@ bool quds_spec_parse_source(const QudsSource *src, QudsManifest *out, QudsDiagLi
                     BlockFrame *nf = &stack[++sp];
                     memset(nf, 0, sizeof(*nf));
                     nf->kind = (strcmp(key, "package") == 0) ? BLK_PACKAGE :
-                               (strcmp(key, "build") == 0) ? BLK_BUILD : BLK_DEPS;
+                               (strcmp(key, "build") == 0) ? BLK_BUILD :
+                               (strcmp(key, "exports") == 0) ? BLK_EXPORTS : BLK_DEPS;
                     nf->level = level;
                     nf->open_line = ln;
                     nf->open_col = col;
@@ -778,16 +781,16 @@ bool quds_spec_parse_source(const QudsSource *src, QudsManifest *out, QudsDiagLi
             QudsTargetConfig *tc = cur->tc;
             if (!block_mark_key(cur, key, ln, col, diags)) continue;
 
-            if (is_tgt && strcmp(key, "dependencies") == 0) {
+            if (is_tgt && (strcmp(key, "dependencies") == 0 || strcmp(key, "exports") == 0)) {
                 if (has_val) {
                     quds_diag_errorf(diags, make_span(ln, val_col, (uint32_t)(val_raw_len - vs)), "E303",
-                                     "'dependencies:' opens a block and cannot take an inline value");
+                                     "'%s:' opens a block and cannot take an inline value", key);
                     continue;
                 }
                 if (sp + 1 < 8) {
                     BlockFrame *nf = &stack[++sp];
                     memset(nf, 0, sizeof(*nf));
-                    nf->kind = BLK_DEPS;
+                    nf->kind = (strcmp(key, "exports") == 0) ? BLK_EXPORTS : BLK_DEPS;
                     nf->level = level;
                     nf->open_line = ln;
                     nf->open_col = col;
@@ -876,6 +879,36 @@ bool quds_spec_parse_source(const QudsSource *src, QudsManifest *out, QudsDiagLi
                                      "unknown key '%s' in '%s'", key, is_tgt ? "target" : "build");
                 }
             }
+            continue;
+        }
+
+        if (cur->kind == BLK_EXPORTS) {
+            if (!block_mark_key(cur, key, ln, col, diags)) continue;
+            if (!has_val) {
+                quds_diag_errorf(diags, make_span(ln, col, (uint32_t)strlen(key)), "E310",
+                                 "export '%s' requires a relative path value", key);
+                continue;
+            }
+            char v[512];
+            if (!parse_single_value(val_raw + vs, val_raw_len - vs, v, sizeof(v), ln, val_col, diags)) continue;
+            prev_had_value = true;
+            if (!is_valid_rel_path(v, false)) {
+                quds_diag_errorf(diags, make_span(ln, val_col, (uint32_t)strlen(v)), "E312",
+                                 "export '%s': path '%s' must be relative and inside package root", key, v);
+                continue;
+            }
+            QudsManifestExport *arr = cur->tc ? cur->tc->exports : out->exports;
+            size_t *cnt = cur->tc ? &cur->tc->export_count : &out->export_count;
+            size_t cap = cur->tc ? 32 : 64;
+            if (*cnt >= cap) {
+                quds_diag_errorf(diags, make_span(ln, col, (uint32_t)strlen(key)), "E310",
+                                 "too many exports (max %zu)", cap);
+                continue;
+            }
+            QudsManifestExport *e = &arr[(*cnt)++];
+            memset(e, 0, sizeof(*e));
+            copy_cstr(e->name, sizeof(e->name), key);
+            copy_cstr(e->path, sizeof(e->path), v);
             continue;
         }
 

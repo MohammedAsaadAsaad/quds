@@ -132,8 +132,61 @@ static bool dep_root_file(const QudsDepSpec *dep, char *out, size_t cap) {
     return false;
 }
 
+static const QudsTargetConfig *pick_mod_target_cfg(const QudsManifest *m, int active_os) {
+    if (!m) return NULL;
+    if (active_os == 1) return &m->target_windows;
+    if (active_os == 2) return &m->target_macos;
+    if (active_os == 3) return &m->target_android;
+    if (active_os == 4) return &m->target_wasm;
+    return &m->target_linux;
+}
+
+static bool resolve_dep_export(const QudsDepSpec *dep, const char *sub, int active_os,
+                               char *out, size_t cap) {
+    QudsManifest dm;
+    memset(&dm, 0, sizeof(dm));
+    if (!quds_manifest_load_dir(dep->path, &dm, NULL, false)) return false;
+
+    const char *exp_rel = NULL;
+    const QudsTargetConfig *tc = pick_mod_target_cfg(&dm, active_os);
+    if (tc) {
+        for (size_t i = 0; i < tc->export_count; i++) {
+            if (strcmp(tc->exports[i].name, sub) == 0) {
+                exp_rel = tc->exports[i].path;
+                break;
+            }
+        }
+    }
+    if (!exp_rel) {
+        for (size_t i = 0; i < dm.export_count; i++) {
+            if (strcmp(dm.exports[i].name, sub) == 0) {
+                exp_rel = dm.exports[i].path;
+                break;
+            }
+        }
+    }
+    if (!exp_rel || !exp_rel[0]) return false;
+
+    char joined[1536];
+    snprintf(joined, sizeof(joined), "%s/%s", dep->path, exp_rel);
+    /* Direct .quds file export */
+    if (has_quds_ext(joined) && path_exists(joined)) {
+        snprintf(out, cap, "%s", joined);
+        return true;
+    }
+    /* Sub-package directory export (e.g. packages/buraq_m3) */
+    QudsDepSpec sub_dep;
+    sub_dep.name = sub;
+    sub_dep.path = joined;
+    if (dep_root_file(&sub_dep, out, cap)) return true;
+
+    snprintf(out, cap, "%s.quds", joined);
+    return path_exists(out);
+}
+
 static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
                                 const QudsDepSpec *deps, size_t dep_count,
+                                int active_os,
                                 char *out, size_t cap, ModResolveInfo *info) {
     ModResolveInfo scratch;
     if (!info) info = &scratch;
@@ -163,6 +216,13 @@ static bool resolve_module_path(const char *importer_path, QudsStrView mod_path,
             }
         } else if (strncmp(raw, deps[i].name, dlen) == 0 && raw[dlen] == '/') {
             const char *sub = raw + dlen + 1;
+            /* 1a. Explicit SDK subpath export declared in dep's quds.spec `exports:` */
+            if (resolve_dep_export(&deps[i], sub, active_os, out, cap)) {
+                info->dep_index = (int)i;
+                info->dep_deep = false;
+                return true;
+            }
+            /* 1b. Sub-file lookup (subject to strict root re-export check) */
             bool found = false;
             snprintf(out, cap, "%s/src/%s%s", deps[i].path, sub, ext);
             found = path_exists(out);
@@ -236,7 +296,7 @@ static bool pkg_root_exports(const char *root_file, const char *target_file, Qud
             for (size_t i = 0; i < rp.use_count && !exported; i++) {
                 if (!rp.uses[i].is_pub) continue;
                 char cand[1536], canon[4096];
-                if (resolve_module_path(root_file, rp.uses[i].path, NULL, 0, cand, sizeof(cand), NULL) &&
+                if (resolve_module_path(root_file, rp.uses[i].path, NULL, 0, 0, cand, sizeof(cand), NULL) &&
                     realpath(cand, canon) && strcmp(canon, target_canon) == 0) {
                     exported = true;
                 }
@@ -417,6 +477,7 @@ static void tag_module_decls(QudsProgram *mprog, uint32_t mod_id, QudsArena *are
 /* Load transitive local dependencies from a package's own quds.spec / quds.toml (if present). */
 static size_t collect_pkg_deps(const char *mod_file_path,
                                const QudsDepSpec *parent_deps, size_t parent_dep_count,
+                               int active_os,
                                QudsDepSpec *out_deps, size_t max_deps, QudsArena *arena) {
     size_t count = 0;
     char mod_dir[512];
@@ -429,6 +490,7 @@ static size_t collect_pkg_deps(const char *mod_file_path,
 
     for (int ci = 0; ci < 2; ci++) {
         QudsManifest dm;
+        memset(&dm, 0, sizeof(dm));
         if (!quds_manifest_load_dir(cand_dirs[ci], &dm, NULL, false)) continue;
         for (size_t i = 0; i < dm.dep_count && count < max_deps; i++) {
             if (dm.deps[i].source_kind != DEP_SRC_PATH || !dm.deps[i].path[0]) continue;
@@ -440,6 +502,20 @@ static size_t collect_pkg_deps(const char *mod_file_path,
             out_deps[count].name = quds_arena_strdup(arena, dname, strlen(dname));
             out_deps[count].path = quds_arena_strdup(arena, joined, strlen(joined));
             count++;
+        }
+        const QudsTargetConfig *tc = pick_mod_target_cfg(&dm, active_os);
+        if (tc) {
+            for (size_t i = 0; i < tc->dep_count && count < max_deps; i++) {
+                if (tc->deps[i].source_kind != DEP_SRC_PATH || !tc->deps[i].path[0]) continue;
+                const char *dname = tc->deps[i].name;
+                const char *dpath = tc->deps[i].path;
+                char joined[1024];
+                if (dpath[0] == '/') snprintf(joined, sizeof(joined), "%s", dpath);
+                else snprintf(joined, sizeof(joined), "%s/%s", cand_dirs[ci], dpath);
+                out_deps[count].name = quds_arena_strdup(arena, dname, strlen(dname));
+                out_deps[count].path = quds_arena_strdup(arena, joined, strlen(joined));
+                count++;
+            }
         }
         break;
     }
@@ -554,12 +630,13 @@ static bool load_recursive(QudsProgram *root, uint32_t owner_mod_id,
                            QudsUseDecl *uses, size_t use_count,
                            const char *importer_path,
                            const QudsDepSpec *deps, size_t dep_count,
+                           int active_os,
                            LoadedSet *loaded, QudsArena *arena, QudsDiagList *diags) {
     bool ok = true;
     for (size_t i = 0; i < use_count; i++) {
         char resolved[1536];
         ModResolveInfo rinfo;
-        if (!resolve_module_path(importer_path, uses[i].path, deps, dep_count, resolved, sizeof(resolved), &rinfo)) {
+        if (!resolve_module_path(importer_path, uses[i].path, deps, dep_count, active_os, resolved, sizeof(resolved), &rinfo)) {
             quds_diag_errorf(diags, uses[i].span, "E270", "cannot find imported module '%.*s'",
                              (int)uses[i].path.len, uses[i].path.data);
             ok = false;
@@ -627,9 +704,9 @@ static bool load_recursive(QudsProgram *root, uint32_t owner_mod_id,
             add_module_info(root, this_mod_id, resolved, prog_has_pub_decls(&mprog), arena);
 
             QudsDepSpec sub_deps[64];
-            size_t sub_dep_count = collect_pkg_deps(resolved, deps, dep_count, sub_deps, 64, arena);
+            size_t sub_dep_count = collect_pkg_deps(resolved, deps, dep_count, active_os, sub_deps, 64, arena);
             if (!load_recursive(root, this_mod_id, mprog.uses, mprog.use_count, resolved,
-                                sub_deps, sub_dep_count, loaded, arena, diags)) {
+                                sub_deps, sub_dep_count, active_os, loaded, arena, diags)) {
                 ok = false;
             }
             merge_program(root, &mprog, arena);
@@ -641,9 +718,10 @@ static bool load_recursive(QudsProgram *root, uint32_t owner_mod_id,
     return ok;
 }
 
-bool quds_load_modules_ex(QudsProgram *prog, const char *entry_path,
-                          const QudsDepSpec *deps, size_t dep_count,
-                          QudsArena *arena, QudsDiagList *diags) {
+bool quds_load_modules_target(QudsProgram *prog, const char *entry_path,
+                              const QudsDepSpec *deps, size_t dep_count,
+                              int active_os,
+                              QudsArena *arena, QudsDiagList *diags) {
     if (!prog) return true;
     add_module_info(prog, 0, entry_path ? entry_path : "<entry>", prog_has_pub_decls(prog), arena);
     if (prog->use_count == 0) return true;
@@ -651,9 +729,15 @@ bool quds_load_modules_ex(QudsProgram *prog, const char *entry_path,
     memset(&loaded, 0, sizeof(loaded));
     loaded_add(&loaded, entry_path ? entry_path : "<entry>");
     bool ok = load_recursive(prog, 0, prog->uses, prog->use_count, entry_path ? entry_path : ".",
-                             deps, dep_count, &loaded, arena, diags);
+                             deps, dep_count, active_os, &loaded, arena, diags);
     loaded_free(&loaded);
     return ok;
+}
+
+bool quds_load_modules_ex(QudsProgram *prog, const char *entry_path,
+                          const QudsDepSpec *deps, size_t dep_count,
+                          QudsArena *arena, QudsDiagList *diags) {
+    return quds_load_modules_target(prog, entry_path, deps, dep_count, 0, arena, diags);
 }
 
 bool quds_load_modules(QudsProgram *prog, const char *entry_path, QudsArena *arena, QudsDiagList *diags) {

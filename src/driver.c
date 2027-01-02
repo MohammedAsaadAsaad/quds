@@ -192,6 +192,116 @@ static int driver_active_os(const char *triple) {
 #endif
 }
 
+static void driver_add_opt_unique(const char **arr, size_t *cnt, size_t cap, const char *val) {
+    if (!val || !val[0]) return;
+    for (size_t i = 0; i < *cnt; i++) {
+        if (strcmp(arr[i], val) == 0) return;
+    }
+    if (*cnt < cap) arr[(*cnt)++] = val;
+}
+
+static const char *driver_join_arena(QudsArena *arena, const char *base, const char *rel) {
+    if (!rel || !rel[0]) return "";
+    if (!base || !base[0] || rel[0] == '/') return quds_arena_strdup(arena, rel, strlen(rel));
+    char buf[1536];
+    snprintf(buf, sizeof(buf), "%s/%s", base, rel);
+    return quds_arena_strdup(arena, buf, strlen(buf));
+}
+
+static const QudsTargetConfig *driver_pick_target_cfg(const QudsManifest *m, int active_os) {
+    if (!m) return NULL;
+    if (active_os == 1) return &m->target_windows;
+    if (active_os == 2) return &m->target_macos;
+    if (active_os == 3) return &m->target_android;
+    if (active_os == 4) return &m->target_wasm;
+    return &m->target_linux;
+}
+
+static void driver_merge_pkg_flags(QudsDriverOptions *eff, const char *pkg_dir,
+                                   const QudsManifest *m, int active_os, QudsArena *arena) {
+    for (size_t j = 0; j < m->link_count; j++) {
+        driver_add_opt_unique(eff->link_libs, &eff->link_lib_count, 32,
+                              quds_arena_strdup(arena, m->links[j], strlen(m->links[j])));
+    }
+    for (size_t j = 0; j < m->include_dir_count; j++) {
+        driver_add_opt_unique(eff->include_dirs, &eff->include_dir_count, 32,
+                              driver_join_arena(arena, pkg_dir, m->include_dirs[j]));
+    }
+    for (size_t j = 0; j < m->c_source_count; j++) {
+        driver_add_opt_unique(eff->c_sources, &eff->c_source_count, 32,
+                              driver_join_arena(arena, pkg_dir, m->c_sources[j]));
+    }
+    for (size_t j = 0; j < m->asm_source_count; j++) {
+        driver_add_opt_unique(eff->asm_sources, &eff->asm_source_count, 32,
+                              driver_join_arena(arena, pkg_dir, m->asm_sources[j]));
+    }
+    for (size_t j = 0; j < m->cflag_count; j++) {
+        driver_add_opt_unique(eff->extra_cflags, &eff->extra_cflag_count, 32,
+                              quds_arena_strdup(arena, m->cflags[j], strlen(m->cflags[j])));
+    }
+    for (size_t j = 0; j < m->ldflag_count; j++) {
+        driver_add_opt_unique(eff->extra_ldflags, &eff->extra_ldflag_count, 32,
+                              quds_arena_strdup(arena, m->ldflags[j], strlen(m->ldflags[j])));
+    }
+    const QudsTargetConfig *tc = driver_pick_target_cfg(m, active_os);
+    if (tc && tc->present) {
+        for (size_t j = 0; j < tc->link_count; j++) {
+            driver_add_opt_unique(eff->link_libs, &eff->link_lib_count, 32,
+                                  quds_arena_strdup(arena, tc->links[j], strlen(tc->links[j])));
+        }
+        for (size_t j = 0; j < tc->include_dir_count; j++) {
+            driver_add_opt_unique(eff->include_dirs, &eff->include_dir_count, 32,
+                                  driver_join_arena(arena, pkg_dir, tc->include_dirs[j]));
+        }
+        for (size_t j = 0; j < tc->c_source_count; j++) {
+            driver_add_opt_unique(eff->c_sources, &eff->c_source_count, 32,
+                                  driver_join_arena(arena, pkg_dir, tc->c_sources[j]));
+        }
+        for (size_t j = 0; j < tc->asm_source_count; j++) {
+            driver_add_opt_unique(eff->asm_sources, &eff->asm_source_count, 32,
+                                  driver_join_arena(arena, pkg_dir, tc->asm_sources[j]));
+        }
+        for (size_t j = 0; j < tc->cflag_count; j++) {
+            driver_add_opt_unique(eff->extra_cflags, &eff->extra_cflag_count, 32,
+                                  quds_arena_strdup(arena, tc->cflags[j], strlen(tc->cflags[j])));
+        }
+        for (size_t j = 0; j < tc->ldflag_count; j++) {
+            driver_add_opt_unique(eff->extra_ldflags, &eff->extra_ldflag_count, 32,
+                                  quds_arena_strdup(arena, tc->ldflags[j], strlen(tc->ldflags[j])));
+        }
+    }
+}
+
+/* Tree-shake native build flags: inherit links/c_sources/flags ONLY from reachable loaded packages. */
+static void collect_reachable_pkg_flags(const QudsProgram *prog, int active_os,
+                                        QudsDriverOptions *eff, QudsArena *arena) {
+    char seen[64][512];
+    size_t seen_count = 0;
+    for (size_t i = 0; i < prog->module_count; i++) {
+        QudsStrView mp = prog->modules[i].path;
+        if (!mp.data || mp.len == 0 || mp.data[0] == '<') continue;
+        char mpath[1024];
+        size_t mlen = mp.len < sizeof(mpath) - 1 ? mp.len : sizeof(mpath) - 1;
+        memcpy(mpath, mp.data, mlen);
+        mpath[mlen] = '\0';
+        char pkg_root[512];
+        if (!quds_package_root_of(mpath, pkg_root, sizeof(pkg_root))) continue;
+        bool dup = false;
+        for (size_t s = 0; s < seen_count; s++) {
+            if (strcmp(seen[s], pkg_root) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+        if (seen_count < 64) {
+            snprintf(seen[seen_count++], sizeof(seen[0]), "%s", pkg_root);
+        }
+        QudsManifest pm;
+        memset(&pm, 0, sizeof(pm));
+        if (quds_manifest_load_dir(pkg_root, &pm, NULL, false)) {
+            driver_merge_pkg_flags(eff, pkg_root, &pm, active_os, arena);
+        }
+    }
+}
+
 int quds_driver_run(const QudsDriverOptions *opts) {
     if (opts->command == CMD_BINDGEN) {
         return quds_bindgen_run(opts->input_path, opts->bindgen_include, opts->output_path);
@@ -232,13 +342,20 @@ int quds_driver_run(const QudsDriverOptions *opts) {
     QudsDiagList diags;
     quds_diag_init(&diags);
 
+    int active_os = driver_active_os(opts->target_triple);
+    QudsDriverOptions eff_opts = *opts;
+
     QudsTokenList tokens;
     bool ok = quds_lex(&src, &arena, &diags, &tokens);
 
     QudsProgram prog;
     memset(&prog, 0, sizeof(prog));
     if (ok) ok = quds_parse(&tokens, &arena, &diags, &prog);
-    if (ok) ok = quds_load_modules_ex(&prog, opts->input_path, opts->deps, opts->dep_count, &arena, &diags);
+    if (ok) ok = quds_load_modules_target(&prog, opts->input_path, opts->deps, opts->dep_count, active_os, &arena, &diags);
+    if (ok) {
+        collect_reachable_pkg_flags(&prog, active_os, &eff_opts, &arena);
+        opts = &eff_opts;
+    }
     quds_sema_set_target(opts->target_triple, opts->freestanding, opts->debug, opts->release);
     if (ok) ok = quds_sema_check(&prog, &arena, &diags);
 
@@ -408,6 +525,9 @@ int quds_driver_run(const QudsDriverOptions *opts) {
 #else
             if (!opts->sanitize) {
                 quds_buf_append(&link_flags, " -Wl,--gc-sections");
+                if (!is_win_target) {
+                    quds_buf_append(&link_flags, " -Wl,--as-needed");
+                }
             }
             if ((opts->release || opts->opt_size) && !opts->debug && !opts->sanitize && !opts->freestanding) {
                 quds_buf_append(&link_flags, " -s");
