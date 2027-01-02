@@ -1829,6 +1829,12 @@ static void emit_expr(Emitter *em, const QudsExpr *e) {
                        e->as.cast.expr->type.sealed->is_enum && quds_type_is_int(e->type)) {
                 quds_buf_append(em->out, "(("); emit_c_type(em, e->type); quds_buf_append(em->out, ")((");
                 emit_expr(em, e->as.cast.expr); quds_buf_append(em->out, ").tag))");
+            } else if (quds_type_is_int(e->as.cast.expr->type) && e->type.kind == TY_SEALED &&
+                       e->type.sealed && e->type.sealed->is_enum) {
+                quds_buf_append(em->out, "(("); emit_c_type(em, e->type);
+                quds_buf_append(em->out, "){ .tag = quds_enum_tag_checked((int64_t)(");
+                emit_expr(em, e->as.cast.expr);
+                quds_buf_appendf(em->out, "), %d) })", (int)e->type.sealed->variant_count);
             } else if (e->type.kind == TY_STRING) emit_to_string_expr(em, e->as.cast.expr);
             else if (e->type.kind == TY_CFN || e->as.cast.expr->type.kind == TY_CFN ||
                      (e->type.kind == TY_PTR && quds_type_is_int(e->as.cast.expr->type)) ||

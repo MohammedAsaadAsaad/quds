@@ -664,4 +664,8 @@ QudsString quds_env_os(void);
 QudsString quds_env_arch(void);
 #endif
 
+static inline int32_t quds_enum_tag_checked(int64_t v, int32_t count) {
+    return (v >= 0 && v < (int64_t)count) ? (int32_t)v : 0;
+}
+
 #endif /* QUDS_RT_H */

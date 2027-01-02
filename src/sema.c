@@ -3560,8 +3560,10 @@ static QudsType check_expr(Sema *s, QudsExpr *e, QudsType expected_hint) {
                 return e->type;
             }
             bool is_enum_to_int = (src_t.kind == TY_SEALED && src_t.sealed && src_t.sealed->is_enum && quds_type_is_int(dst_t));
+            bool is_int_to_enum = (quds_type_is_int(src_t) && dst_t.kind == TY_SEALED && dst_t.sealed && dst_t.sealed->is_enum);
             bool ok = quds_type_eq(src_t, dst_t) ||
                       is_enum_to_int ||
+                      is_int_to_enum ||
                       (quds_type_is_numeric(src_t) && quds_type_is_numeric(dst_t)) ||
                       (src_t.kind == TY_BOOL && quds_type_is_int(dst_t)) ||
                       (dst_t.kind == TY_STRING && (quds_type_is_numeric(src_t) || src_t.kind == TY_BOOL));
